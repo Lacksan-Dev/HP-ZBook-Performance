@@ -16,8 +16,8 @@ $root=Join-Path $env:TEMP ('ShellLab-'+[guid]::NewGuid())
 $null=New-Item -ItemType Directory $root
 $sh=New-Object -ComObject Shell.Application
 $rows=@()
-function Record($kind,$trial,$ms){
- $script:rows+=[pscustomobject]@{method=$kind;trial=$trial;ms=$ms}
+function Record($kind,$trial,$ms,$status="ok"){
+ $script:rows+=[pscustomobject]@{method=$kind;trial=$trial;ms=$ms;status=$status}
 }
 function Fixture($name){
  $dir=Join-Path $root $name
@@ -73,6 +73,10 @@ function Measure-Ui($dir,$kind,$trial){
  }while($true)
  $clock.Stop()
  Record $kind $trial $clock.Elapsed.TotalMilliseconds
+ }catch{
+ $status=if($_.Exception.Message -like 'Timed out *'){'timeout'}else{'failed'}
+ Record $kind $trial $null $status
+ throw
  }finally{
  if($p -and !$p.HasExited){$null=$p.CloseMainWindow();if(!$p.WaitForExit(2000)){$p.Kill()}}
  if($window){$window.Quit()}
@@ -102,10 +106,18 @@ try{
  }
 }finally{
  $rows|Export-Csv "$PSScriptRoot/comparison.csv" -NoTypeInformation
- foreach($g in ($rows|Where-Object trial -gt 0|Group-Object method)){
+ # Retain all raw observations but report only completed pairs, excluding warm-up.
+ $paired=foreach($methods in @('WindowsShellCOM,RustCatalog','ExplorerControl,RustWindow','ExplorerWindow,RustStandalone')){
+ $names=$methods.Split(',')
+ $subset=@($rows|Where-Object { $_.trial -gt 0 -and $_.status -eq 'ok' -and $_.method -in $names })
+ foreach($group in ($subset|Group-Object trial)){
+ if($group.Count -eq 2 -and $group.Group[0].method -ne $group.Group[1].method){$group.Group}
+ }
+ }
+ foreach($g in ($paired|Group-Object method)){
  $a=@($g.Group.ms|Sort-Object)
  $m=($a[[math]::Floor(($a.Count-1)/2)]+$a[[math]::Floor($a.Count/2)])/2
- Write-Host "RESULT $($g.Name) n=$($a.Count) median_ms=$m p95_ms=$($a[-1])"
+ Write-Host "RESULT $($g.Name) n=$($a.Count) median_ms=$m p95_ms=$($a[[int][math]::Ceiling(0.95*$a.Count)-1])"
  }
  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

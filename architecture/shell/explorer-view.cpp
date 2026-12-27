@@ -18,7 +18,7 @@ int run(const wchar_t *path) {
     HWND host = CreateWindowExW(0,L"STATIC",L"Shell view",WS_VISIBLE|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         60,60,860,580,nullptr,nullptr,GetModuleHandle(nullptr),nullptr);
     if (!host) return 3;
-    RECT rect = {12,58,832,528};
+    RECT rect = {12,58,832,482};
     FOLDERSETTINGS options = {FVM_LIST, FWF_NOHEADERINALLVIEWS};
     if (FAILED(browser->Initialize(host,&rect,&options))) return 4;
     browser->SetOptions(EBO_NOPERSISTVIEWSTATE);
