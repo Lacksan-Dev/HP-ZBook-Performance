@@ -5,7 +5,7 @@ using System;
 using System.Runtime.InteropServices;
 public static class Probe {
  [DllImport("catalog.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
- public static extern int catalog(string path, UIntPtr n, [Out] char[] output, UIntPtr capacity);
+ public static extern int catalog(string path, ulong n, [Out] char[] output, ulong capacity);
  [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -29,7 +29,7 @@ function Measure-Api($dir,$kind,$trial){
  $buf=New-Object char[] 32768
  $clock=[Diagnostics.Stopwatch]::StartNew()
  if($kind -eq 'RustCatalog'){
- $n=[Probe]::catalog($dir,[uintptr]$dir.Length,$buf,[uintptr]$buf.Length)
+ $n=[Probe]::catalog($dir,[uint64]$dir.Length,$buf,[uint64]$buf.Length)
  if($n -lt 0){throw "Rust read failed $n"}
  $names=(-join $buf[0..($n-1)]).TrimEnd().Split([char]10)
  }else{
@@ -55,9 +55,9 @@ function Measure-Ui($dir,$kind,$trial){
  $p.Refresh()
  if($p.HasExited){throw 'Rust exited early'}
  $h=$p.MainWindowHandle
- if($h -and $p.MainWindowTitle -eq "Lacksan | $dir" -and [Probe]::IsWindowVisible($h)){
- $lb=[Probe]::FindWindowEx($h,0,'ListBox',$null)
- if($lb -and [Probe]::SendMessage($lb,0x18b,0,0).ToInt32() -eq 128){break}
+ if($h -ne [intptr]::Zero -and $p.MainWindowTitle -eq "Lacksan | $dir" -and [Probe]::IsWindowVisible($h)){
+ $lb=[Probe]::FindWindowEx($h,[intptr]::Zero,'ListBox',$null)
+ if($lb -ne [intptr]::Zero -and [Probe]::SendMessage($lb,0x18b,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 128){break}
  }
  }else{
  foreach($w in $sh.Windows()){

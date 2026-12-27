@@ -1,0 +1,13 @@
+# Lacksan desktop prototype
+
+Run desktop.exe as a standard user in a test session. The default folder is the user's profile. A single directory argument selects another initial view. Desktop browses the conventional Desktop directory. Programs lists local Start Menu shortcuts. Windows enumerates visible titled windows. Double-click or press Enter on a selected row to open it or request foreground focus. Up navigates to the parent. Refresh reloads the current view. Close the window to exit. No installation or shell registration.
+
+The first build is a companion window. Future work includes taskbar tracking, packaged apps, desktop hosting, virtual folders, notifications, focus and keyboard access, multiple monitors, high DPI, Explorer recovery and crash tests. Keep the stock shell running throughout development.
+
+## Windows evidence
+
+Use the Architecture lab GitHub workflow on a disposable Windows host. The CSV includes trial zero for warm-up. Compare matched complete pairs and retain failures.
+
+* WindowsShellCOM and RustCatalog enumerate 128 ordinary files. PowerShell consumes Shell.Application COM objects individually and receives the native catalog in a single buffer. Both must produce the same sorted names. The timing includes interop and data conversion. This measures API paths, separate from Explorer UI.
+* ExplorerWindow and RustWindow measure the request to open a fresh folder until a visible window and 128 entries are observable by automation. Alternate the order. The Explorer probe checks Shell automation and the Rust probe checks the list box. These probes have unequal overhead. Polling, process startup, caching and view complexity influence results. Neither probe establishes first paint or input readiness. Mark missing Explorer windows as needs-evidence.
+* Keep timing artifacts separate from the synthetic launcher and switcher results. Measure equivalent functionality on an interactive machine before drawing conclusions about the full shell.

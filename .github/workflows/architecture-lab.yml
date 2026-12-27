@@ -24,6 +24,7 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           ./compare.ps1
       - run: python architecture/cycle.py
+        if: always()
       - uses: actions/upload-artifact@v4
         if: always()
         with:
