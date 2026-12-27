@@ -102,7 +102,7 @@ try{
  try{Measure-Ui (Fixture "$kind-$trial") $kind $trial}
  catch{if($kind -like "Rust*"){throw};Write-Host "Explorer UI needs evidence: $($_.Exception.Message)";break}
  }
- if(@($rows|Where-Object method -eq ExplorerWindow).Count -le $trial){break}
+ if(@($rows|Where-Object { $_.method -eq 'ExplorerWindow' -and $_.status -eq 'ok' }).Count -le $trial){break}
  }
 }finally{
  $rows|Export-Csv "$PSScriptRoot/comparison.csv" -NoTypeInformation
