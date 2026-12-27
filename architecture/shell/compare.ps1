@@ -45,16 +45,19 @@ function Measure-Ui($dir,$kind,$trial){
  $window=$null
  $clock=[Diagnostics.Stopwatch]::StartNew()
  try{
- if($kind -eq 'RustWindow'){
+ if($kind -eq 'ExplorerControl'){
+ $p=Start-Process -FilePath "$PSScriptRoot\explorer-view.exe" -ArgumentList ('"'+$dir+'"') -PassThru
+ }elseif($kind -like 'Rust*'){
  $p=Start-Process -FilePath "$PSScriptRoot\desktop.exe" -ArgumentList ('"'+$dir+'"') -PassThru
  }else{
- Start-Process -FilePath "$env:WINDIR\explorer.exe" -ArgumentList ('"'+$dir+'"')
+ Start-Process -FilePath "$env:WINDIR\explorer.exe" -ArgumentList ('/separate,"'+$dir+'"')
  }
  do{
  if($p){
  $p.Refresh()
- if($p.HasExited){throw 'Rust exited early'}
+ if($p.HasExited){throw "$kind exited early with $($p.ExitCode)"}
  $h=$p.MainWindowHandle
+ if($h -ne [intptr]::Zero -and $p.MainWindowTitle -eq "Explorer control | $dir" -and [Probe]::IsWindowVisible($h)){break}
  if($h -ne [intptr]::Zero -and $p.MainWindowTitle -eq "Lacksan | $dir" -and [Probe]::IsWindowVisible($h)){
  $lb=[Probe]::FindWindowEx($h,[intptr]::Zero,'ListBox',$null)
  if($lb -ne [intptr]::Zero -and [Probe]::SendMessage($lb,0x18b,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 128){break}
@@ -83,12 +86,17 @@ try{
  if($trial%2){[array]::Reverse($pair)}
  foreach($kind in $pair){Measure-Api $dir $kind $trial}
  }
+ foreach($trial in 0..10){
+ $pair=@('RustWindow','ExplorerControl')
+ if($trial%2){[array]::Reverse($pair)}
+ foreach($kind in $pair){Measure-Ui (Fixture "$kind-$trial") $kind $trial}
+ }
  foreach($trial in 0..6){
- $pair=@('RustWindow','ExplorerWindow')
+ $pair=@('RustStandalone','ExplorerWindow')
  if($trial%2){[array]::Reverse($pair)}
  foreach($kind in $pair){
  try{Measure-Ui (Fixture "$kind-$trial") $kind $trial}
- catch{if($kind -eq 'RustWindow'){throw};Write-Host "Explorer UI needs evidence: $($_.Exception.Message)";break}
+ catch{if($kind -like "Rust*"){throw};Write-Host "Explorer UI needs evidence: $($_.Exception.Message)";break}
  }
  if(@($rows|Where-Object method -eq ExplorerWindow).Count -le $trial){break}
  }
