@@ -112,3 +112,7 @@ evidence publication. Do not post an inventory-only note.
 
 The cycle summary must list concrete actions, exact remaining `needs-evidence`
 requests, and the next executable step for each of the three lanes.
+
+## Independent architecture work
+
+Alongside the three physical tracks, run the software-only cycle in architecture/RESEARCH.md on isolated development compute. A machine-gate result pauses physical discovery while independent software research may proceed. Keep physical validation first and avoid any interference with its measurements. New prototype source, a functional comparison, timings and a decision are the evidence of progress. Use architecture/research.py only as a standalone entry point outside an existing agent session.
