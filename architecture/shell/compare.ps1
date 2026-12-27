@@ -1,0 +1,103 @@
+$ErrorActionPreference='Stop'
+Set-Location $PSScriptRoot
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class Probe {
+ [DllImport("catalog.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+ public static extern int catalog(string path, UIntPtr n, [Out] char[] output, UIntPtr capacity);
+ [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+ [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+}
+'@
+$env:PATH="$PSScriptRoot;$env:PATH"
+$root=Join-Path $env:TEMP ('ShellLab-'+[guid]::NewGuid())
+$null=New-Item -ItemType Directory $root
+$sh=New-Object -ComObject Shell.Application
+$rows=@()
+function Record($kind,$trial,$ms){
+ $script:rows+=[pscustomobject]@{method=$kind;trial=$trial;ms=$ms}
+}
+function Fixture($name){
+ $dir=Join-Path $root $name
+ $null=New-Item -ItemType Directory $dir
+ foreach($i in 1..128){[IO.File]::WriteAllText((Join-Path $dir ('item{0:D3}.txt' -f $i)),'')}
+ return $dir
+}
+function Measure-Api($dir,$kind,$trial){
+ $buf=New-Object char[] 32768
+ $clock=[Diagnostics.Stopwatch]::StartNew()
+ if($kind -eq 'RustCatalog'){
+ $n=[Probe]::catalog($dir,[uintptr]$dir.Length,$buf,[uintptr]$buf.Length)
+ if($n -lt 0){throw "Rust read failed $n"}
+ $names=(-join $buf[0..($n-1)]).TrimEnd().Split([char]10)
+ }else{
+ $folder=$sh.NameSpace($dir)
+ $names=@(foreach($item in $folder.Items()){[IO.Path]::GetFileName($item.Path)})
+ }
+ $clock.Stop()
+ if(($names.Count -ne 128) -or (($names|Sort-Object) -join ',') -ne $expected){throw "Parity failed $kind"}
+ Record $kind $trial $clock.Elapsed.TotalMilliseconds
+}
+function Measure-Ui($dir,$kind,$trial){
+ $p=$null
+ $window=$null
+ $clock=[Diagnostics.Stopwatch]::StartNew()
+ try{
+ if($kind -eq 'RustWindow'){
+ $p=Start-Process -FilePath "$PSScriptRoot\desktop.exe" -ArgumentList ('"'+$dir+'"') -PassThru
+ }else{
+ Start-Process -FilePath "$env:WINDIR\explorer.exe" -ArgumentList ('"'+$dir+'"')
+ }
+ do{
+ if($p){
+ $p.Refresh()
+ if($p.HasExited){throw 'Rust exited early'}
+ $h=$p.MainWindowHandle
+ if($h -and $p.MainWindowTitle -eq "Lacksan | $dir" -and [Probe]::IsWindowVisible($h)){
+ $lb=[Probe]::FindWindowEx($h,0,'ListBox',$null)
+ if($lb -and [Probe]::SendMessage($lb,0x18b,0,0).ToInt32() -eq 128){break}
+ }
+ }else{
+ foreach($w in $sh.Windows()){
+ try{if($w.Document.Folder.Self.Path -eq $dir){$window=$w;break}}catch{}
+ }
+ if($window -and [Probe]::IsWindowVisible([intptr]$window.HWND) -and $window.Document.Folder.Items().Count -eq 128){break}
+ }
+ if($clock.Elapsed.TotalSeconds -gt 12){throw "Timed out $kind"}
+ Start-Sleep -Milliseconds 10
+ }while($true)
+ $clock.Stop()
+ Record $kind $trial $clock.Elapsed.TotalMilliseconds
+ }finally{
+ if($p -and !$p.HasExited){$null=$p.CloseMainWindow();if(!$p.WaitForExit(2000)){$p.Kill()}}
+ if($window){$window.Quit()}
+ }
+}
+try{
+ $expected=(1..128|ForEach-Object {'item{0:D3}.txt' -f $_}) -join ','
+ $dir=Fixture 'catalog'
+ foreach($trial in 0..10){
+ $pair=@('WindowsShellCOM','RustCatalog')
+ if($trial%2){[array]::Reverse($pair)}
+ foreach($kind in $pair){Measure-Api $dir $kind $trial}
+ }
+ foreach($trial in 0..6){
+ $pair=@('RustWindow','ExplorerWindow')
+ if($trial%2){[array]::Reverse($pair)}
+ foreach($kind in $pair){
+ try{Measure-Ui (Fixture "$kind-$trial") $kind $trial}
+ catch{if($kind -eq 'RustWindow'){throw};Write-Host "Explorer UI needs evidence: $($_.Exception.Message)";break}
+ }
+ if(@($rows|Where-Object method -eq ExplorerWindow).Count -le $trial){break}
+ }
+}finally{
+ $rows|Export-Csv "$PSScriptRoot/comparison.csv" -NoTypeInformation
+ foreach($g in ($rows|Where-Object trial -gt 0|Group-Object method)){
+ $a=@($g.Group.ms|Sort-Object)
+ $m=($a[[math]::Floor(($a.Count-1)/2)]+$a[[math]::Floor($a.Count/2)])/2
+ Write-Host "RESULT $($g.Name) n=$($a.Count) median_ms=$m p95_ms=$($a[-1])"
+ }
+ Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}

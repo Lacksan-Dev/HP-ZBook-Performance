@@ -14,12 +14,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Build desktop and compare with Windows
+        working-directory: architecture/shell
+        shell: powershell
+        run: |
+          rustc --edition 2021 -O desktop.rs
+          if ($LASTEXITCODE) { exit 1 }
+          rustc --edition 2021 -O --crate-type cdylib catalog.rs
+          if ($LASTEXITCODE) { exit 1 }
+          ./compare.ps1
       - run: python architecture/cycle.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: Windows-lab
           path: |
+            architecture/shell/desktop.exe
+            architecture/shell/comparison.csv
             architecture/runs/*/*.csv
             architecture/runs/*/report.json
             architecture/runs/*/launcher.exe
