@@ -13,3 +13,9 @@ Use the Architecture lab GitHub workflow on a disposable Windows host. The CSV i
 * Keep timing artifacts separate from the synthetic launcher and switcher results. Measure equivalent functionality on an interactive machine before drawing conclusions about the full shell.
 
 ExplorerControl is a fresh native test host for Microsoft's in-process IExplorerBrowser control. RustWindow and ExplorerControl signal readiness via window titles after their respective list reports 128 entries. RustStandalone separately pairs with ExplorerWindow when explorer.exe exposes its automation window. An embedded Explorer view does not include the entire Explorer process.
+
+## Experimental live taskbar
+
+The bottom row shows up to four visible titled windows in discovery order. Ctrl+1 through Ctrl+4 select them. All or Ctrl+0 opens the full list, including overflow. Use arrows and Enter to activate a window. Window creation, changes of title and closure refresh at 500 ms intervals. Focus changes preserve slots. The shell checks process identity before requesting activation. Foreground policy remains under Windows control. Exit the app to discard all task state.
+
+The timer reuses the existing message loop. A future event-driven alternative should compare idle CPU and update latency before replacing it. This first iteration follows EnumWindows visibility, so tool windows and virtual desktop behavior can differ from Explorer. On a disposable desktop the Windows workflow exercises real window creation, title changes, selection persistence, restore and close. No window titles are logged.

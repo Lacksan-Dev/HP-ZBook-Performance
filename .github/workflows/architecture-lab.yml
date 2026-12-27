@@ -29,6 +29,16 @@ jobs:
           rustc --edition 2021 -O --crate-type cdylib catalog.rs
           if ($LASTEXITCODE) { exit 1 }
           ./compare.ps1
+      - name: Verify live Rust taskbar on a disposable desktop
+        if: always()
+        working-directory: architecture/shell
+        shell: powershell
+        run: |
+          rustc --edition 2021 --test tasks.rs -o task-tests.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./task-tests.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./task-smoke.ps1
       - run: python architecture/cycle.py
         if: always()
       - uses: actions/upload-artifact@v4

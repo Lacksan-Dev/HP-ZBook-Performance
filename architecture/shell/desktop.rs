@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
     ptr::null,
 };
+mod tasks;
+use tasks::{Task, SLOTS};
 type H = isize;
 #[link(name = "user32")]
 extern "system" {
@@ -31,7 +33,12 @@ extern "system" {
     fn GetWindowTextW(h: H, s: *mut u16, n: i32) -> i32;
     fn EnumWindows(f: extern "system" fn(H, H) -> i32, l: H) -> i32;
     fn SetForegroundWindow(h: H) -> i32;
-    fn ShowWindow(h: H, cmd: i32) -> i32;
+    fn GetWindowThreadProcessId(h: H, pid: *mut u32) -> u32;
+    fn GetKeyState(key: i32) -> i16;
+    fn GetCapture() -> H;
+    fn EnableWindow(h: H, enable: i32) -> i32;
+    fn GetDlgCtrlID(h: H) -> i32;
+    fn ShowWindowAsync(h: H, cmd: i32) -> i32;
     fn IsIconic(h: H) -> i32;
     fn SetWindowTextW(h: H, s: *const u16) -> i32;
     fn UpdateWindow(h: H) -> i32;
@@ -84,12 +91,34 @@ extern "system" fn collect(h: H, data: H) -> i32 {
             let mut buf = [0u16; 512];
             let n = GetWindowTextW(h, buf.as_mut_ptr(), 512);
             if n > 0 {
-                (*(data as *mut Vec<(String, H)>))
-                    .push((String::from_utf16_lossy(&buf[..n as usize]), h));
+                let mut pid = 0;
+                if GetWindowThreadProcessId(h, &mut pid) != 0 {
+                    (*(data as *mut Vec<Task>)).push(Task {
+                        hwnd: h,
+                        pid,
+                        title: String::from_utf16_lossy(&buf[..n as usize]),
+                    });
+                }
             }
         }
     }
     1
+}
+fn activate(t: &Task) {
+    // A window can disappear or its handle can be recycled between refreshes.
+    unsafe {
+        let mut pid = 0;
+        if IsWindowVisible(t.hwnd) == 0
+            || GetWindowThreadProcessId(t.hwnd, &mut pid) == 0
+            || pid != t.pid
+        {
+            return;
+        }
+        if IsIconic(t.hwnd) != 0 {
+            ShowWindowAsync(t.hwnd, 9);
+        }
+        SetForegroundWindow(t.hwnd);
+    }
 }
 fn main() {
     unsafe {
@@ -145,19 +174,70 @@ fn main() {
                 0
             );
         }
-        let list = create("LISTBOX", "", 0x50a10101, 12, 58, 820, 470, frame, 9);
+        let list = create("LISTBOX", "", 0x50a10101, 12, 58, 820, 424, frame, 9);
         assert_ne!(list, 0);
+        let slots: [H; SLOTS] = std::array::from_fn(|i| {
+            // BS_NOPREFIX is unavailable for buttons. Escape ampersands at render time.
+            let button = create(
+                "BUTTON",
+                "",
+                0x58010000,
+                12 + 167 * i as i32,
+                490,
+                162,
+                38,
+                frame,
+                20 + i as H,
+            );
+            assert_ne!(button, 0);
+            button
+        });
+        let more = create("BUTTON", "All", 0x50010000, 680, 490, 152, 38, frame, 24);
+        assert_ne!(more, 0);
         let mut mode = 1;
         let mut dirty = true;
         let mut paths = vec![];
-        let mut windows: Vec<(String, H)> = vec![];
+        let mut windows: Vec<Task> = vec![];
+        let mut refresh_tasks = true;
         let mut msg = [0usize; 8];
-        SetTimer(frame, 1, 150, 0);
+        assert_ne!(SetTimer(frame, 1, 500, 0), 0);
         while IsWindow(frame) != 0 {
+            let mut restore = None;
+            if refresh_tasks && GetCapture() == 0 {
+                refresh_tasks = false;
+                let mut snapshot: Vec<Task> = vec![];
+                if EnumWindows(collect, &mut snapshot as *mut _ as H) != 0 {
+                    snapshot.retain(|t| t.hwnd != frame);
+                    let next = tasks::reconcile(&windows, snapshot);
+                    if next != windows {
+                        if mode == 3 && !dirty {
+                            restore = tasks::selection(
+                                &windows,
+                                SendMessageW(list, 0x188, 0, 0) as usize,
+                                &next,
+                            );
+                            dirty = true;
+                        }
+                        for (i, button) in slots.iter().enumerate() {
+                            if next.get(i) == windows.get(i) {
+                                continue;
+                            }
+                            let label = next
+                                .get(i)
+                                .map(|t| t.label(i).replace("&", "&&"))
+                                .unwrap_or_default();
+                            SetWindowTextW(*button, wide(label).as_ptr());
+                            EnableWindow(*button, i32::from(i < next.len()));
+                        }
+                        SetWindowTextW(more, wide(format!("All ({})", next.len())).as_ptr());
+                        windows = next;
+                    }
+                }
+            }
             if dirty {
                 SendMessageW(list, 0x184, 0, 0);
                 paths.clear();
-                windows.clear();
+
                 let mut title = String::from("Lacksan | ");
                 match mode {
                     2 => {
@@ -175,8 +255,6 @@ fn main() {
                     }
                     3 => {
                         title += "Windows";
-                        EnumWindows(collect, &mut windows as *mut _ as H);
-                        windows.retain(|x| x.1 != frame);
                     }
                     _ => {
                         title += &dir.to_string_lossy();
@@ -196,8 +274,13 @@ fn main() {
                         ) >= 0
                     );
                 }
-                for (name, _) in &windows {
-                    SendMessageW(list, 0x180, 0, wide(name).as_ptr() as H);
+                if mode == 3 {
+                    for t in &windows {
+                        assert!(SendMessageW(list, 0x180, 0, wide(&t.title).as_ptr() as H) >= 0);
+                    }
+                    if let Some(i) = restore {
+                        SendMessageW(list, 0x186, i, 0);
+                    }
                 }
                 SetFocus(list);
                 UpdateWindow(list);
@@ -209,12 +292,29 @@ fn main() {
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            if event == 0x113 && h == frame && msg[2] == 1 {
+                refresh_tasks = true;
+                continue;
+            }
+            if event == 0x100 && GetKeyState(0x11) < 0 {
+                match msg[2] {
+                    0x30 => {
+                        mode = 3;
+                        dirty = true;
+                        refresh_tasks = true;
+                        continue;
+                    }
+                    0x31..=0x34 => {
+                        if let Some(task) = windows.get(msg[2] - 0x31) {
+                            activate(task);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let enter = event == 0x100 && msg[2] == 13;
             if (event == 0x202 || enter) && h != list {
-                #[link(name = "user32")]
-                extern "system" {
-                    fn GetDlgCtrlID(h: H) -> i32;
-                }
                 match GetDlgCtrlID(h) {
                     1 => {
                         dir = home.join("Desktop");
@@ -225,7 +325,13 @@ fn main() {
                         mode = 2;
                         dirty = true
                     }
-                    3 => {
+                    20..=23 => {
+                        if let Some(t) = windows.get((GetDlgCtrlID(h) - 20) as usize) {
+                            activate(t);
+                        }
+                    }
+                    3 | 24 => {
+                        refresh_tasks = true;
                         mode = 3;
                         dirty = true
                     }
@@ -234,7 +340,10 @@ fn main() {
                         mode = 1;
                         dirty = true
                     }
-                    5 => dirty = true,
+                    5 => {
+                        refresh_tasks = true;
+                        dirty = true
+                    }
                     _ => {}
                 }
             }
@@ -242,11 +351,10 @@ fn main() {
             DispatchMessageW(msg.as_ptr());
             if h == list && (event == 0x203 || enter) {
                 let i = SendMessageW(list, 0x188, 0, 0) as usize;
-                if let Some((_, target)) = windows.get(i) {
-                    if IsIconic(*target) != 0 {
-                        ShowWindow(*target, 9);
+                if mode == 3 {
+                    if let Some(task) = windows.get(i) {
+                        activate(task);
                     }
-                    SetForegroundWindow(*target);
                 } else if let Some(p) = paths.get(i) {
                     if p.is_dir() {
                         dir = p.clone();
