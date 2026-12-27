@@ -1,0 +1,25 @@
+name: Architecture lab
+on:
+  push:
+    branches: [architecture-lab, main]
+    paths: ['architecture/**', '.github/workflows/architecture-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python architecture/cycle.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Windows-lab
+          path: |
+            architecture/runs/*/*.csv
+            architecture/runs/*/report.json
+            architecture/runs/*/launcher.exe
