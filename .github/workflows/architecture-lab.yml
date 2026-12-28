@@ -29,6 +29,16 @@ jobs:
           rustc --edition 2021 -O --crate-type cdylib catalog.rs
           if ($LASTEXITCODE) { exit 1 }
           ./compare.ps1
+      - name: Verify folder navigation and compare Explorer travel history
+        if: always()
+        working-directory: architecture/shell
+        shell: powershell
+        run: |
+          rustc --edition 2021 --test navigation.rs -o navigation-tests.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./navigation-tests.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./navigation.ps1
       - name: Verify indexed Programs search and shortcut activation
         if: always()
         working-directory: architecture/shell
@@ -68,6 +78,7 @@ jobs:
           path: |
             architecture/shell/desktop.exe
             architecture/shell/comparison.csv
+            architecture/shell/navigation.csv
             architecture/shell/search.csv
             architecture/shell/index-updates.csv
             architecture/shell/task-comparison.csv

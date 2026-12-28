@@ -11,7 +11,20 @@
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"uuid.lib")
 using Microsoft::WRL::ComPtr;
-int run(const wchar_t *path) {
+// History mode lets the probe drive the real Shell travel log. Each query
+// requires both the expected folder PIDL and the expected item count.
+bool matches(IFolderView *view,const std::wstring &path){
+    ComPtr<IPersistFolder2> folder;
+    if (FAILED(view->GetFolder(IID_PPV_ARGS(&folder)))) return false;
+    PIDLIST_ABSOLUTE actual=nullptr;
+    if (FAILED(folder->GetCurFolder(&actual))) return false;
+    PIDLIST_ABSOLUTE expected=ILCreateFromPathW(path.c_str());
+    bool same=actual && expected && ILIsEqual(actual,expected);
+    CoTaskMemFree(expected);
+    CoTaskMemFree(actual);
+    return same;
+}
+int run(const wchar_t *path,bool history) {
     ComPtr<IExplorerBrowser> browser;
     if (FAILED(CoCreateInstance(CLSID_ExplorerBrowser, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&browser)))) return 2;
@@ -28,19 +41,39 @@ int run(const wchar_t *path) {
     int result=5;
     if (SUCCEEDED(hr)) {
         MSG msg{};
+        std::wstring child=std::wstring(path)+L"\\Child";
+        std::wstring target=path;
+        int expectedCount=128;
         SetTimer(host,1,10,nullptr);
         ULONGLONG start=GetTickCount64();
         while (IsWindow(host) && GetMessageW(&msg,nullptr,0,0)>0) {
             if (msg.message==WM_CLOSE && msg.hwnd==host) break;
+            if (history && msg.hwnd==host && result==0 &&
+                ((msg.message==WM_SYSKEYDOWN && (msg.wParam==VK_LEFT || msg.wParam==VK_RIGHT)) ||
+                 (msg.message==WM_KEYDOWN && msg.wParam==VK_RETURN))) {
+                bool initial=msg.wParam==VK_RETURN;
+                bool back=msg.wParam==VK_LEFT;
+                target=back ? std::wstring(path) : child;
+                expectedCount=back ? 128 : 64;
+                auto dest=initial ? ILCreateFromPathW(child.c_str()) : nullptr;
+                UINT flags=initial ? SBSP_ABSOLUTE : (back ? SBSP_NAVIGATEBACK : SBSP_NAVIGATEFORWARD);
+                hr=(initial && !dest) ? E_FAIL : browser->BrowseToIDList(dest,flags);
+                CoTaskMemFree(dest);
+                if (FAILED(hr)) { result=6; break; }
+                result=7;
+                start=GetTickCount64();
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if (result && msg.message==WM_TIMER) {
+            if (result && (msg.message==WM_TIMER || (history && msg.message==WM_APP+120))) {
                 ComPtr<IFolderView> view;
                 int count=0;
                 if (SUCCEEDED(browser->GetCurrentView(IID_PPV_ARGS(&view))) &&
-                    SUCCEEDED(view->ItemCount(SVGIO_ALLVIEW,&count)) && count==128) {
+                    SUCCEEDED(view->ItemCount(SVGIO_ALLVIEW,&count)) && count==expectedCount &&
+                    (!history || matches(view.Get(),target))) {
                     UpdateWindow(host);
-                    SetWindowTextW(host,(std::wstring(L"Explorer control | ")+path).c_str());
+                    SetWindowTextW(host,(std::wstring(L"Explorer control | ")+target).c_str());
                     result=0;
                 } else if (GetTickCount64()-start>10000) break;
             }
@@ -53,8 +86,8 @@ int run(const wchar_t *path) {
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     int n=0;
     auto args=CommandLineToArgvW(GetCommandLineW(),&n);
-    if (!args || n!=2 || FAILED(OleInitialize(nullptr))) return 1;
-    int code=run(args[1]);
+    if (!args || (n!=2 && n!=3) || FAILED(OleInitialize(nullptr))) return 1;
+    int code=run(args[1],n==3 && std::wstring(args[2])==L"--history");
     OleUninitialize();
     LocalFree(args);
     return code;

@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
     ptr::null,
 };
+mod navigation;
+use navigation::{Action, History};
 mod program_watch;
 mod programs;
 mod search_ui;
@@ -127,10 +129,12 @@ fn activate(t: &Task) {
 fn main() {
     unsafe {
         let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
-        let mut dir = std::env::args_os()
+        let start = std::env::args_os()
             .nth(1)
             .map(PathBuf::from)
             .unwrap_or_else(|| home.clone());
+        let mut history = History::new(std::path::absolute(&start).unwrap_or(start));
+        let mut pending = None;
         let create = |class: &str, label: &str, style: u32, x, y, w, h, parent, id| {
             CreateWindowExW(
                 0,
@@ -159,24 +163,32 @@ fn main() {
             0,
         );
         assert_ne!(frame, 0);
-        for (i, label) in ["Desktop", "Programs", "Windows", "Up", "Refresh"]
-            .iter()
-            .enumerate()
+        // Keep the established control IDs for automation and keyboard handling.
+        let mut toolbar = [0; 8];
+        for (i, (id, label)) in [
+            (6, "Back"),
+            (7, "Forward"),
+            (4, "Up"),
+            (1, "Desktop"),
+            (2, "Programs"),
+            (3, "Windows"),
+            (5, "Refresh"),
+        ]
+        .iter()
+        .enumerate()
         {
-            assert_ne!(
-                create(
-                    "BUTTON",
-                    label,
-                    0x50010000,
-                    12 + 166 * i as i32,
-                    10,
-                    158,
-                    38,
-                    frame,
-                    i as H + 1
-                ),
-                0
+            toolbar[*id] = create(
+                "BUTTON",
+                label,
+                0x50010000,
+                12 + 118 * i as i32,
+                10,
+                112,
+                38,
+                frame,
+                *id as H,
             );
+            assert_ne!(toolbar[*id], 0);
         }
         let list = create("LISTBOX", "", 0x50a10101, 12, 58, 820, 424, frame, 9);
         assert_ne!(list, 0);
@@ -225,6 +237,24 @@ fn main() {
         #[cfg(task_metrics)]
         let mut scans = 0isize;
         while IsWindow(frame) != 0 {
+            let mut loaded = None;
+            if let Some(action) = pending.take() {
+                match history.navigate(action, files) {
+                    Ok(Some(entries)) => {
+                        loaded = Some(entries);
+                        mode = 1;
+                        dirty = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let warning = format!(
+                            "Lacksan | {} (destination unavailable)",
+                            history.current().display()
+                        );
+                        SetWindowTextW(frame, wide(warning).as_ptr());
+                    }
+                }
+            }
             let mut restore = None;
             if refresh_tasks && GetCapture() == 0 {
                 refresh_tasks = false;
@@ -299,8 +329,8 @@ fn main() {
                         title += "Windows";
                     }
                     _ => {
-                        title += &dir.to_string_lossy();
-                        match files(&dir) {
+                        title += &history.current().to_string_lossy();
+                        match loaded.map_or_else(|| files(history.current()), Ok) {
                             Ok(v) => paths = v,
                             Err(_) => title += " (unavailable)",
                         }
@@ -315,6 +345,17 @@ fn main() {
                             wide(path.file_name().unwrap()).as_ptr() as H
                         ) >= 0
                     );
+                }
+                EnableWindow(toolbar[6], i32::from(mode == 1 && history.can_back()));
+                EnableWindow(toolbar[7], i32::from(mode == 1 && history.can_forward()));
+                EnableWindow(
+                    toolbar[4],
+                    i32::from(mode == 1 && history.current().parent().is_some()),
+                );
+                if mode == 1 {
+                    if let Some(i) = history.selection(&paths) {
+                        SendMessageW(list, 0x186, i, 0);
+                    }
                 }
                 if mode == 3 {
                     for t in &windows {
@@ -334,6 +375,26 @@ fn main() {
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            if mode == 1 {
+                let selected = SendMessageW(list, 0x188, 0, 0) as usize;
+                history.remember(paths.get(selected));
+                // WM_SYSKEYDOWN with the Alt context bit. Leave IME and text editing alone.
+                if event == 0x104 && msg[3] & (1 << 29) != 0 {
+                    pending = match msg[2] {
+                        0x25 => Some(Action::Back),
+                        0x27 => Some(Action::Forward),
+                        0x26 => Some(Action::Up),
+                        _ => None,
+                    };
+                    if pending.is_some() {
+                        continue;
+                    }
+                }
+                if event == 0x100 && msg[2] == 0x74 {
+                    dirty = true;
+                    continue;
+                }
+            }
             if h == frame && event == program_watch::READY {
                 if let Some(next) = program_watch.as_ref().and_then(|w| w.take()) {
                     if searching && catalog != next {
@@ -425,9 +486,7 @@ fn main() {
             if (event == 0x202 || enter) && h != list && h != edit {
                 match GetDlgCtrlID(h) {
                     1 => {
-                        dir = home.join("Desktop");
-                        mode = 1;
-                        dirty = true
+                        pending = Some(Action::Open(home.join("Desktop")));
                     }
                     2 => {
                         mode = 2;
@@ -443,11 +502,9 @@ fn main() {
                         mode = 3;
                         dirty = true
                     }
-                    4 => {
-                        dir.pop();
-                        mode = 1;
-                        dirty = true
-                    }
+                    4 if mode == 1 => pending = Some(Action::Up),
+                    6 if mode == 1 => pending = Some(Action::Back),
+                    7 if mode == 1 => pending = Some(Action::Forward),
                     5 => {
                         if mode == 2 {
                             if let Some(worker) = &program_watch {
@@ -485,9 +542,8 @@ fn main() {
                         continue;
                     }
                     if p.is_dir() {
-                        dir = p.clone();
-                        mode = 1;
-                        dirty = true
+                        history.remember(Some(p));
+                        pending = Some(Action::Open(p.clone()));
                     } else if ShellExecuteW(frame, null(), wide(p).as_ptr(), null(), null(), 1)
                         <= 32
                     {
