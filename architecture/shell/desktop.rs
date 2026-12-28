@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
     ptr::null,
 };
+mod programs;
+mod search_ui;
 mod task_events;
 mod tasks;
 use tasks::{Task, SLOTS};
@@ -84,6 +86,19 @@ fn shortcuts(p: &Path, v: &mut Vec<PathBuf>, depth: u8) {
             }
         }
     }
+}
+fn load_programs() -> programs::Programs {
+    let mut shortcuts_found = vec![];
+    for key in ["APPDATA", "ProgramData"] {
+        if let Some(root) = std::env::var_os(key) {
+            shortcuts(
+                &PathBuf::from(root).join(r"Microsoft\Windows\Start Menu\Programs"),
+                &mut shortcuts_found,
+                12,
+            );
+        }
+    }
+    programs::Programs::build(shortcuts_found)
 }
 extern "system" fn collect(h: H, data: H) -> i32 {
     // EnumWindows calls synchronously with our live local vector.
@@ -177,6 +192,22 @@ fn main() {
         }
         let list = create("LISTBOX", "", 0x50a10101, 12, 58, 820, 424, frame, 9);
         assert_ne!(list, 0);
+        let edit = create(
+            "EDIT",
+            "",
+            0x40810080,
+            12,
+            58,
+            820,
+            30,
+            frame,
+            search_ui::EDIT_ID,
+        );
+        assert_ne!(edit, 0);
+        search_ui::init(frame, edit);
+        let mut catalog = None;
+        let mut query = String::new();
+        let mut searching = false;
         let slots: [H; SLOTS] = std::array::from_fn(|i| {
             // BS_NOPREFIX is unavailable for buttons. Escape ampersands at render time.
             let button = create(
@@ -250,23 +281,25 @@ fn main() {
                 }
             }
             if dirty {
-                SendMessageW(list, 0x184, 0, 0);
+                if searching != (mode == 2) {
+                    searching = mode == 2;
+                    search_ui::layout(list, edit, searching);
+                    if !searching {
+                        query.clear();
+                        SetWindowTextW(edit, wide("").as_ptr());
+                    }
+                }
+                if !searching {
+                    SendMessageW(list, 0x184, 0, 0);
+                }
                 paths.clear();
 
                 let mut title = String::from("Lacksan | ");
                 match mode {
                     2 => {
                         title += "Programs";
-                        for key in ["APPDATA", "ProgramData"] {
-                            if let Some(d) = std::env::var_os(key) {
-                                shortcuts(
-                                    &PathBuf::from(d)
-                                        .join(r"Microsoft\Windows\Start Menu\Programs"),
-                                    &mut paths,
-                                    12,
-                                )
-                            }
-                        }
+                        let apps = catalog.get_or_insert_with(load_programs);
+                        search_ui::render(list, apps, &query);
                     }
                     3 => {
                         title += "Windows";
@@ -297,7 +330,7 @@ fn main() {
                         SendMessageW(list, 0x186, i, 0);
                     }
                 }
-                SetFocus(list);
+                SetFocus(if searching { edit } else { list });
                 UpdateWindow(list);
                 SetWindowTextW(frame, wide(title).as_ptr());
                 dirty = false;
@@ -307,12 +340,33 @@ fn main() {
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            if searching && (event == search_ui::CHANGED || event == 0x100 || event == 0x203) {
+                // Check synchronously before activation even if EN_CHANGE is still queued.
+                let current = search_ui::query(edit);
+                if query != current {
+                    query = current;
+                    search_ui::render(list, catalog.as_ref().unwrap(), &query);
+                }
+            }
+            if event == search_ui::CHANGED {
+                continue;
+            }
             if watch.refresh(h, event, msg[2]) {
                 refresh_tasks = true;
                 continue;
             }
             if event == 0x100 && GetKeyState(0x11) < 0 {
                 match msg[2] {
+                    0x46 => {
+                        if searching {
+                            SetFocus(edit);
+                            SendMessageW(edit, 0xb1, 0, -1);
+                        } else {
+                            mode = 2;
+                            dirty = true;
+                        }
+                        continue;
+                    }
                     0x30 => {
                         mode = 3;
                         dirty = true;
@@ -328,8 +382,41 @@ fn main() {
                     _ => {}
                 }
             }
+            if searching && event == 0x100 && (h == edit || h == list) {
+                if h == edit && search_ui::composing(edit) {
+                    TranslateMessage(msg.as_ptr());
+                    DispatchMessageW(msg.as_ptr());
+                    continue;
+                }
+                match msg[2] {
+                    27 => {
+                        if query.is_empty() {
+                            mode = 1;
+                            dirty = true;
+                        } else {
+                            SetWindowTextW(edit, wide("").as_ptr());
+                            SetFocus(edit);
+                        }
+                        continue;
+                    }
+                    9 => {
+                        SetFocus(if h == edit { list } else { edit });
+                        continue;
+                    }
+                    38 | 40 if h == edit => {
+                        let count = SendMessageW(list, 0x18b, 0, 0);
+                        if count > 0 {
+                            let i = SendMessageW(list, 0x188, 0, 0);
+                            let delta = if msg[2] == 40 { 1 } else { -1 };
+                            SendMessageW(list, 0x186, (i + delta).clamp(0, count - 1) as usize, 0);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let enter = event == 0x100 && msg[2] == 13;
-            if (event == 0x202 || enter) && h != list {
+            if (event == 0x202 || enter) && h != list && h != edit {
                 match GetDlgCtrlID(h) {
                     1 => {
                         dir = home.join("Desktop");
@@ -356,21 +443,43 @@ fn main() {
                         dirty = true
                     }
                     5 => {
+                        if mode == 2 {
+                            catalog = None;
+                        }
                         refresh_tasks = true;
                         dirty = true
                     }
                     _ => {}
                 }
             }
-            TranslateMessage(msg.as_ptr());
-            DispatchMessageW(msg.as_ptr());
-            if h == list && (event == 0x203 || enter) {
+            let edit_enter = searching && h == edit && enter;
+            if !edit_enter {
+                TranslateMessage(msg.as_ptr());
+                DispatchMessageW(msg.as_ptr());
+            }
+            if edit_enter || (h == list && (event == 0x203 || enter)) {
                 let i = SendMessageW(list, 0x188, 0, 0) as usize;
                 if mode == 3 {
                     if let Some(task) = windows.get(i) {
                         activate(task);
                     }
-                } else if let Some(p) = paths.get(i) {
+                } else if let Some(p) = if searching {
+                    catalog
+                        .as_ref()
+                        .unwrap()
+                        .matches(&query)
+                        .get(i)
+                        .map(|entry| &entry.path)
+                } else {
+                    paths.get(i)
+                } {
+                    if searching && !p.is_file() {
+                        SetWindowTextW(
+                            frame,
+                            wide("Lacksan | Missing shortcut. Use Refresh.").as_ptr(),
+                        );
+                        continue;
+                    }
                     if p.is_dir() {
                         dir = p.clone();
                         mode = 1;

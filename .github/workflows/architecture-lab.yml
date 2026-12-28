@@ -29,6 +29,16 @@ jobs:
           rustc --edition 2021 -O --crate-type cdylib catalog.rs
           if ($LASTEXITCODE) { exit 1 }
           ./compare.ps1
+      - name: Verify indexed Programs search and shortcut activation
+        if: always()
+        working-directory: architecture/shell
+        shell: powershell
+        run: |
+          rustc --edition 2021 --test programs.rs -o program-tests.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./program-tests.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./search-smoke.ps1
       - name: Verify live Rust taskbar on a disposable desktop
         if: always()
         working-directory: architecture/shell
@@ -58,6 +68,7 @@ jobs:
           path: |
             architecture/shell/desktop.exe
             architecture/shell/comparison.csv
+            architecture/shell/search.csv
             architecture/shell/task-comparison.csv
             architecture/runs/*/*.csv
             architecture/runs/*/report.json
