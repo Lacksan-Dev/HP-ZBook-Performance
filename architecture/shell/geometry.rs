@@ -1,0 +1,153 @@
+// Recompute from logical units on every pass, never from rounded child positions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxPx {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+impl BoxPx {
+    pub fn fit(self, work: Self) -> Self {
+        let w = self.w.min(work.w);
+        let h = self.h.min(work.h);
+        Self {
+            x: self.x.clamp(work.x, work.x + work.w - w),
+            y: self.y.clamp(work.y, work.y + work.h - h),
+            w,
+            h,
+        }
+    }
+}
+
+pub fn px(value: i32, dpi: u32) -> i32 {
+    (value * dpi.clamp(96, 768) as i32 + 48) / 96
+}
+
+pub struct Layout {
+    pub tools: [BoxPx; 7],
+    pub tasks: [BoxPx; 5],
+    pub search: BoxPx,
+    pub label: BoxPx,
+    pub address: BoxPx,
+    pub content: BoxPx,
+    pub spacing: (i32, i32),
+}
+
+impl Layout {
+    pub fn new(width: i32, height: i32, dpi: u32, input: bool) -> Self {
+        let scale = |n| px(n, dpi);
+        let x = scale(12);
+        let w = (width - 2 * x).max(1);
+        let gap = scale(6);
+        let row = |i: usize, count: i32, y| {
+            let edge = |k| (w + gap) * k / count;
+            let n = i as i32;
+            BoxPx {
+                x: x + edge(n),
+                y,
+                w: (edge(n + 1) - edge(n) - gap).max(1),
+                h: scale(38),
+            }
+        };
+        let tasks_y = height - scale(50);
+        let search = BoxPx {
+            x,
+            y: scale(58),
+            w,
+            h: scale(30),
+        };
+        let label = BoxPx {
+            w: scale(88),
+            ..search
+        };
+        let address = BoxPx {
+            x: x + label.w,
+            w: (w - label.w).max(1),
+            ..search
+        };
+        let top = if input { scale(96) } else { search.y };
+        let content = BoxPx {
+            x,
+            y: top,
+            w,
+            h: (tasks_y - scale(8) - top).max(1),
+        };
+        // Reserve the scrollbar before dividing the remaining horizontal slack.
+        let usable = (w - scale(24)).max(1);
+        let columns = (usable / scale(112)).max(1);
+        Self {
+            tools: std::array::from_fn(|i| row(i, 7, scale(10))),
+            tasks: std::array::from_fn(|i| row(i, 5, tasks_y)),
+            search,
+            label,
+            address,
+            content,
+            spacing: (usable / columns, scale(84)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scaled_edges_and_gaps_stay_inside_client() {
+        for dpi in [96, 120, 144, 168, 192, 240, 288, 384] {
+            for width in [592, 844, 1291, 1920] {
+                for input in [true, false] {
+                    let w = px(width, dpi);
+                    let h = px(310, dpi);
+                    let l = Layout::new(w, h, dpi, input);
+                    for row in [&l.tools[..], &l.tasks[..]] {
+                        assert_eq!(row[0].x, px(12, dpi));
+                        assert!(row
+                            .windows(2)
+                            .all(|a| a[0].x + a[0].w + px(6, dpi) == a[1].x));
+                        let last = row.last().unwrap();
+                        assert_eq!(last.x + last.w, w - px(12, dpi));
+                    }
+                    assert!(l.tools[0].y + l.tools[0].h <= l.search.y);
+                    assert_eq!(l.label.x + l.label.w, l.address.x);
+                    assert_eq!(l.address.x + l.address.w, w - px(12, dpi));
+                    assert!(
+                        l.content.y
+                            >= if input {
+                                l.search.y + l.search.h
+                            } else {
+                                l.search.y
+                            }
+                    );
+                    assert!(l.content.y + l.content.h < l.tasks[0].y);
+                    assert!(l.tasks[0].y + l.tasks[0].h < h);
+                    assert!(l.spacing.0 >= px(112, dpi) && l.spacing.1 == px(84, dpi));
+                }
+            }
+        }
+    }
+    #[test]
+    fn negative_monitor_and_oversized_suggestion() {
+        let work = BoxPx {
+            x: -1280,
+            y: -50,
+            w: 1280,
+            h: 760,
+        };
+        let proposed = BoxPx {
+            x: -450,
+            y: -80,
+            w: 860,
+            h: 1210,
+        };
+        let fitted = proposed.fit(work);
+        assert_eq!(
+            fitted,
+            BoxPx {
+                x: -860,
+                y: -50,
+                w: 860,
+                h: 760
+            }
+        );
+        assert_eq!(fitted.fit(work), fitted);
+    }
+}

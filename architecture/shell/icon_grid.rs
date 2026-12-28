@@ -1,4 +1,4 @@
-// System image list indexes only. Never resolve icon locations from a shortcut.
+// Private DPI-sized copies of four stock icons. Never resolve icon locations from a shortcut.
 use super::{
     folder_items::{desktop, Desktop, GRID_LIMIT},
     wide, H,
@@ -78,49 +78,75 @@ fn category(path: &Path, folder: bool) -> usize {
         _ => 3,
     }
 }
+#[link(name = "comctl32")]
+extern "system" {
+    fn ImageList_Create(cx: i32, cy: i32, flags: u32, initial: i32, grow: i32) -> H;
+    fn ImageList_ReplaceIcon(list: H, index: i32, icon: H) -> i32;
+    fn ImageList_Destroy(list: H) -> i32;
+}
+#[link(name = "user32")]
+extern "system" {
+    fn CopyImage(image: H, kind: u32, w: i32, h: i32, flags: u32) -> H;
+    fn DestroyIcon(icon: H) -> i32;
+}
 pub struct Icons {
     pub list: H,
-    indices: [i32; 4],
+    pub size: i32,
 }
 impl Icons {
-    pub fn load() -> Option<Self> {
+    pub fn load(size: i32) -> Option<Self> {
         unsafe {
             if CoInitializeEx(null_mut(), 2) < 0 {
                 return None;
             }
-            let mut icons = Self {
-                list: 0,
-                indices: [0; 4],
+            let icons = Self {
+                list: ImageList_Create(size, size, 0x21, 4, 1),
+                size,
             };
+            if icons.list == 0 {
+                return None;
+            }
             for (i, name) in ["Folder", "Link.lnk", "App.exe", "Document"]
                 .into_iter()
                 .enumerate()
             {
                 let mut info: FileInfo = std::mem::zeroed();
-                // SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES, large icons.
-                let list = SHGetFileInfoW(
+                // SHGFI_ICON | SHGFI_USEFILEATTRIBUTES. Use only generic names.
+                if SHGetFileInfoW(
                     wide(name).as_ptr(),
                     if i == 0 { 16 } else { 128 },
                     &mut info,
                     std::mem::size_of::<FileInfo>() as u32,
-                    0x4010,
-                );
-                if list == 0 || (i > 0 && list != icons.list) {
+                    0x110,
+                ) == 0
+                    || info.icon == 0
+                {
                     return None;
                 }
-                icons.list = list;
-                icons.indices[i] = info.index;
+                let scaled = CopyImage(info.icon, 1, size, size, 0);
+                DestroyIcon(info.icon);
+                if scaled == 0 {
+                    return None;
+                }
+                let index = ImageList_ReplaceIcon(icons.list, -1, scaled);
+                DestroyIcon(scaled);
+                if index != i as i32 {
+                    return None;
+                }
             }
             Some(icons)
         }
     }
     pub fn index(&self, path: &Path, folder: bool) -> i32 {
-        self.indices[category(path, folder)]
+        category(path, folder) as i32
     }
 }
 impl Drop for Icons {
     fn drop(&mut self) {
         unsafe {
+            if self.list != 0 {
+                ImageList_Destroy(self.list);
+            }
             CoUninitialize();
         }
     }

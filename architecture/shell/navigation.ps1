@@ -18,6 +18,27 @@ public static class Nav {
  [DllImport("user32.dll",EntryPoint="SendMessageW",CharSet=CharSet.Unicode,ExactSpelling=true)] public static extern IntPtr ReadText(IntPtr h,int m,IntPtr w,StringBuilder s);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern bool SetProp(IntPtr h,string key,IntPtr value);
  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible a);
+ [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
+ [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
+ [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int width,int height,uint flags);
+ static Rect Bounds(IntPtr frame,int id) {
+  Rect r;
+  IntPtr h=GetDlgItem(frame,id);
+  if(!IsWindowVisible(h) || !GetWindowRect(h,out r) || r.right<=r.left || r.bottom<=r.top)
+    throw new Exception("Missing layout control "+id);
+  return r;
+ }
+ public static int CheckGrid(IntPtr frame) {
+  Rect grid=Bounds(frame,14), address=Bounds(frame,12), first=Bounds(frame,6), last=Bounds(frame,5), tasks=Bounds(frame,24);
+  if(first.bottom>=address.top || address.bottom>=grid.top || grid.bottom>=tasks.top ||
+     first.left!=grid.left || grid.right!=last.right || grid.right!=tasks.right || grid.right!=address.right)
+    throw new Exception("Control overlap or edge mismatch");
+  return grid.right-grid.left;
+ }
+ public static int ResizeGrid(IntPtr frame,int width,int height) {
+  if(!SetWindowPos(frame,IntPtr.Zero,0,0,width,height,0x16))throw new Exception("Native resize failed");
+  return CheckGrid(frame);
+ }
  public static string RowName(IntPtr h,int child){
   Guid iid=typeof(Accessibility.IAccessible).GUID;
   Accessibility.IAccessible a;
@@ -561,6 +582,53 @@ function Test-MergedDesktop($personal,$public,$target) {
         Write-Host 'MERGED PASS missing root recovery, interleaved selection, public folder and Back, personal precedence, public activation, stale selection cleared'
     }finally{Close-Host $app}
 }
+function Test-Display($folder) {
+    # Keep injected DPI values out of desktop.exe and measured trials.
+    $app=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('"'+$folder+'" --desktop') -PassThru
+    try {
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            [Threading.Thread]::Sleep(5)
+            $app.Refresh()
+            if($app.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Layout probe unavailable'}
+        }while($app.MainWindowHandle -eq [intptr]::Zero)
+        $frame=$app.MainWindowHandle
+        $apps=@{Rust=$app}
+        $frames=@{Rust=$frame}
+        $grid=Await-Control $frame 14
+        $lists=@{Rust=[Nav]::GetDlgItem($frame,9)}
+        Await-View Rust $folder 128
+        Send-Key $grid 35
+        Wait-Selection $grid 127
+        $small=[Nav]::ResizeGrid($frame,710,440)
+        $large=[Nav]::ResizeGrid($frame,1010,680)
+        if($large -le $small){throw 'Grid width failed to grow with the frame'}
+        Wait-Selection $grid 127
+        foreach($dpi in 96,120,144,192,96){
+            $expected=[int]($dpi/3)
+            if(![Nav]::PostMessage($frame,0x807c,[intptr]$dpi,[intptr]::Zero)){throw 'Scale probe delivery failed'}
+            $timer.Restart()
+            while([Nav]::GetProp($frame,'Lacksan.Probe.IconSize').ToInt32() -ne $expected){
+                if($app.HasExited -or $timer.ElapsedMilliseconds -gt 5000){throw "DPI $dpi image size mismatch"}
+                [Threading.Thread]::Sleep(2)
+            }
+            $spacing=[Nav]::List($grid,0x1033,[intptr]::Zero,[intptr]::Zero).ToInt32()
+            $x=$spacing -band 65535
+            $y=$spacing -shr 16
+            if($x -lt 112*$dpi/96 -or $y -ne 84*$dpi/96){throw "DPI $dpi spacing $x x $y"}
+            [Nav]::CheckGrid($frame)
+            Wait-Selection $grid 127
+            if([Nav]::RowName($grid,128) -cne 'zzzFolder'){throw 'DPI changed accessible identity'}
+            Write-Host "LAYOUT simulated_dpi=$dpi icon_px=$expected cell_px=$x,$y"
+        }
+        Send-Key $grid 13
+        Await-View Rust (Join-Path $folder 'zzzFolder') 0
+        Send-Key $lists.Rust 37 $true
+        Await-View Rust $folder 128
+        Wait-Selection $grid 127
+        Write-Host "LAYOUT PASS native resize widths=$small,$large synthetic scale round trip, selection, activation and Back"
+    }finally{Close-Host $app}
+}
 function Test-DesktopGrid {
     $fixture=Join-Path $root 'Grid'
     $first=Join-Path $fixture '000Folder'
@@ -634,6 +702,7 @@ function Test-DesktopGrid {
         Write-Host "GRID $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
     }
 
+    Test-Display $fixture
     # Launch only a generated marker program through a fixture shortcut.
     $target=Join-Path $root 'GridTarget.exe'
     Add-Type -OutputAssembly $target -OutputType WindowsApplication -TypeDefinition @'

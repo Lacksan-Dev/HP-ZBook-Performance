@@ -13,7 +13,6 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn PostMessageW(h: H, m: u32, w: usize, l: H) -> i32;
-    fn MoveWindow(h: H, x: i32, y: i32, w: i32, height: i32, repaint: i32) -> i32;
     fn ShowWindow(h: H, cmd: i32) -> i32;
 }
 #[link(name = "imm32")]
@@ -57,14 +56,12 @@ pub fn init(frame: H, edit: H) {
         );
     }
 }
-pub fn layout(list: H, edit: H, label: H, address: H, search: bool, folder: bool) {
+pub fn show_inputs(edit: H, label: H, address: H, search: bool, folder: bool) {
     unsafe {
         ShowWindow(edit, if search { 5 } else { 0 });
         for h in [label, address] {
             ShowWindow(h, if folder { 5 } else { 0 });
         }
-        let top = if search || folder { 96 } else { 58 };
-        MoveWindow(list, 12, top, 820, 482 - top, 1);
     }
 }
 pub fn query(edit: H) -> String {

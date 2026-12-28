@@ -215,7 +215,7 @@ unsafe fn create_grid(frame: H, icons: &Icons) -> H {
         return 0;
     }
     // LVS_ICON | LVS_AUTOARRANGE | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
-    // LVS_SHAREIMAGELISTS. Windows owns the image list.
+    // LVS_SHAREIMAGELISTS. View owns the image list.
     let h = CreateWindowExW(
         0,
         wide("SysListView32").as_ptr(),
@@ -232,7 +232,6 @@ unsafe fn create_grid(frame: H, icons: &Icons) -> H {
     );
     if h != 0 {
         SendMessageW(h, 0x1003, 0, icons.list);
-        SendMessageW(h, 0x1035, 0, (84 << 16) | 112);
     }
     h
 }
@@ -277,6 +276,7 @@ unsafe fn populate_grid(
 pub struct View {
     grid: H,
     icons: Option<Icons>,
+    icon_size: i32,
     showing_grid: bool,
     pub handle: H,
     pub active: bool,
@@ -286,9 +286,22 @@ impl View {
         Self {
             grid: 0,
             icons: None,
+            icon_size: 32,
             showing_grid: false,
             handle: 0,
             active: false,
+        }
+    }
+    pub unsafe fn scale_icons(&mut self, size: i32) {
+        self.icon_size = size;
+        if self.icons.as_ref().is_some_and(|icons| icons.size != size) {
+            // Keep the old list attached if allocation fails. Indices are stable.
+            if let Some(next) = Icons::load(size) {
+                if self.grid != 0 {
+                    SendMessageW(self.grid, 0x1003, 0, next.list);
+                }
+                self.icons = Some(next);
+            }
         }
     }
     // Return the control which should receive keyboard input and repaint.
@@ -305,7 +318,7 @@ impl View {
         self.active = false;
         if let Some(folders) = folders {
             if self.icons.is_none() {
-                self.icons = Icons::load();
+                self.icons = Icons::load(self.icon_size);
             }
             if let Some(icons) = &self.icons {
                 if self.grid == 0 {

@@ -1,9 +1,11 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod address;
 mod directory_events;
+mod display;
 mod folder_items;
 mod folder_load;
 mod folder_watch;
+mod geometry;
 mod icon_grid;
 const LOAD_READY: u32 = 0x8000 + 45;
 use std::{
@@ -226,10 +228,11 @@ fn main() {
                 null(),
             )
         };
+        display::enable();
         let frame = create(
             "STATIC",
             "Lacksan Shell",
-            0x10ca0000,
+            0x12cf0000,
             60,
             60,
             860,
@@ -310,6 +313,8 @@ fn main() {
         });
         let more = create("BUTTON", "All", 0x50010000, 680, 490, 152, 38, frame, 24);
         assert_ne!(more, 0);
+        let mut display = display::Display::init(frame);
+        view.scale_icons(geometry::px(32, display.dpi));
         let mut mode = 1;
         let mut dirty = true;
         let mut paths: Rc<Vec<PathBuf>> = Rc::default();
@@ -524,9 +529,10 @@ fn main() {
                 let old_list = list;
                 let had_focus = GetFocus() == old_list;
                 list = plain;
-                if layout_mode != mode {
+                let changed_mode = layout_mode != mode;
+                if changed_mode {
                     layout_mode = mode;
-                    search_ui::layout(list, edit, label, address, mode == 2, mode == 1);
+                    search_ui::show_inputs(edit, label, address, mode == 2, mode == 1);
                     if searching && mode != 2 {
                         query.clear();
                         SetWindowTextW(edit, wide("").as_ptr());
@@ -604,6 +610,9 @@ fn main() {
                     top,
                     grid.then_some(&directory_hints),
                 );
+                if changed_mode || list != old_list {
+                    display.apply(frame, &mut view, None);
+                }
                 if !view.active && mode == 1 && !paths.is_empty() {
                     // LB_INITSTORAGE accepts a capacity hint, including UTF-16 strings.
                     SendMessageW(
@@ -663,6 +672,16 @@ fn main() {
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            if h == frame && event == display::CHANGED {
+                display.apply(frame, &mut view, None);
+                continue;
+            }
+            #[cfg(load_probe)]
+            if h == frame && event == 0x807c && matches!(msg[2], 96 | 120 | 144 | 192) {
+                display.apply(frame, &mut view, Some(msg[2] as u32));
+                display::report(frame);
+                continue;
+            }
             // CI-only handshake measures arrival in the UI loop independently of row count.
             #[cfg(startup_probe)]
             if h == frame && event == 0x8000 + 123 {
