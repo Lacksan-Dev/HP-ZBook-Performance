@@ -57,15 +57,14 @@ pub fn init(frame: H, edit: H) {
         );
     }
 }
-pub fn layout(list: H, edit: H, enabled: bool) {
+pub fn layout(list: H, edit: H, label: H, address: H, search: bool, folder: bool) {
     unsafe {
-        if enabled {
-            MoveWindow(list, 12, 96, 820, 386, 1);
-            ShowWindow(edit, 5);
-        } else {
-            ShowWindow(edit, 0);
-            MoveWindow(list, 12, 58, 820, 424, 1);
+        ShowWindow(edit, if search { 5 } else { 0 });
+        for h in [label, address] {
+            ShowWindow(h, if folder { 5 } else { 0 });
         }
+        let top = if search || folder { 96 } else { 58 };
+        MoveWindow(list, 12, top, 820, 482 - top, 1);
     }
 }
 pub fn query(edit: H) -> String {

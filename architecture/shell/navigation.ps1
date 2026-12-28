@@ -14,6 +14,7 @@ public static class Nav {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,string s);
  [DllImport("user32.dll",EntryPoint="SendMessageW")] public static extern IntPtr List(IntPtr h,int m,IntPtr w,IntPtr l);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr h,string key);
+ [DllImport("user32.dll",EntryPoint="SendMessageW",CharSet=CharSet.Unicode,ExactSpelling=true)] public static extern IntPtr ReadText(IntPtr h,int m,IntPtr w,StringBuilder s);
  public static bool Ready(IntPtr frame,IntPtr list,string title,int count) {
   var s=new StringBuilder(1024);
   GetWindowText(frame,s,s.Capacity);
@@ -25,6 +26,7 @@ public static class Nav {
 $apps=@{}
 $frames=@{}
 $lists=@{}
+$direct=[Collections.Generic.List[object]]::new()
 $updates=[Collections.Generic.List[object]]::new()
 $rows=[Collections.Generic.List[object]]::new()
 $root=Join-Path $env:TEMP ('FolderLab-'+[guid]::NewGuid())
@@ -126,6 +128,94 @@ function Test-Changes {
     if([Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt').ToInt32() -lt 0){throw 'Missing restored path'}
     Write-Host 'FOLDERWATCH PASS selection, rename and 32-file burst'
 }
+function Set-AddressText([string]$text){
+    if([Nav]::SendMessage($address,12,[intptr]::Zero,$text) -eq [intptr]::Zero){throw 'Address delivery failed'}
+}
+function Assert-Address([string]$text){
+    $buffer=[Text.StringBuilder]::new(32768)
+    $null=[Nav]::ReadText($address,13,[intptr]$buffer.Capacity,$buffer)
+    if($buffer.ToString() -cne $text){throw 'Address mismatch'}
+}
+function Measure-Address {
+    foreach($round in 0..10){
+        $order=if($round%2){'Rust','ExplorerControl'}else{'ExplorerControl','Rust'}
+        foreach($direction in 'Parent','Child'){
+            $toChild=$direction -eq 'Child'
+            $target=if($toChild){$child}else{$root}
+            $expected=if($toChild){64}else{128}
+            foreach($side in $order){
+                $timer=$null
+                $status='failed'
+                try{
+                    if($side -eq 'Rust'){Set-AddressText $target}
+                    $timer=[Diagnostics.Stopwatch]::StartNew()
+                    if($side -eq 'Rust'){
+                        Send-Key $address 13
+                    }elseif(![Nav]::PostMessage($frames.ExplorerControl,0x807a,[intptr][int]$toChild,[intptr]::Zero)){
+                        throw 'Direct browse delivery failed'
+                    }
+                    Await-View $side $target $expected
+                    $timer.Stop()
+                    if($side -eq 'Rust'){Assert-Address $target}
+                    $status='ok'
+                }finally{
+                    $elapsed=if($timer){$timer.Elapsed.TotalMilliseconds}else{$null}
+                    $direct.Add([pscustomobject]@{operation=$direction;variant=$side;trial=$round;ms=$elapsed;status=$status})
+                }
+            }
+        }
+    }
+    foreach($direction in 'Parent','Child'){
+        foreach($side in 'Rust','ExplorerControl'){
+            $a=@($direct|Where-Object {$_.trial -gt 0 -and $_.operation -eq $direction -and $_.variant -eq $side -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+            if($a.Count -ne 10){throw 'Incomplete direct pairs'}
+            Write-Host "ADDRESS $direction $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+        }
+    }
+}
+function Test-Address {
+    # Entering an unavailable path or a file keeps Forward and the draft intact.
+    Send-Key $lists.Rust 37 $true
+    Await-View Rust $root 128
+    foreach($bad in 'MissingFolder','parent1.txt','C:relative'){
+        Set-AddressText $bad
+        Send-Key $address 13
+        Await-View Rust ($root+' (destination unavailable)') 128
+        Assert-Address $bad
+        Send-Key $address 27
+        Await-View Rust $root 128
+        Assert-Address $root
+    }
+    Send-Key $lists.Rust 39 $true
+    Await-View Rust $child 64
+    Assert-Address $child
+    $name=([string][char]0x6771)+[char]0x4eac+' Files'
+    $nested=Join-Path $child $name
+    $draft='"'+$name+'"'
+    Set-AddressText $draft
+    $null=[IO.Directory]::CreateDirectory($nested)
+    Await-View Rust $child 65
+    Assert-Address $draft
+    Send-Key $address 13
+    Await-View Rust $nested 0
+    Assert-Address $nested
+    Set-AddressText '..'
+    Send-Key $address 13
+    Await-View Rust $child 65
+    Assert-Address $child
+    [IO.Directory]::Delete($nested)
+    Await-View Rust $child 64
+    # Deselect the field first, then verify Alt+D selects the entire address.
+    $null=[Nav]::List($address,0xb1,[intptr]::Zero,[intptr]::Zero)
+    Send-Key $lists.Rust 0x44 $true
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while([Nav]::List($address,0xb0,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne ($child.Length -shl 16)){
+        if($clock.ElapsedMilliseconds -gt 3000){throw 'Alt+D selection failed'}
+        [Threading.Thread]::Sleep(2)
+    }
+    Send-Key $address 27
+    Write-Host 'ADDRESS PASS Unicode, relative, folder-only, rollback, drafts, Escape and Alt+D'
+}
 function Close-Host($app){
     if(!$app.HasExited){$null=$app.CloseMainWindow();if(!$app.WaitForExit(2000)){$app.Kill();$app.WaitForExit()}}
 }
@@ -176,8 +266,17 @@ try{
     $null=[Nav]::List($lists.Rust,0x186,$idx,[intptr]::Zero)
     Assert-Selection 'child1.txt'
     Measure-Updates
+    $operation='address'
+    $address=[Nav]::GetDlgItem($frames.Rust,12)
+    if(![Nav]::IsWindowVisible($address)){throw 'Missing address field'}
+    Assert-Address $child
+    Measure-Address
     Close-Host $apps.ExplorerControl
+    $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt')
+    $null=[Nav]::List($lists.Rust,0x186,$idx,[intptr]::Zero)
+    Assert-Selection 'child1.txt'
     Test-Changes
+    Test-Address
     $variant='Rust'
     $operation='recovery'
     $trial=-1
@@ -214,6 +313,7 @@ try{
     $rows.Add([pscustomobject]@{operation=$operation;variant=$variant;trial=$trial;ms=$null;status='failed'})
     throw
 }finally{
+    $direct|Export-Csv "$PSScriptRoot/address.csv" -NoTypeInformation
     $updates|Export-Csv "$PSScriptRoot/folder-updates.csv" -NoTypeInformation
     $rows|Export-Csv "$PSScriptRoot/navigation.csv" -NoTypeInformation
     foreach($app in $apps.Values){Close-Host $app}

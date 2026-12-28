@@ -1,4 +1,5 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
+mod address;
 mod directory_events;
 mod folder_watch;
 use std::{
@@ -208,6 +209,12 @@ fn main() {
         );
         assert_ne!(edit, 0);
         search_ui::init(frame, edit);
+        let label = create("STATIC", "&Address", 0x40000200, 12, 58, 88, 30, frame, 11);
+        let address = create("EDIT", "", 0x40810080, 100, 58, 732, 30, frame, 12);
+        assert!(label != 0 && address != 0);
+        address::init(address);
+        let mut address_request: Option<String> = None;
+        let mut layout_mode = 0;
         let mut catalog = programs::Programs::default();
         let mut program_watch: Option<program_watch::Watch> = None;
         let mut query = String::new();
@@ -246,8 +253,14 @@ fn main() {
         let mut scans = 0isize;
         while IsWindow(frame) != 0 {
             let mut loaded = None;
-            if let Some(action) = pending.take() {
-                match history.navigate(action, files) {
+            let request = address_request.take();
+            let typed = request.is_some();
+            let action = match request {
+                Some(input) => Some(address::resolve(history.current(), &input).map(Action::Open)),
+                None => pending.take().map(Ok),
+            };
+            if let Some(action) = action {
+                match action.and_then(|a| history.navigate(a, files)) {
                     Ok(Some(entries)) => {
                         loaded = Some(entries);
                         mode = 1;
@@ -256,6 +269,9 @@ fn main() {
                     Ok(None) => {}
                     Err(_) => {
                         destination_failed = true;
+                        if typed {
+                            address::select(address);
+                        }
                         let warning = format!(
                             "Lacksan | {} (destination unavailable)",
                             history.current().display()
@@ -338,13 +354,17 @@ fn main() {
                         }
                     }
                 }
-                if searching != (mode == 2) {
-                    searching = mode == 2;
-                    search_ui::layout(list, edit, searching);
-                    if !searching {
+                if mode == 1 && !live {
+                    address::set(address, history.current());
+                }
+                if layout_mode != mode {
+                    layout_mode = mode;
+                    search_ui::layout(list, edit, label, address, mode == 2, mode == 1);
+                    if searching && mode != 2 {
                         query.clear();
                         SetWindowTextW(edit, wide("").as_ptr());
                     }
+                    searching = mode == 2;
                 }
                 if !searching {
                     // Batch list updates. Repaint only after restoring selection.
@@ -441,8 +461,47 @@ fn main() {
             if mode == 1 {
                 let selected = SendMessageW(list, 0x188, 0, 0) as usize;
                 history.remember(paths.get(selected));
+                let alt = event == 0x104 && msg[3] & (1 << 29) != 0;
+                if h == address && (event == 0x100 || alt) && search_ui::composing(address) {
+                    TranslateMessage(msg.as_ptr());
+                    DispatchMessageW(msg.as_ptr());
+                    continue;
+                }
+                if (event == 0x100 && msg[2] == 0x4c && GetKeyState(0x11) < 0)
+                    || (alt && msg[2] == 0x44)
+                    || (event == 0x100 && h == list && msg[2] == 9)
+                {
+                    address::select(address);
+                    continue;
+                }
+                if h == address && event == 0x100 {
+                    match msg[2] {
+                        13 => {
+                            address_request = Some(address::read(address));
+                            continue;
+                        }
+                        9 | 27 => {
+                            address::set(address, history.current());
+                            if destination_failed {
+                                destination_failed = false;
+                                let suffix = if unavailable { " (unavailable)" } else { "" };
+                                SetWindowTextW(
+                                    frame,
+                                    wide(format!(
+                                        "Lacksan | {}{suffix}",
+                                        history.current().display()
+                                    ))
+                                    .as_ptr(),
+                                );
+                            }
+                            SetFocus(list);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 // WM_SYSKEYDOWN with the Alt context bit. Leave IME and text editing alone.
-                if event == 0x104 && msg[3] & (1 << 29) != 0 {
+                if alt {
                     pending = match msg[2] {
                         0x25 => Some(Action::Back),
                         0x27 => Some(Action::Forward),

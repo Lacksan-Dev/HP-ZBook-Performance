@@ -79,6 +79,7 @@ jobs:
             architecture/shell/desktop.exe
             architecture/shell/comparison.csv
             architecture/shell/navigation.csv
+            architecture/shell/address.csv
             architecture/shell/folder-updates.csv
             architecture/shell/search.csv
             architecture/shell/index-updates.csv
