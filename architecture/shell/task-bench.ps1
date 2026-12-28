@@ -29,7 +29,7 @@ function Sample-Process($key){
     if ($count -le 0){throw 'Missing scan counter'}
     return @{scans=$count;cpu_ms=$app.TotalProcessorTime.TotalMilliseconds;cycles=$ticks}
 }
-function Measure-Title($trial,$burst){
+function Measure-Title([int]$trial,[bool]$burst){
     $target="$prefix-$trial"
     $watch=[Diagnostics.Stopwatch]::StartNew()
     if($burst){foreach($i in 1..50){$fixture.Text="$prefix-temp-$i"}}
@@ -70,7 +70,13 @@ try {
     Measure-Title 0 $false
     Start-Sleep -Milliseconds 600
     $before=@{}
-    foreach($key in $variants){$before[$key]=Sample-Process $key}
+    foreach($key in $variants){
+        $before[$key]=Sample-Process $key
+        $mode=[TaskProbe]::GetProp($apps[$key].MainWindowHandle,'Lacksan.Test.Mode').ToInt32()
+        if (($key -eq 'events' -and $mode -ne 2) -or ($key -eq 'poll' -and $mode -ne 1)){
+            throw 'Unexpected taskbar mode or event registration fallback'
+        }
+    }
     foreach($trial in 1..10){
         Start-Sleep -Milliseconds 1000
         foreach($key in $variants){
@@ -86,10 +92,13 @@ try {
         Start-Sleep -Milliseconds (12+(($trial*7)%20)*25)
         Measure-Title $trial $false
     }
-    Measure-Title -1 $true
+    Measure-Title -trial (-1) -burst $true
     foreach($metric in 'rename_ms','scans','cpu_ms','cycles'){
         foreach($key in $variants){
-            $a=@($rows|Where-Object {$_.metric -eq $metric -and $_.variant -eq $key -and $_.trial -gt 0}|ForEach-Object {$_.value}|Sort-Object)
+            $expected=if($metric -eq 'rename_ms'){20}else{10}
+            $samples=@($rows|Where-Object {$_.metric -eq $metric -and $_.variant -eq $key -and $_.trial -gt 0 -and $_.status -eq 'ok'})
+            if (($samples.trial -join ',') -ne ((1..$expected) -join ',')){throw 'Unexpected paired trial IDs'}
+            $a=@($samples.value|Sort-Object)
             $median=($a[$a.Count/2-1]+$a[$a.Count/2])/2
             $tail=$a[[int][math]::Ceiling(0.95*$a.Count)-1]
             $sum=($a|Measure-Object -Sum).Sum

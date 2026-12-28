@@ -77,6 +77,14 @@ impl Watch {
         assert_ne!(unsafe { SetTimer(frame, WATCHDOG, interval, 0) }, 0);
         watch
     }
+    #[cfg(task_metrics)]
+    pub fn mode(&self) -> H {
+        if self.hooks.len() == 2 {
+            2
+        } else {
+            1
+        }
+    }
     pub fn refresh(&self, hwnd: H, event: u32, id: usize) -> bool {
         if hwnd != self.frame || event != WM_TIMER {
             return false;

@@ -216,6 +216,9 @@ fn main() {
                         extern "system" {
                             fn SetPropW(h: H, key: *const u16, value: H) -> i32;
                         }
+                        if scans == 0 {
+                            SetPropW(frame, wide("Lacksan.Test.Mode").as_ptr(), watch.mode());
+                        }
                         scans += 1;
                         SetPropW(frame, wide("Lacksan.Test.Scans").as_ptr(), scans);
                     }
