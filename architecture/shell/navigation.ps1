@@ -38,6 +38,15 @@ function Send-Key($window,[int]$key,[bool]$alt=$false){
     $flags=if($alt){0x20000001}else{1}
     if(![Nav]::PostMessage($window,$msg,[intptr]$key,[intptr]$flags)){throw 'Key delivery failed'}
 }
+function Await-Control($window,[int]$controlId){
+    $timeout=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $handle=[Nav]::GetDlgItem($window,$controlId)
+        if($handle -ne [intptr]::Zero -and [Nav]::IsWindowVisible($handle)){return $handle}
+        if($timeout.ElapsedMilliseconds -gt 8000){throw "Control $controlId unavailable at startup"}
+        [Threading.Thread]::Sleep(5)
+    }while($true)
+}
 function Await-View($variant,$path,$count){
     $prefix=if($variant -eq 'Rust'){'Lacksan | '}else{'Explorer control | '}
     $frame=$frames[$variant]
@@ -255,10 +264,12 @@ function Test-Cancellation {
             if($probe.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Reader probe startup failed'}
         }while($probe.MainWindowHandle -eq [intptr]::Zero)
         $frames=@{Rust=$probe.MainWindowHandle}
-        $lists=@{Rust=[Nav]::GetDlgItem($frames.Rust,9)}
-        $address=[Nav]::GetDlgItem($frames.Rust,12)
+        $lists=@{Rust=(Await-Control $frames.Rust 9)}
         Await-View Rust $fixture 3
+        $address=Await-Control $frames.Rust 12
+        Assert-Address $fixture
         foreach($id in 1,2){
+            Write-Host "ASYNC testing held reader $id"
             $name=if($id -eq 1){'SlowEscape'}else{'SlowReplace'}
             Set-AddressText $name
             Send-Key $address 13
@@ -303,7 +314,7 @@ try{
             if($app.HasExited -or $clock.ElapsedMilliseconds -gt 8000){throw "$variant startup failed"}
         }while($app.MainWindowHandle -eq [intptr]::Zero)
         $frames[$variant]=$app.MainWindowHandle
-        $lists[$variant]=if($variant -eq 'Rust'){[Nav]::GetDlgItem($app.MainWindowHandle,9)}else{[intptr]::Zero}
+        $lists[$variant]=if($variant -eq 'Rust'){Await-Control $app.MainWindowHandle 9}else{[intptr]::Zero}
         Await-View $variant $root 128
         if($variant -eq 'Rust'){Choose-Folder 'Child'}else{Send-Key $frames[$variant] 13}
         Await-View $variant $child 64
