@@ -103,13 +103,16 @@ fn run(frame: H, shared: Arc<Shared>) {
             continue;
         };
         // Arm before scanning to cover files created between navigation and subscription.
-        let notification = Notification::open(&path, false);
+        let public = folder_items::shared(&path);
+        let local_watch = Notification::open(&path, false);
+        let public_watch = public.and_then(|p| Notification::open(p, false));
+        let armed = local_watch.is_some() && (public.is_none() || public_watch.is_some());
         #[cfg(load_probe)]
         if path.file_name().is_some_and(|name| name == "SlowStartup") {
             super::gate(frame, &path);
         }
         let entries = folder_items::read(&path, || Ok(()));
-        let delay = if notification.is_some() && entries.is_ok() {
+        let delay = if armed && entries.as_ref().is_ok_and(|rows| !rows.public_unavailable) {
             30_000
         } else {
             2_000
@@ -128,15 +131,18 @@ fn run(frame: H, shared: Arc<Shared>) {
                 PostMessageW(frame, READY, 0, 0);
             }
         }
-        let signal = match &notification {
-            Some(n) => wait(&[commands[0], commands[1], n.0], delay),
-            None => wait(&commands, delay),
-        };
+        let mut handles = [commands[0], commands[1], 0, 0];
+        let mut count = 2;
+        for watch in [&local_watch, &public_watch].into_iter().flatten() {
+            handles[count] = watch.0;
+            count += 1;
+        }
+        let signal = wait(&handles[..count], delay);
         match signal {
             0 => return,
             1 | WAIT_TIMEOUT => continue,
             // Coalesce short bursts. A folder switch always preempts the delay.
-            2 => {
+            2 | 3 => {
                 if wait(&commands, 35) == 0 {
                     return;
                 }

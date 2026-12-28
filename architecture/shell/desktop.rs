@@ -168,13 +168,20 @@ fn gate(frame: H, path: &Path) {
         SetPropW(frame, flag.as_ptr(), id + 10);
     }
 }
-fn folder_status(waiting: bool, unavailable: bool, failed: bool) -> &'static str {
+fn folder_status(
+    waiting: bool,
+    unavailable: bool,
+    failed: bool,
+    public_unavailable: bool,
+) -> &'static str {
     if unavailable {
         " (unavailable)"
     } else if failed {
         " (destination unavailable)"
     } else if waiting {
         " (loading)"
+    } else if public_unavailable {
+        " (Public Desktop unavailable)"
     } else {
         ""
     }
@@ -193,7 +200,14 @@ fn main() {
             .nth(2)
             .is_some_and(|arg| arg == "--desktop")
         {
-            let _ = folder_items::DESKTOP.set(history.current().to_owned());
+            let public = std::env::args_os()
+                .nth(3)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute());
+            let _ = folder_items::DESKTOP.set(folder_items::Desktop {
+                personal: history.current().to_owned(),
+                public,
+            });
         }
         let mut pending = None;
         let create = |class: &str, label: &str, style: u32, x, y, w, h, parent, id| {
@@ -317,6 +331,7 @@ fn main() {
         // An empty placeholder has no selection to commit to history.
         let mut awaiting_first = false;
         let mut unavailable = false;
+        let mut public_unavailable = false;
         let mut destination_failed = false;
         let mut windows: Vec<Task> = vec![];
         let mut refresh_tasks = true;
@@ -402,7 +417,12 @@ fn main() {
                             wide(format!(
                                 "Lacksan | {}{}",
                                 history.current().display(),
-                                folder_status(awaiting_first, unavailable, destination_failed)
+                                folder_status(
+                                    awaiting_first,
+                                    unavailable,
+                                    destination_failed,
+                                    public_unavailable
+                                )
                             ))
                             .as_ptr(),
                         );
@@ -424,6 +444,7 @@ fn main() {
                     let entries = snapshot.unwrap_or_default();
                     if awaiting_first
                         || failed != unavailable
+                        || entries.public_unavailable != public_unavailable
                         || entries.paths != *paths
                         || entries.folders != directory_hints
                     {
@@ -519,6 +540,7 @@ fn main() {
                 }
                 paths = Rc::default();
                 directory_hints.clear();
+                public_unavailable = false;
 
                 let mut title = String::from("Lacksan | ");
                 match mode {
@@ -545,11 +567,17 @@ fn main() {
                             Some(Ok(v)) => {
                                 paths = Rc::new(v.paths);
                                 directory_hints = v.folders;
+                                public_unavailable = v.public_unavailable;
                             }
                             Some(Err(_)) => unavailable = true,
                             None => awaiting_first = true,
                         }
-                        title += folder_status(awaiting_first, unavailable, destination_failed);
+                        title += folder_status(
+                            awaiting_first,
+                            unavailable,
+                            destination_failed,
+                            public_unavailable,
+                        );
                     }
                 }
                 let selected = if mode == 1 {
@@ -557,7 +585,13 @@ fn main() {
                 } else {
                     None
                 };
-                let top = anchor.and_then(|p| paths.binary_search(&p).ok());
+                let top = anchor.and_then(|p| {
+                    if folder_items::shared(history.current()).is_some() {
+                        paths.iter().position(|entry| *entry == p)
+                    } else {
+                        paths.binary_search(&p).ok()
+                    }
+                });
                 let grid = mode == 1
                     && !awaiting_first
                     && !unavailable
@@ -656,7 +690,8 @@ fn main() {
                     submitted = None;
                     destination_failed = false;
                     address::set(address, history.current());
-                    let suffix = folder_status(awaiting_first, unavailable, false);
+                    let suffix =
+                        folder_status(awaiting_first, unavailable, false, public_unavailable);
                     SetWindowTextW(
                         frame,
                         wide(format!("Lacksan | {}{suffix}", history.current().display())).as_ptr(),
@@ -681,7 +716,12 @@ fn main() {
                             address::set(address, history.current());
                             if destination_failed {
                                 destination_failed = false;
-                                let suffix = folder_status(awaiting_first, unavailable, false);
+                                let suffix = folder_status(
+                                    awaiting_first,
+                                    unavailable,
+                                    false,
+                                    public_unavailable,
+                                );
                                 SetWindowTextW(
                                     frame,
                                     wide(format!(
@@ -812,10 +852,8 @@ fn main() {
             if (event == 0x202 || enter) && h != list && h != edit {
                 match GetDlgCtrlID(h) {
                     1 => {
-                        let target = folder_items::DESKTOP.get_or_init(|| {
-                            icon_grid::known_folder().unwrap_or_else(|| home.join("Desktop"))
-                        });
-                        pending = Some(Action::Open(target.clone()));
+                        let roots = folder_items::DESKTOP.get_or_init(|| icon_grid::roots(&home));
+                        pending = Some(Action::Open(roots.personal.clone()));
                     }
                     2 => {
                         mode = 2;

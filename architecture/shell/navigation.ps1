@@ -484,6 +484,83 @@ function Measure-Startup($folder) {
         }
     }
 }
+function Test-MergedDesktop($personal,$public,$target) {
+    $live=Join-Path $root 'Public Live'
+    $arg='"'+$personal+'" --desktop "'+$live+'"'
+    $apps=@{}
+    $frames=@{}
+    $lists=@{}
+    $app=Start-Process "$PSScriptRoot\desktop.exe" -ArgumentList $arg -PassThru
+    try{
+        $apps.Rust=$app
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            $app.Refresh()
+            if($app.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Merged grid frame unavailable'}
+            $frames.Rust=$app.MainWindowHandle
+            [Threading.Thread]::Sleep(2)
+        }while($frames.Rust -eq [intptr]::Zero)
+        $grid=Await-Control $frames.Rust 14
+        $lists.Rust=[Nav]::GetDlgItem($frames.Rust,9)
+        Await-View Rust ($personal+' (Public Desktop unavailable)') 64
+        Send-Key $grid 35
+        Wait-Selection $grid 63
+        [IO.Directory]::Move($public,$live)
+        Await-View Rust $personal 128
+        Wait-Selection $grid 125
+        if([Nav]::RowName($grid,126) -cne 'row0125.txt'){throw 'Recovery lost personal selection'}
+        Send-Key $grid 35
+        Wait-Selection $grid 127
+        Send-Key $grid 13
+        Await-View Rust (Join-Path $live 'zzzFolder') 0
+        Send-Key $lists.Rust 37 $true
+        Await-View Rust $personal 128
+        Wait-Selection $grid 127
+
+        # Two harmless shortcuts with different arguments prove which path wins.
+        $shell=New-Object -ComObject WScript.Shell
+        $localLink=Join-Path $personal 'zzzzTEST.lnk'
+        $publicLink=Join-Path $live 'zzzzTest.lnk'
+        foreach($source in 'personal','public'){
+            $path=if($source -eq 'personal'){$localLink}else{$publicLink}
+            $link=$shell.CreateShortcut($path)
+            $link.TargetPath=$target
+            $link.Arguments=$source
+            $link.Save()
+        }
+        # Observe a public change after both writes before checking deduplication.
+        $probe=Join-Path $live 'AAProbe.txt'
+        [IO.File]::WriteAllText($probe,'')
+        Await-View Rust $personal 130
+        [IO.File]::Delete($probe)
+        Await-View Rust $personal 129
+        foreach($source in 'personal','public'){
+            $name=if($source -eq 'personal'){'zzzzTEST.lnk'}else{'zzzzTest.lnk'}
+            $timer.Restart()
+            while([Nav]::RowName($grid,129) -cne $name){
+                if($timer.ElapsedMilliseconds -gt 5000){throw "Wrong $source shortcut label"}
+                [Threading.Thread]::Sleep(10)
+            }
+            if($source -eq 'public'){Wait-Selection $grid -1}
+            Send-Key $grid 35
+            Wait-Selection $grid 128
+            Send-Key $grid 13
+            $timer.Restart()
+            while(!(Test-Path -LiteralPath (Join-Path $root "$source.ok"))){
+                if($timer.ElapsedMilliseconds -gt 5000){throw "Wrong $source shortcut target"}
+                [Threading.Thread]::Sleep(10)
+            }
+            if($source -eq 'personal'){
+                if(Test-Path -LiteralPath (Join-Path $root 'public.ok')){throw 'Unexpected public activation'}
+                [IO.File]::Delete($localLink)
+            }
+        }
+        [IO.File]::Delete($publicLink)
+        Await-View Rust $personal 128
+        Wait-Selection $grid -1
+        Write-Host 'MERGED PASS missing root recovery, interleaved selection, public folder and Back, personal precedence, public activation, stale selection cleared'
+    }finally{Close-Host $app}
+}
 function Test-DesktopGrid {
     $fixture=Join-Path $root 'Grid'
     $first=Join-Path $fixture '000Folder'
@@ -491,25 +568,39 @@ function Test-DesktopGrid {
     $null=New-Item -Type Directory -Path $first,$last -Force
     foreach($i in 1..126){[IO.File]::WriteAllText((Join-Path $fixture ('row{0:D4}.txt' -f $i)),'')}
     $arg='"'+$fixture+'" --desktop'
+    # Same visible names as the flat reference. Split odd/even across roots.
+    $personal=Join-Path $root 'Personal Grid'
+    $public=Join-Path $root 'Public Grid'
+    $null=New-Item -Type Directory -Path (Join-Path $personal '000Folder'),(Join-Path $public 'zzzFolder') -Force
+    foreach($i in 1..126){
+        $source=if($i%2){$personal}else{$public}
+        [IO.File]::WriteAllText((Join-Path $source ('row{0:D4}.txt' -f $i)),'')
+    }
+    $mergedArg='"'+$personal+'" --desktop "'+$public+'"'
     $apps=@{}
     $frames=@{}
     $lists=@{}
     foreach($round in 0..10){
-        $order=if($round%2){'Rust','ExplorerControl'}else{'ExplorerControl','Rust'}
-        foreach($side in $order){
-            $exe=if($side -eq 'Rust'){'desktop.exe'}else{'explorer-view.exe'}
-            $prefix=if($side -eq 'Rust'){'Lacksan | '}else{'Explorer control | '}
+        $variants='Rust','RustMerged','ExplorerControl'
+        $offset=[int][math]::Floor(($round+1)/2)
+        $order=if($round%2){0,1,2}else{2,1,0}
+        foreach($pos in $order){
+            $side=$variants[($pos+$offset)%3]
+            $exe=if($side -eq 'ExplorerControl'){'explorer-view.exe'}else{'desktop.exe'}
+            $prefix=if($side -eq 'ExplorerControl'){'Explorer control | '}else{'Lacksan | '}
+            $folder=if($side -eq 'RustMerged'){$personal}else{$fixture}
+            $launch=if($side -eq 'RustMerged'){$mergedArg}else{$arg}
             $app=$ready=$null
             $status='failed'
             $timer=[Diagnostics.Stopwatch]::StartNew()
             try {
-                $app=Start-Process "$PSScriptRoot\$exe" -ArgumentList $arg -PassThru
+                $app=Start-Process "$PSScriptRoot\$exe" -ArgumentList $launch -PassThru
                 do {
                     $app.Refresh()
                     if($app.HasExited){throw "$side grid exited code=$($app.ExitCode)"}
                     $frame=$app.MainWindowHandle
                     if($frame -ne [intptr]::Zero){
-                        if([Nav]::Ready($frame,[intptr]::Zero,($prefix+$fixture),0)){
+                        if([Nav]::Ready($frame,[intptr]::Zero,($prefix+$folder),0)){
                             $grid=[Nav]::GetDlgItem($frame,14)
                             if($side -eq 'ExplorerControl' -or ([Nav]::IsWindowVisible($grid) -and [Nav]::List($grid,0x1004,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 128)){
                                 $ready=$timer.Elapsed.TotalMilliseconds
@@ -521,18 +612,23 @@ function Test-DesktopGrid {
                     if($timer.ElapsedMilliseconds -gt 12000){$status='timeout';throw "$side icon view readiness timeout"}
                     [Threading.Thread]::Sleep(1)
                 }while($true)
-                if($side -eq 'Rust'){
+                if($side -ne 'ExplorerControl'){
                     if(([Nav]::GetWindowLong($grid,-16) -band 3) -ne 0 -or [Nav]::List($grid,0x1002,[intptr]::Zero,[intptr]::Zero) -eq [intptr]::Zero){throw 'Missing native large icons'}
+                    if($round -eq 0){
+                        foreach($i in 1..126){
+                            if([Nav]::RowName($grid,($i+1)) -cne ('row{0:D4}.txt' -f $i)){throw "$side merged name mismatch at $i"}
+                        }
+                    }
                     if([Nav]::RowName($grid,1) -cne '000Folder' -or [Nav]::RowName($grid,128) -cne 'zzzFolder'){throw 'Accessible icon names differ'}
                 }
                 $status='ok'
             }finally{
-                $gridRows.Add([pscustomobject]@{variant=$side;trial=$round;position=$order.IndexOf($side);items=128;ms=$ready;elapsed_ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+                $gridRows.Add([pscustomobject]@{variant=$side;trial=$round;position=$order.IndexOf($pos);items=128;ms=$ready;elapsed_ms=$timer.Elapsed.TotalMilliseconds;status=$status})
                 if($app){Close-Host $app}
             }
         }
     }
-    foreach($side in 'Rust','ExplorerControl'){
+    foreach($side in $variants){
         $a=@($gridRows|Where-Object {$_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
         if($a.Count -ne 10){throw 'Incomplete grid pairs'}
         Write-Host "GRID $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
@@ -542,8 +638,9 @@ function Test-DesktopGrid {
     $target=Join-Path $root 'GridTarget.exe'
     Add-Type -OutputAssembly $target -OutputType WindowsApplication -TypeDefinition @'
 public class GridTarget {
- public static void Main() {
-  System.IO.File.WriteAllText(System.IO.Path.Combine(System.AppDomain.CurrentDomain.BaseDirectory,"grid.ok"),"ok");
+ public static void Main(string[] args) {
+  string marker = args.Length == 0 ? "grid.ok" : args[0] == "personal" ? "personal.ok" : "public.ok";
+  System.IO.File.WriteAllText(System.IO.Path.Combine(System.AppDomain.CurrentDomain.BaseDirectory,marker),"ok");
  }
 }
 '@
@@ -595,6 +692,7 @@ public class GridTarget {
         Wait-Selection $grid 511
         Write-Host 'GRID PASS accessible names, keyboard, folder history, live selection, shortcut, fallback and recovery'
     }finally{Close-Host $app}
+    Test-MergedDesktop $personal $public $target
 }
 function Close-Host($app){
     if(!$app.HasExited){$null=$app.CloseMainWindow();if(!$app.WaitForExit(2000)){$app.Kill();$app.WaitForExit()}}

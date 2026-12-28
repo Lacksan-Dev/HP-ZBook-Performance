@@ -7,36 +7,131 @@ use std::{
     sync::OnceLock,
 };
 
-pub static DESKTOP: OnceLock<PathBuf> = OnceLock::new();
+pub struct Desktop {
+    pub personal: PathBuf,
+    pub public: Option<PathBuf>,
+}
+pub static DESKTOP: OnceLock<Desktop> = OnceLock::new();
+
+pub fn desktop(path: &Path) -> Option<&'static Desktop> {
+    DESKTOP.get().filter(|d| d.personal == path)
+}
+pub fn shared(path: &Path) -> Option<&'static Path> {
+    desktop(path)?.public.as_deref().filter(|p| *p != path)
+}
 pub const GRID_LIMIT: usize = 512;
 
 #[derive(Default, Debug, PartialEq)]
 pub struct Listing {
     pub paths: Vec<PathBuf>,
     pub folders: HashSet<PathBuf>,
+    pub public_unavailable: bool,
 }
-pub fn read(path: &Path, mut check: impl FnMut() -> io::Result<()>) -> io::Result<Listing> {
+// Match names across roots using Windows ordinal case rules. Keep the original
+// OsString and absolute path for display, selection and activation.
+#[cfg(windows)]
+fn key(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.file_name().unwrap_or_default().encode_wide().collect()
+}
+#[cfg(windows)]
+fn compare(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CompareStringOrdinal(a: *const u16, na: i32, b: *const u16, nb: i32, ignore: i32)
+            -> i32;
+    }
+    match unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) }
+    {
+        1 => std::cmp::Ordering::Less,
+        2 => std::cmp::Ordering::Equal,
+        3 => std::cmp::Ordering::Greater,
+        _ => a.cmp(b),
+    }
+}
+#[cfg(not(windows))]
+fn key(path: &Path) -> Vec<u16> {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_uppercase()
+        .encode_utf16()
+        .collect()
+}
+#[cfg(not(windows))]
+fn compare(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    a.cmp(b)
+}
+
+fn scan(
+    path: &Path,
+    hints: bool,
+    personal_names: &[Vec<u16>],
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<Listing> {
     let mut listing = Listing::default();
-    let desktop = DESKTOP.get().is_some_and(|p| p == path);
     check()?;
     for entry in path.read_dir()? {
         check()?;
         let entry = entry?;
         let name = entry.path();
-        if desktop
-            && listing.paths.len() < GRID_LIMIT
-            && entry.file_type().is_ok_and(|t| t.is_dir())
+        if !personal_names.is_empty() {
+            let name_key = key(&name);
+            if personal_names
+                .binary_search_by(|a| compare(a, &name_key))
+                .is_ok()
+            {
+                continue;
+            }
+        }
+        if hints && listing.paths.len() < GRID_LIMIT && entry.file_type().is_ok_and(|t| t.is_dir())
         {
             listing.folders.insert(name.clone());
         }
         listing.paths.push(name);
     }
     check()?;
-    if listing.paths.len() > GRID_LIMIT {
-        listing.folders.clear();
-    }
-    listing.paths.sort_unstable();
     Ok(listing)
+}
+
+fn listing(
+    path: &Path,
+    icons: bool,
+    public: Option<&Path>,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<Listing> {
+    let mut rows = scan(path, icons, &[], &mut check)?;
+    if let Some(root) = public {
+        // Only personal names suppress a public row. Keep distinct entries
+        // within either root, including case-sensitive directory contents.
+        let mut names: Vec<_> = rows.paths.iter().map(|p| key(p)).collect();
+        names.sort_unstable_by(|a, b| compare(a, b));
+        match scan(root, rows.paths.len() < GRID_LIMIT, &names, &mut check) {
+            Ok(extra) => {
+                rows.paths.extend(extra.paths);
+                rows.folders.extend(extra.folders);
+                // Full paths would sort by source directory first.
+                rows.paths
+                    .sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+            Err(_) => {
+                // Publish only complete sources. The watcher retries the public root.
+                rows.public_unavailable = true;
+                rows.paths.sort_unstable();
+            }
+        }
+    } else {
+        rows.paths.sort_unstable();
+    }
+    if rows.paths.len() > GRID_LIMIT {
+        rows.folders = HashSet::new();
+    }
+    check()?;
+    Ok(rows)
+}
+pub fn read(path: &Path, check: impl FnMut() -> io::Result<()>) -> io::Result<Listing> {
+    listing(path, desktop(path).is_some(), shared(path), check)
 }
 
 #[cfg(test)]
@@ -54,6 +149,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn public_is_optional_and_collision_replacement_has_a_new_identity() {
+        let dir = std::env::temp_dir().join(format!("merge-{}", std::process::id()));
+        let personal = dir.join("Personal");
+        let public = dir.join("Public");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&personal).unwrap();
+        let local = personal.join("東京.LNK");
+        let other = public.join("東京.lnk");
+        let first = public.join("A");
+        std::fs::write(&local, b"").unwrap();
+        let read_both = || listing(&personal, true, Some(&public), || Ok(())).unwrap();
+        let partial = read_both();
+        assert!(partial.public_unavailable);
+        assert_eq!(partial.paths, [local.clone()]);
+        std::fs::create_dir(&public).unwrap();
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let merged = read_both();
+        assert!(!merged.public_unavailable);
+        assert_eq!(merged.paths, [first.clone(), local.clone()]);
+        assert_eq!(merged.folders, HashSet::from([first.clone()]));
+        std::fs::remove_file(&local).unwrap();
+        let replaced = read_both();
+        assert_eq!(replaced.paths, [first, other.clone()]);
+        assert!(replaced.folders.contains(&other));
+        assert!(!replaced.paths.contains(&local));
+        assert!(read(&personal, || Ok(())).unwrap().paths.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_public_scan_never_publishes_a_partial_listing() {
+        let dir = std::env::temp_dir().join(format!("cancel-share-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut calls = 0;
+        let result = listing(&dir, true, Some(&dir), || {
+            calls += 1;
+            if calls == 3 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
     fn desktop_hints_follow_the_fixture_and_discard_cancelled_reads() {
         let dir = std::env::temp_dir().join(format!("grid-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -63,7 +205,12 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         let plain = read(&dir, || Ok(())).unwrap();
         assert!(plain.folders.is_empty());
-        DESKTOP.set(dir.clone()).unwrap();
+        assert!(DESKTOP
+            .set(Desktop {
+                personal: dir.clone(),
+                public: None
+            })
+            .is_ok());
         let icons = read(&dir, || Ok(())).unwrap();
         assert_eq!(plain.paths, icons.paths);
         assert_eq!(icons.paths, [folder.clone(), file]);

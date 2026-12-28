@@ -1,6 +1,6 @@
 // System image list indexes only. Never resolve icon locations from a shortcut.
 use super::{
-    folder_items::{DESKTOP, GRID_LIMIT},
+    folder_items::{desktop, Desktop, GRID_LIMIT},
     wide, H,
 };
 use std::{
@@ -35,9 +35,15 @@ extern "system" {
     fn CoInitializeEx(reserved: *mut u8, flags: u32) -> i32;
     fn CoUninitialize();
 }
-pub fn known_folder() -> Option<PathBuf> {
-    // FOLDERID_Desktop, KF_FLAG_DONT_VERIFY. Leave creation to Windows.
-    let id = [0xb4bfcc3a, 0x424cdb2c, 0xe97f29b0, 0x41c6879a];
+pub fn roots(home: &Path) -> Desktop {
+    Desktop {
+        personal: known_folder([0xb4bfcc3a, 0x424cdb2c, 0xe97f29b0, 0x41c6879a])
+            .unwrap_or_else(|| home.join("Desktop")),
+        public: known_folder([0xc4aa340d, 0x4863f20f, 0x7ef8efaf, 0x25bae6f2]),
+    }
+}
+fn known_folder(id: [u32; 4]) -> Option<PathBuf> {
+    // KF_FLAG_DONT_VERIFY. Leave creation to Windows.
     unsafe {
         let mut ptr = null_mut();
         let hr = SHGetKnownFolderPath(id.as_ptr(), 0x4000, 0, &mut ptr);
@@ -60,7 +66,7 @@ pub fn known_folder() -> Option<PathBuf> {
     }
 }
 pub fn eligible(path: &Path, count: usize) -> bool {
-    count <= GRID_LIMIT && DESKTOP.get().is_some_and(|root| root == path)
+    count <= GRID_LIMIT && desktop(path).is_some()
 }
 fn category(path: &Path, folder: bool) -> usize {
     if folder {
