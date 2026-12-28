@@ -11,12 +11,12 @@ public static class SearchProbe {
  [DllImport("user32.dll",EntryPoint="SendMessageW")] public static extern IntPtr Read(IntPtr h,int msg,IntPtr w,IntPtr l);
 }
 '@
-function Wait-State($label,[scriptblock]$condition){
+function Wait-State($description,[scriptblock]$condition){
     $watch=[Diagnostics.Stopwatch]::StartNew()
     do {
         if($app.HasExited){throw 'Desktop closed during search test'}
         if(& $condition){return}
-        if($watch.ElapsedMilliseconds -gt 5000){throw "Timeout in $label"}
+        if($watch.ElapsedMilliseconds -gt 5000){throw "Timeout in $description"}
         [Threading.Thread]::Sleep(1)
     }while($true)
 }
@@ -102,11 +102,11 @@ public class Target {
     Wait-State 'watch query' { (List-Value 0x18b) -eq 0 }
     foreach($trial in 0..20){
         $base=if($trial%2){$nested}else{$other}
-        $label='Watch '+$trial
-        $path=Join-Path $base ($label+'.lnk')
+        $shortcutName='Watch '+$trial
+        $path=Join-Path $base ($shortcutName+'.lnk')
         $watch=[Diagnostics.Stopwatch]::StartNew()
         [IO.File]::Copy($src,$path)
-        Wait-State 'automatic addition' { (Find-Row $label) -eq 0 -and (List-Value 0x18b) -eq 1 }
+        Wait-State 'automatic addition' { (Find-Row $shortcutName) -eq 0 -and (List-Value 0x18b) -eq 1 }
         $watch.Stop()
         $updates.Add([pscustomobject]@{trial=$trial;metric='add';ms=$watch.Elapsed.TotalMilliseconds;status='ok'})
         $watch.Restart()
