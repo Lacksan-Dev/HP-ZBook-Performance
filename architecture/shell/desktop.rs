@@ -48,6 +48,7 @@ extern "system" {
     fn IsIconic(h: H) -> i32;
     fn SetWindowTextW(h: H, s: *const u16) -> i32;
     fn UpdateWindow(h: H) -> i32;
+    fn InvalidateRect(h: H, rect: *const u8, erase: i32) -> i32;
     fn SetTimer(h: H, id: usize, ms: u32, f: H) -> usize;
     fn SetFocus(h: H) -> H;
 }
@@ -309,6 +310,8 @@ fn main() {
                     }
                 }
                 if !searching {
+                    // Batch list updates. Repaint only after restoring selection.
+                    SendMessageW(list, 0x000b, 0, 0); // WM_SETREDRAW
                     SendMessageW(list, 0x184, 0, 0);
                 }
                 paths.clear();
@@ -335,6 +338,15 @@ fn main() {
                             Err(_) => title += " (unavailable)",
                         }
                     }
+                }
+                if mode == 1 && !paths.is_empty() {
+                    // LB_INITSTORAGE accepts a capacity hint, including UTF-16 strings.
+                    SendMessageW(
+                        list,
+                        0x1a8,
+                        paths.len(),
+                        (paths.len().min(100_000) * 64) as H,
+                    );
                 }
                 for path in &paths {
                     assert!(
@@ -364,6 +376,10 @@ fn main() {
                     if let Some(i) = restore {
                         SendMessageW(list, 0x186, i, 0);
                     }
+                }
+                if !searching {
+                    SendMessageW(list, 0x000b, 1, 0);
+                    InvalidateRect(list, null(), 1);
                 }
                 SetFocus(if searching { edit } else { list });
                 UpdateWindow(list);
