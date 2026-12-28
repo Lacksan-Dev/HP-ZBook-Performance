@@ -11,10 +11,12 @@ pub enum Action {
     Up,
     Open(PathBuf),
 }
+#[derive(Clone)]
 struct Visit {
     folder: PathBuf,
     selection: Option<PathBuf>,
 }
+#[derive(Clone)]
 pub struct History {
     visits: Vec<Visit>,
     cursor: usize,

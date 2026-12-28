@@ -15,6 +15,7 @@ public static class Nav {
  [DllImport("user32.dll",EntryPoint="SendMessageW")] public static extern IntPtr List(IntPtr h,int m,IntPtr w,IntPtr l);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr h,string key);
  [DllImport("user32.dll",EntryPoint="SendMessageW",CharSet=CharSet.Unicode,ExactSpelling=true)] public static extern IntPtr ReadText(IntPtr h,int m,IntPtr w,StringBuilder s);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern bool SetProp(IntPtr h,string key,IntPtr value);
  public static bool Ready(IntPtr frame,IntPtr list,string title,int count) {
   var s=new StringBuilder(1024);
   GetWindowText(frame,s,s.Capacity);
@@ -136,13 +137,16 @@ function Assert-Address([string]$text){
     $null=[Nav]::ReadText($address,13,[intptr]$buffer.Capacity,$buffer)
     if($buffer.ToString() -cne $text){throw 'Address mismatch'}
 }
-function Measure-Address {
+function Measure-Address([bool]$largeRun=$false) {
+    $directions=if($largeRun){'Large','Return'}else{'Parent','Child'}
     foreach($round in 0..10){
         $order=if($round%2){'Rust','ExplorerControl'}else{'ExplorerControl','Rust'}
-        foreach($direction in 'Parent','Child'){
-            $toChild=$direction -eq 'Child'
-            $target=if($toChild){$child}else{$root}
-            $expected=if($toChild){64}else{128}
+        foreach($direction in $directions){
+            switch($direction){
+                'Parent' {$target=$root; $expected=128; $selector=0}
+                'Large' {$target=$large; $expected=2048; $selector=2}
+                default {$target=$child; $expected=64; $selector=1}
+            }
             foreach($side in $order){
                 $timer=$null
                 $status='failed'
@@ -151,12 +155,17 @@ function Measure-Address {
                     $timer=[Diagnostics.Stopwatch]::StartNew()
                     if($side -eq 'Rust'){
                         Send-Key $address 13
-                    }elseif(![Nav]::PostMessage($frames.ExplorerControl,0x807a,[intptr][int]$toChild,[intptr]::Zero)){
+                    }elseif(![Nav]::PostMessage($frames.ExplorerControl,0x807a,[intptr]$selector,[intptr]::Zero)){
                         throw 'Direct browse delivery failed'
                     }
                     Await-View $side $target $expected
                     $timer.Stop()
                     if($side -eq 'Rust'){Assert-Address $target}
+                    if($direction -eq 'Large' -and $side -eq 'Rust'){
+                        foreach($sample in 'row0001.txt','row1024.txt','row2048.txt'){
+                            if([Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$sample).ToInt32() -lt 0){throw 'Large directory row missing'}
+                        }
+                    }
                     $status='ok'
                 }finally{
                     $elapsed=if($timer){$timer.Elapsed.TotalMilliseconds}else{$null}
@@ -165,7 +174,7 @@ function Measure-Address {
             }
         }
     }
-    foreach($direction in 'Parent','Child'){
+    foreach($direction in $directions){
         foreach($side in 'Rust','ExplorerControl'){
             $a=@($direct|Where-Object {$_.trial -gt 0 -and $_.operation -eq $direction -and $_.variant -eq $side -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
             if($a.Count -ne 10){throw 'Incomplete direct pairs'}
@@ -215,6 +224,56 @@ function Test-Address {
     }
     Send-Key $address 27
     Write-Host 'ADDRESS PASS Unicode, relative, folder-only, rollback, drafts, Escape and Alt+D'
+}
+function Wait-Probe([int]$state){
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while([Nav]::GetProp($frames.Rust,'Lacksan.Probe.State').ToInt32() -ne $state){
+        if($apps.Rust.HasExited -or $timer.ElapsedMilliseconds -gt 5000){throw "Reader gate timeout $state"}
+        [Threading.Thread]::Sleep(2)
+    }
+}
+function Test-Cancellation {
+    # Use a separate binary with a worker gate. Exclude this test from timings.
+    $fixture=Join-Path $root 'Cancel'
+    foreach($folder in 'SlowEscape','SlowReplace','Fast'){
+        $null=[IO.Directory]::CreateDirectory((Join-Path $fixture $folder))
+    }
+    $probe=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('"'+$fixture+'"') -PassThru
+    try{
+        $apps=@{Rust=$probe}
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 15
+            $probe.Refresh()
+            if($probe.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Reader probe startup failed'}
+        }while($probe.MainWindowHandle -eq [intptr]::Zero)
+        $frames=@{Rust=$probe.MainWindowHandle}
+        $lists=@{Rust=[Nav]::GetDlgItem($frames.Rust,9)}
+        $address=[Nav]::GetDlgItem($frames.Rust,12)
+        Await-View Rust $fixture 3
+        foreach($id in 1,2){
+            $name=if($id -eq 1){'SlowEscape'}else{'SlowReplace'}
+            Set-AddressText $name
+            Send-Key $address 13
+            Wait-Probe $id
+            Await-View Rust ($fixture+' (loading)') 3
+            if($id -eq 1){
+                Send-Key $address 27
+                Await-View Rust $fixture 3
+                Assert-Address $fixture
+            }else{
+                Set-AddressText 'Fast'
+                Send-Key $address 13
+                Await-View Rust (Join-Path $fixture 'Fast') 0
+            }
+            if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]$id)){throw 'Gate release failed'}
+            Wait-Probe ($id+10)
+        }
+        Send-Key $lists.Rust 37 $true
+        Await-View Rust $fixture 3
+        if([Nav]::IsWindowEnabled([Nav]::GetDlgItem($frames.Rust,6))){throw 'Cancelled visit leaked into history'}
+        Write-Host 'ASYNC PASS Escape and replacement completed while readers were held, history intact'
+    }finally{Close-Host $probe}
 }
 function Close-Host($app){
     if(!$app.HasExited){$null=$app.CloseMainWindow();if(!$app.WaitForExit(2000)){$app.Kill();$app.WaitForExit()}}
@@ -271,7 +330,13 @@ try{
     if(![Nav]::IsWindowVisible($address)){throw 'Missing address field'}
     Assert-Address $child
     Measure-Address
+    $operation='large'
+    $large=Join-Path $branch 'Large'
+    $null=[IO.Directory]::CreateDirectory($large)
+    foreach($i in 1..2048){[IO.File]::WriteAllText((Join-Path $large ('row{0:D4}.txt' -f $i)),'')}
+    Measure-Address $true
     Close-Host $apps.ExplorerControl
+    Remove-Item -LiteralPath $large -Recurse -Force
     $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt')
     $null=[Nav]::List($lists.Rust,0x186,$idx,[intptr]::Zero)
     Assert-Selection 'child1.txt'
@@ -309,6 +374,9 @@ try{
             Write-Host "NAVBENCH $operation $variant n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
         }
     }
+    $operation='cancellation'
+    $variant='Rust'
+    Test-Cancellation
 }catch{
     $rows.Add([pscustomobject]@{operation=$operation;variant=$variant;trial=$trial;ms=$null;status='failed'})
     throw

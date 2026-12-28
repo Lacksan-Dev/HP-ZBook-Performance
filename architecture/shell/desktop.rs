@@ -1,7 +1,9 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod address;
 mod directory_events;
+mod folder_load;
 mod folder_watch;
+const LOAD_READY: u32 = 0x8000 + 45;
 use std::{
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
@@ -34,6 +36,7 @@ extern "system" {
         data: *const u8,
     ) -> H;
     fn SendMessageW(h: H, msg: u32, w: usize, l: H) -> H;
+    fn PostMessageW(h: H, m: u32, w: usize, l: H) -> i32;
     fn GetMessageW(msg: *mut usize, h: H, a: u32, b: u32) -> i32;
     fn TranslateMessage(msg: *const usize) -> i32;
     fn DispatchMessageW(msg: *const usize) -> H;
@@ -128,6 +131,35 @@ fn activate(t: &Task) {
             ShowWindowAsync(t.hwnd, 9);
         }
         SetForegroundWindow(t.hwnd);
+    }
+}
+// Separate CI build only. Simulate a synchronous read which cannot return until
+// the test releases it. No user input hooks, disk markers or process settings.
+#[cfg(load_probe)]
+fn gate(frame: H, path: &Path) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetPropW(h: H, key: *const u16, value: H) -> i32;
+        fn GetPropW(h: H, key: *const u16) -> H;
+    }
+    let id = match path.file_name().and_then(|s| s.to_str()) {
+        Some("SlowEscape") => 1,
+        Some("SlowReplace") => 2,
+        _ => return,
+    };
+    let flag = wide("Lacksan.Probe.State");
+    let release = wide("Lacksan.Probe.Release");
+    unsafe {
+        SetPropW(frame, flag.as_ptr(), id);
+        let started = std::time::Instant::now();
+        while GetPropW(frame, release.as_ptr()) != id {
+            if started.elapsed().as_secs() >= 12 {
+                SetPropW(frame, flag.as_ptr(), 99);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        SetPropW(frame, flag.as_ptr(), id + 10);
     }
 }
 fn main() {
@@ -241,6 +273,17 @@ fn main() {
         let mut dirty = true;
         let mut paths: Vec<PathBuf> = vec![];
         let folders = folder_watch::Watch::start(frame);
+        let notify = move || {
+            PostMessageW(frame, LOAD_READY, 0, 0);
+        };
+        #[cfg(not(load_probe))]
+        let mut loader = folder_load::Loader::start(notify);
+        #[cfg(load_probe)]
+        let mut loader = folder_load::Loader::with_reader(notify, move |path, cancel| {
+            gate(frame, path);
+            folder_load::scan(path, cancel)
+        });
+        let mut submitted: Option<String> = None;
         let mut following = false;
         let mut folder_ready = false;
         let mut unavailable = false;
@@ -254,35 +297,84 @@ fn main() {
         while IsWindow(frame) != 0 {
             let mut loaded = None;
             let request = address_request.take();
-            let typed = request.is_some();
-            let action = match request {
-                Some(input) => Some(address::resolve(history.current(), &input).map(Action::Open)),
+            let action = match &request {
+                Some(input) => Some(address::resolve(history.current(), input).map(Action::Open)),
                 None => pending.take().map(Ok),
             };
+            let mut outcome = None;
+            if dirty {
+                // Leaving folder view also invalidates reads already completed in the queue.
+                if let Some(worker) = &mut loader {
+                    worker.cancel();
+                }
+                submitted = None;
+            }
             if let Some(action) = action {
-                match action.and_then(|a| history.navigate(a, files)) {
-                    Ok(Some(entries)) => {
+                submitted = request;
+                match (action, &mut loader) {
+                    (Ok(a), Some(worker)) => {
+                        worker.submit(&history, a);
+                        SetWindowTextW(
+                            frame,
+                            wide(format!(
+                                "Lacksan | {} (loading)",
+                                history.current().display()
+                            ))
+                            .as_ptr(),
+                        );
+                    }
+                    (Ok(a), None) => {
+                        let mut next = history.clone();
+                        outcome = Some(next.navigate(a, files).map(|rows| rows.map(|v| (next, v))));
+                    }
+                    (Err(e), worker) => {
+                        if let Some(worker) = worker {
+                            worker.cancel();
+                        }
+                        outcome = Some(Err(e));
+                    }
+                }
+            }
+            if outcome.is_none() && GetCapture() == 0 {
+                outcome = loader.as_mut().and_then(|w| w.take());
+            }
+            if let Some(result) = outcome {
+                let typed = submitted.take();
+                // A draft edited after Enter takes priority over the old destination.
+                let changed = typed.as_ref().is_some_and(|s| address::read(address) != *s);
+                match result {
+                    Ok(Some((next, entries))) if !changed => {
+                        history = next;
                         loaded = Some(entries);
                         mode = 1;
                         dirty = true;
                     }
-                    Ok(None) => {}
-                    Err(_) => {
+                    Err(_) if !changed => {
                         destination_failed = true;
-                        if typed {
+                        if typed.is_some() {
                             address::select(address);
                         }
-                        let warning = format!(
-                            "Lacksan | {} (destination unavailable)",
-                            history.current().display()
+                        SetWindowTextW(
+                            frame,
+                            wide(format!(
+                                "Lacksan | {} (destination unavailable)",
+                                history.current().display()
+                            ))
+                            .as_ptr(),
                         );
-                        SetWindowTextW(frame, wide(warning).as_ptr());
+                    }
+                    _ => {
+                        SetWindowTextW(
+                            frame,
+                            wide(format!("Lacksan | {}", history.current().display())).as_ptr(),
+                        );
                     }
                 }
             }
+            let loading = loader.as_ref().is_some_and(|w| w.busy());
             let mut live = false;
             let mut anchor = None;
-            if folder_ready && !dirty && mode == 1 && GetCapture() == 0 {
+            if folder_ready && !loading && !dirty && mode == 1 && GetCapture() == 0 {
                 folder_ready = false;
                 if let Some(snapshot) = folders.as_ref().and_then(|w| w.take()) {
                     let failed = snapshot.is_err();
@@ -467,6 +559,21 @@ fn main() {
                     DispatchMessageW(msg.as_ptr());
                     continue;
                 }
+                if loading && event == 0x100 && (msg[2] == 27 || (h == address && msg[2] == 9)) {
+                    if let Some(worker) = &mut loader {
+                        worker.cancel();
+                    }
+                    submitted = None;
+                    destination_failed = false;
+                    address::set(address, history.current());
+                    let suffix = if unavailable { " (unavailable)" } else { "" };
+                    SetWindowTextW(
+                        frame,
+                        wide(format!("Lacksan | {}{suffix}", history.current().display())).as_ptr(),
+                    );
+                    SetFocus(list);
+                    continue;
+                }
                 if (event == 0x100 && msg[2] == 0x4c && GetKeyState(0x11) < 0)
                     || (alt && msg[2] == 0x44)
                     || (event == 0x100 && h == list && msg[2] == 9)
@@ -513,9 +620,12 @@ fn main() {
                     }
                 }
                 if event == 0x100 && msg[2] == 0x74 {
-                    dirty = true;
+                    pending = Some(Action::Open(history.current().to_owned()));
                     continue;
                 }
+            }
+            if h == frame && event == LOAD_READY {
+                continue;
             }
             if h == frame && event == folder_watch::READY {
                 folder_ready = mode == 1;
@@ -639,7 +749,11 @@ fn main() {
                             }
                         }
                         refresh_tasks = true;
-                        dirty = true
+                        if mode == 1 {
+                            pending = Some(Action::Open(history.current().to_owned()));
+                        } else {
+                            dirty = true;
+                        }
                     }
                     _ => {}
                 }

@@ -48,15 +48,16 @@ int run(const wchar_t *path,bool history) {
         ULONGLONG start=GetTickCount64();
         while (IsWindow(host) && GetMessageW(&msg,nullptr,0,0)>0) {
             if (msg.message==WM_CLOSE && msg.hwnd==host) break;
-            // Direct navigation uses only the two known fixture paths.
+            // Direct navigation uses only known fixture paths.
             bool direct=msg.message==WM_APP+122;
             if (history && msg.hwnd==host && result==0 &&
                 (direct || (msg.message==WM_SYSKEYDOWN && (msg.wParam==VK_LEFT || msg.wParam==VK_RIGHT)) ||
                  (msg.message==WM_KEYDOWN && msg.wParam==VK_RETURN))) {
                 bool absolute=direct || msg.message==WM_KEYDOWN;
                 bool parent=direct ? msg.wParam==0 : msg.wParam==VK_LEFT;
-                target=parent ? std::wstring(path) : child;
-                expectedCount=parent ? 128 : 64;
+                bool largeFolder=direct && msg.wParam==2;
+                target=largeFolder ? std::wstring(path)+L"\\Branch\\Large" : (parent ? std::wstring(path) : child);
+                expectedCount=largeFolder ? 2048 : (parent ? 128 : 64);
                 auto dest=absolute ? ILCreateFromPathW(target.c_str()) : nullptr;
                 UINT flags=absolute ? SBSP_ABSOLUTE : (parent ? SBSP_NAVIGATEBACK : SBSP_NAVIGATEFORWARD);
                 hr=(absolute && !dest) ? E_FAIL : browser->BrowseToIDList(dest,flags);
