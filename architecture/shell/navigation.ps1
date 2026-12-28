@@ -440,8 +440,14 @@ function Measure-Startup($folder) {
                 $prefix=if($side -eq 'ExplorerControl'){'Explorer control | '}else{'Lacksan | '}
                 do {
                     if($app.HasExited){throw "$side exited before readiness"}
-                    if($null -eq $ack -and [Nav]::GetProp($frame,'Lacksan.Probe.Pumped') -ne [intptr]::Zero){
-                        $ack=$timer.Elapsed.TotalMilliseconds
+                    if($null -eq $ack){
+                        # A nested initialization loop can dispatch a posted message before
+                        # the main loop sees it. Repeat the same idempotent ping until seen.
+                        if([Nav]::GetProp($frame,'Lacksan.Probe.Pumped') -ne [intptr]::Zero){
+                            $ack=$timer.Elapsed.TotalMilliseconds
+                        }elseif(![Nav]::PostMessage($frame,0x807b,[intptr]::Zero,[intptr]::Zero)){
+                            throw 'Startup ping failed'
+                        }
                     }
                     # Query the count only after the ready caption is published.
                     if($null -eq $ready -and [Nav]::Ready($frame,[intptr]::Zero,($prefix+$folder),0)){
@@ -450,7 +456,7 @@ function Measure-Startup($folder) {
                             $ready=$timer.Elapsed.TotalMilliseconds
                         }
                     }
-                    if($timer.ElapsedMilliseconds -gt 12000){$status='timeout';throw "$side startup readiness timeout"}
+                    if($timer.ElapsedMilliseconds -gt 12000){$status='timeout';throw "$side startup readiness timeout trial=$round pump_ms=$ack listing_ms=$ready"}
                     if($null -ne $ready -and $null -ne $ack){break}
                     [Threading.Thread]::Sleep(1)
                 }while($true)
@@ -556,7 +562,11 @@ try{
     $operation='virtual'
     Test-VirtualList
     $operation='startup'
-    Measure-Startup $huge
+    $startupError=$null
+    try{Measure-Startup $huge}catch{
+        $startupError=$_
+        Write-Warning "STARTUP $($_.Exception.Message)"
+    }
     [IO.Directory]::Delete($huge,$true)
     [IO.Directory]::Delete($large,$true)
     $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt')
@@ -603,6 +613,10 @@ try{
     Test-Cancellation
     $operation='first read'
     Test-FirstRead
+    if($startupError){
+        $operation='startup'
+        throw $startupError
+    }
 }catch{
     $rows.Add([pscustomobject]@{operation=$operation;variant=$variant;trial=$trial;ms=$null;status='failed'})
     throw
