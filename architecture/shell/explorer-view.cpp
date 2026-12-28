@@ -58,6 +58,10 @@ int run(const wchar_t *path,bool history) {
                 bool largeFolder=direct && msg.wParam==2;
                 target=largeFolder ? std::wstring(path)+L"\\Branch\\Large" : (parent ? std::wstring(path) : child);
                 expectedCount=largeFolder ? 2048 : (parent ? 128 : 64);
+                if (direct && msg.wParam==3) {
+                    target=std::wstring(path)+L"\\Branch\\Huge";
+                    expectedCount=16384;
+                }
                 auto dest=absolute ? ILCreateFromPathW(target.c_str()) : nullptr;
                 UINT flags=absolute ? SBSP_ABSOLUTE : (parent ? SBSP_NAVIGATEBACK : SBSP_NAVIGATEFORWARD);
                 hr=(absolute && !dest) ? E_FAIL : browser->BrowseToIDList(dest,flags);

@@ -40,6 +40,8 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           rustc --edition 2021 -O --cfg load_probe desktop.rs -o probe.exe
           if ($LASTEXITCODE) { exit 1 }
+          rustc --edition 2021 -O --cfg eager_rows desktop.rs -o eager.exe
+          if ($LASTEXITCODE) { exit 1 }
           ./navigation.ps1
       - name: Verify indexed Programs search and shortcut activation
         if: always()

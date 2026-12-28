@@ -17,6 +17,8 @@ mod programs;
 mod search_ui;
 mod task_events;
 mod tasks;
+mod virtual_list;
+use std::rc::Rc;
 use tasks::{Task, SLOTS};
 type H = isize;
 #[link(name = "user32")]
@@ -57,6 +59,7 @@ extern "system" {
     fn InvalidateRect(h: H, rect: *const u8, erase: i32) -> i32;
     fn SetTimer(h: H, id: usize, ms: u32, f: H) -> usize;
     fn SetFocus(h: H) -> H;
+    fn GetFocus() -> H;
 }
 #[link(name = "shell32")]
 extern "system" {
@@ -226,8 +229,10 @@ fn main() {
             );
             assert_ne!(toolbar[*id], 0);
         }
-        let list = create("LISTBOX", "", 0x50a10101, 12, 58, 820, 424, frame, 9);
-        assert_ne!(list, 0);
+        let plain = create("LISTBOX", "", 0x50a10101, 12, 58, 820, 424, frame, 9);
+        assert_ne!(plain, 0);
+        let mut list = plain;
+        let mut view = virtual_list::View::new();
         let edit = create(
             "EDIT",
             "",
@@ -271,7 +276,7 @@ fn main() {
         assert_ne!(more, 0);
         let mut mode = 1;
         let mut dirty = true;
-        let mut paths: Vec<PathBuf> = vec![];
+        let mut paths: Rc<Vec<PathBuf>> = Rc::default();
         let folders = folder_watch::Watch::start(frame);
         let notify = move || {
             PostMessageW(frame, LOAD_READY, 0, 0);
@@ -379,10 +384,10 @@ fn main() {
                 if let Some(snapshot) = folders.as_ref().and_then(|w| w.take()) {
                     let failed = snapshot.is_err();
                     let entries = snapshot.unwrap_or_default();
-                    if failed != unavailable || entries != paths {
+                    if failed != unavailable || entries != *paths {
                         // Recheck the selection after a drag completes.
-                        history.remember(paths.get(SendMessageW(list, 0x188, 0, 0) as usize));
-                        anchor = paths.get(SendMessageW(list, 0x18e, 0, 0) as usize).cloned();
+                        history.remember(paths.get(view.selected(list)));
+                        anchor = paths.get(view.top(list)).cloned();
                         loaded = Some(entries);
                         live = true;
                         dirty = true;
@@ -449,6 +454,9 @@ fn main() {
                 if mode == 1 && !live {
                     address::set(address, history.current());
                 }
+                let old_list = list;
+                let had_focus = GetFocus() == old_list;
+                list = plain;
                 if layout_mode != mode {
                     layout_mode = mode;
                     search_ui::layout(list, edit, label, address, mode == 2, mode == 1);
@@ -463,7 +471,7 @@ fn main() {
                     SendMessageW(list, 0x000b, 0, 0); // WM_SETREDRAW
                     SendMessageW(list, 0x184, 0, 0);
                 }
-                paths.clear();
+                paths = Rc::default();
 
                 let mut title = String::from("Lacksan | ");
                 match mode {
@@ -483,7 +491,7 @@ fn main() {
                     _ => {
                         title += &history.current().to_string_lossy();
                         match loaded.map_or_else(|| files(history.current()), Ok) {
-                            Ok(v) => paths = v,
+                            Ok(v) => paths = Rc::new(v),
                             Err(_) => unavailable = true,
                         }
                         if unavailable {
@@ -493,7 +501,14 @@ fn main() {
                         }
                     }
                 }
-                if mode == 1 && !paths.is_empty() {
+                let selected = if mode == 1 {
+                    history.selection(&paths)
+                } else {
+                    None
+                };
+                let top = anchor.and_then(|p| paths.binary_search(&p).ok());
+                list = view.set(frame, plain, &paths, selected, top);
+                if !view.active && mode == 1 && !paths.is_empty() {
                     // LB_INITSTORAGE accepts a capacity hint, including UTF-16 strings.
                     SendMessageW(
                         list,
@@ -501,16 +516,16 @@ fn main() {
                         paths.len(),
                         (paths.len().min(100_000) * 64) as H,
                     );
-                }
-                for path in &paths {
-                    assert!(
-                        SendMessageW(
-                            list,
-                            0x180,
-                            0,
-                            wide(path.file_name().unwrap()).as_ptr() as H
-                        ) >= 0
-                    );
+                    for path in paths.iter() {
+                        assert!(
+                            SendMessageW(
+                                list,
+                                0x180,
+                                0,
+                                wide(path.file_name().unwrap()).as_ptr() as H
+                            ) >= 0
+                        );
+                    }
                 }
                 EnableWindow(toolbar[6], i32::from(mode == 1 && history.can_back()));
                 EnableWindow(toolbar[7], i32::from(mode == 1 && history.can_forward()));
@@ -518,11 +533,11 @@ fn main() {
                     toolbar[4],
                     i32::from(mode == 1 && history.current().parent().is_some()),
                 );
-                if mode == 1 {
-                    if let Some(i) = history.selection(&paths) {
+                if mode == 1 && !view.active {
+                    if let Some(i) = selected {
                         SendMessageW(list, 0x186, i, 0);
                     }
-                    if let Some(i) = anchor.and_then(|p| paths.binary_search(&p).ok()) {
+                    if let Some(i) = top {
                         SendMessageW(list, 0x197, i, 0); // LB_SETTOPINDEX
                     }
                 }
@@ -535,10 +550,12 @@ fn main() {
                     }
                 }
                 if !searching {
-                    SendMessageW(list, 0x000b, 1, 0);
+                    if !view.active {
+                        SendMessageW(list, 0x000b, 1, 0);
+                    }
                     InvalidateRect(list, null(), 1);
                 }
-                if !live {
+                if !live || (had_focus && list != old_list) {
                     SetFocus(if searching { edit } else { list });
                 }
                 UpdateWindow(list);
@@ -551,7 +568,7 @@ fn main() {
             let h = msg[0] as H;
             let event = msg[1] as u32;
             if mode == 1 {
-                let selected = SendMessageW(list, 0x188, 0, 0) as usize;
+                let selected = view.selected(list);
                 history.remember(paths.get(selected));
                 let alt = event == 0x104 && msg[3] & (1 << 29) != 0;
                 if h == address && (event == 0x100 || alt) && search_ui::composing(address) {
@@ -764,7 +781,7 @@ fn main() {
                 DispatchMessageW(msg.as_ptr());
             }
             if edit_enter || (h == list && (event == 0x203 || enter)) {
-                let i = SendMessageW(list, 0x188, 0, 0) as usize;
+                let i = view.selected(list);
                 if mode == 3 {
                     if let Some(task) = windows.get(i) {
                         activate(task);

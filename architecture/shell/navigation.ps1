@@ -1,7 +1,7 @@
 # Disposable test desktop only. Both applications see the same temporary tree.
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
-Add-Type @'
+Add-Type -ReferencedAssemblies 'Accessibility.dll' -TypeDefinition @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -16,11 +16,22 @@ public static class Nav {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr h,string key);
  [DllImport("user32.dll",EntryPoint="SendMessageW",CharSet=CharSet.Unicode,ExactSpelling=true)] public static extern IntPtr ReadText(IntPtr h,int m,IntPtr w,StringBuilder s);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern bool SetProp(IntPtr h,string key,IntPtr value);
+ [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible a);
+ public static string RowName(IntPtr h,int child){
+  Guid iid=typeof(Accessibility.IAccessible).GUID;
+  Accessibility.IAccessible a;
+  Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(h,0xfffffffc,ref iid,out a));
+  try { return a.get_accName(child); }
+  finally { Marshal.ReleaseComObject(a); }
+ }
  public static bool Ready(IntPtr frame,IntPtr list,string title,int count) {
   var s=new StringBuilder(1024);
   GetWindowText(frame,s,s.Capacity);
-  return s.ToString()==title && IsWindowVisible(frame) &&
-   (list==IntPtr.Zero || List(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt32()==count);
+  if(s.ToString()!=title || !IsWindowVisible(frame))return false;
+  if(list==IntPtr.Zero)return true;
+  if(IsWindowVisible(list))return List(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt32()==count;
+  IntPtr grid=GetDlgItem(frame,13);
+  return IsWindowVisible(grid) && List(grid,0x1004,IntPtr.Zero,IntPtr.Zero).ToInt32()==count;
  }
 }
 '@
@@ -48,7 +59,7 @@ function Await-Control($window,[int]$controlId){
     }while($true)
 }
 function Await-View($variant,$path,$count){
-    $prefix=if($variant -eq 'Rust'){'Lacksan | '}else{'Explorer control | '}
+    $prefix=if($variant -ne 'ExplorerControl'){'Lacksan | '}else{'Explorer control | '}
     $frame=$frames[$variant]
     $clock=[Diagnostics.Stopwatch]::StartNew()
     while(![Nav]::Ready($frame,$lists[$variant],($prefix+$path),$count)){
@@ -146,33 +157,88 @@ function Assert-Address([string]$text){
     $null=[Nav]::ReadText($address,13,[intptr]$buffer.Capacity,$buffer)
     if($buffer.ToString() -cne $text){throw 'Address mismatch'}
 }
-function Measure-Address([bool]$largeRun=$false) {
-    $directions=if($largeRun){'Large','Return'}else{'Parent','Child'}
+function Test-VirtualList {
+    # Only folders are present at the activation target.
+    $last=Join-Path $large 'zzz'
+    $null=[IO.Directory]::CreateDirectory($last)
+    Set-AddressText $large
+    Send-Key $address 13
+    Await-View Rust $large 2049
+    $grid=Await-Control $frames.Rust 13
+    Send-Key $grid 0x23
+    Wait-Selection $grid 2048
+    if([Nav]::List($grid,0x1027,[intptr]::Zero,[intptr]::Zero).ToInt32() -le 0){throw 'End failed to scroll'}
+    $insert=Join-Path $large 'aaa.txt'
+    [IO.File]::WriteAllText($insert,'')
+    Await-View Rust $large 2050
+    Wait-Selection $grid 2049
+    if([Nav]::RowName($grid,2050) -cne 'zzz'){throw 'Selection identity lost'}
+    Send-Key $grid 13
+    Await-View Rust $last 0
+    Send-Key $lists.Rust 37 $true
+    Await-View Rust $large 2050
+    Wait-Selection $grid 2049
+    Send-Key $grid 0x24
+    Wait-Selection $grid 0
+    Send-Key $grid 37 $true
+    Await-View Rust $child 64
+    if([Nav]::IsWindowVisible($grid)){throw 'Virtual list remained visible'}
+    Write-Host 'VIRTUAL PASS accessible names, End, live insertion, activation, Back, Home and small view'
+}
+function Wait-Selection($grid,[int]$expected){
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while([Nav]::List($grid,0x100c,[intptr](-1),[intptr]2).ToInt32() -ne $expected){
+        if($timer.ElapsedMilliseconds -gt 3000){throw "Selection timeout at $expected"}
+        [Threading.Thread]::Sleep(2)
+    }
+}
+function Measure-Address([int]$size=0) {
+    $largeRun=$size -gt 0
+    $sides=if($largeRun){'Rust','Eager','ExplorerControl'}else{'Rust','ExplorerControl'}
+    $directions=if($size -eq 16384){'Huge','ReturnHuge'}elseif($largeRun){'Large','Return'}else{'Parent','Child'}
     foreach($round in 0..10){
-        $order=if($round%2){'Rust','ExplorerControl'}else{'ExplorerControl','Rust'}
+        $order=if($largeRun){
+            # Reverse each of five pairs, rotating the first position.
+            $r=[math]::Floor(($round+1)/2)
+            $indices=if($round%2){0,1,2}else{2,1,0}
+            foreach($k in $indices){$sides[([int]$r+$k)%3]}
+        }elseif($round%2){'Rust','ExplorerControl'}else{'ExplorerControl','Rust'}
         foreach($direction in $directions){
             switch($direction){
                 'Parent' {$target=$root; $expected=128; $selector=0}
                 'Large' {$target=$large; $expected=2048; $selector=2}
+                'Huge' {$target=$huge; $expected=16384; $selector=3}
                 default {$target=$child; $expected=64; $selector=1}
             }
             foreach($side in $order){
                 $timer=$null
                 $status='failed'
                 try{
-                    if($side -eq 'Rust'){Set-AddressText $target}
+                    if($side -ne 'ExplorerControl'){
+                        $field=[Nav]::GetDlgItem($frames[$side],12)
+                        if([Nav]::SendMessage($field,12,[intptr]::Zero,$target) -eq [intptr]::Zero){throw 'Address input failed'}
+                    }
                     $timer=[Diagnostics.Stopwatch]::StartNew()
-                    if($side -eq 'Rust'){
-                        Send-Key $address 13
+                    if($side -ne 'ExplorerControl'){
+                        Send-Key $field 13
                     }elseif(![Nav]::PostMessage($frames.ExplorerControl,0x807a,[intptr]$selector,[intptr]::Zero)){
                         throw 'Direct browse delivery failed'
                     }
                     Await-View $side $target $expected
                     $timer.Stop()
                     if($side -eq 'Rust'){Assert-Address $target}
-                    if($direction -eq 'Large' -and $side -eq 'Rust'){
-                        foreach($sample in 'row0001.txt','row1024.txt','row2048.txt'){
-                            if([Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$sample).ToInt32() -lt 0){throw 'Large directory row missing'}
+                    if($selector -ge 2 -and $side -ne 'ExplorerControl'){
+                        $grid=[Nav]::GetDlgItem($frames[$side],13)
+                        $format=if($selector -eq 2){'row{0:D4}.txt'}else{'row{0:D5}.txt'}
+                        foreach($index in 1,($expected/2),$expected){
+                            $sample=$format -f [int]$index
+                            if($side -eq 'Rust'){
+                                if(![Nav]::IsWindowVisible($grid)){throw 'Virtual view missing'}
+                                $actual=[Nav]::RowName($grid,$index)
+                                if($actual -cne $sample){throw "Virtual label mismatch at row $index"}
+                            }elseif([Nav]::SendMessage($lists.Eager,0x1a2,[intptr](-1),$sample).ToInt32() -ne ($index-1)){
+                                throw 'Eager directory row mismatch'
+                            }
                         }
                     }
                     $status='ok'
@@ -184,7 +250,7 @@ function Measure-Address([bool]$largeRun=$false) {
         }
     }
     foreach($direction in $directions){
-        foreach($side in 'Rust','ExplorerControl'){
+        foreach($side in $sides){
             $a=@($direct|Where-Object {$_.trial -gt 0 -and $_.operation -eq $direction -and $_.variant -eq $side -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
             if($a.Count -ne 10){throw 'Incomplete direct pairs'}
             Write-Host "ADDRESS $direction $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
@@ -352,9 +418,29 @@ try{
     $large=Join-Path $branch 'Large'
     $null=[IO.Directory]::CreateDirectory($large)
     foreach($i in 1..2048){[IO.File]::WriteAllText((Join-Path $large ('row{0:D4}.txt' -f $i)),'')}
-    Measure-Address $true
+    $eager=Start-Process "$PSScriptRoot\eager.exe" -ArgumentList ('"'+$child+'"') -PassThru
+    $apps.Eager=$eager
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 15
+        $eager.Refresh()
+        if($eager.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Eager startup failed'}
+    }while($eager.MainWindowHandle -eq [intptr]::Zero)
+    $frames.Eager=$eager.MainWindowHandle
+    $lists.Eager=Await-Control $frames.Eager 9
+    Await-View Eager $child 64
+    Measure-Address 2048
+    $operation='huge'
+    $huge=Join-Path $branch 'Huge'
+    $null=[IO.Directory]::CreateDirectory($huge)
+    foreach($i in 1..16384){[IO.File]::WriteAllText([IO.Path]::Combine($huge,('row{0:D5}.txt' -f $i)),'')}
+    Measure-Address 16384
+    Close-Host $apps.Eager
     Close-Host $apps.ExplorerControl
-    Remove-Item -LiteralPath $large -Recurse -Force
+    $operation='virtual'
+    Test-VirtualList
+    [IO.Directory]::Delete($huge,$true)
+    [IO.Directory]::Delete($large,$true)
     $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt')
     $null=[Nav]::List($lists.Rust,0x186,$idx,[intptr]::Zero)
     Assert-Selection 'child1.txt'

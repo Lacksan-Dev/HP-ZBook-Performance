@@ -1,0 +1,313 @@
+// One shell frame per UI thread. The native owner-data control requests names
+// synchronously. Share the immutable snapshot instead of retaining UI pointers.
+use super::{wide, CreateWindowExW, SendMessageW, H};
+use std::{cell::RefCell, path::PathBuf, ptr::null, rc::Rc};
+
+type Snapshot = Rc<Vec<PathBuf>>;
+thread_local! {
+    static ROWS:RefCell<Snapshot>=RefCell::default();
+}
+const LIMIT: usize = 1024;
+const LVN_GETDISPINFOW: i32 = -177;
+const LVN_ODFINDITEMW: i32 = -179;
+const LVM_SETITEMCOUNT: u32 = 0x102f;
+const LVM_SETITEMSTATE: u32 = 0x102b;
+const LVM_ENSUREVISIBLE: u32 = 0x1013;
+type Proc = extern "system" fn(H, u32, usize, H, usize, usize) -> H;
+#[link(name = "comctl32")]
+extern "system" {
+    fn InitCommonControlsEx(init: *const u32) -> i32;
+    fn SetWindowSubclass(h: H, proc: Proc, id: usize, data: usize) -> i32;
+    fn RemoveWindowSubclass(h: H, proc: Proc, id: usize) -> i32;
+    fn DefSubclassProc(h: H, m: u32, w: usize, l: H) -> H;
+}
+#[link(name = "user32")]
+extern "system" {
+    fn ShowWindow(h: H, cmd: i32) -> i32;
+    fn DestroyWindow(h: H) -> i32;
+}
+
+#[repr(C)]
+struct Header {
+    from: H,
+    id: usize,
+    code: i32,
+}
+#[repr(C)]
+struct Item {
+    mask: u32,
+    index: i32,
+    sub: i32,
+    state: u32,
+    state_mask: u32,
+    text: *mut u16,
+    capacity: i32,
+    image: i32,
+    param: H,
+    indent: i32,
+    group: i32,
+    columns: u32,
+    indices: *mut u32,
+    formats: *mut i32,
+    group_index: i32,
+}
+#[repr(C)]
+struct Display {
+    header: Header,
+    item: Item,
+}
+#[repr(C)]
+struct Column {
+    mask: u32,
+    format: i32,
+    width: i32,
+    text: *const u16,
+    capacity: i32,
+    sub: i32,
+    image: i32,
+    order: i32,
+    min: i32,
+    preferred: i32,
+    ideal: i32,
+}
+#[repr(C)]
+struct FindInfo {
+    flags: u32,
+    text: *const u16,
+    param: H,
+    x: i32,
+    y: i32,
+    key: u32,
+}
+#[repr(C)]
+struct Find {
+    header: Header,
+    start: i32,
+    info: FindInfo,
+}
+
+fn copy_name(name: &std::ffi::OsStr, out: &mut [u16]) {
+    use std::os::windows::ffi::OsStrExt;
+    if out.is_empty() {
+        return;
+    }
+    let mut n = 0;
+    for unit in name.encode_wide().take(out.len() - 1) {
+        out[n] = unit;
+        n += 1;
+    }
+    if n > 0 && (0xd800..=0xdbff).contains(&out[n - 1]) {
+        n -= 1;
+    }
+    out[n] = 0;
+}
+
+fn find(rows: &[PathBuf], start: usize, query: &str) -> H {
+    let prefix = query.to_lowercase();
+    let split = start.min(rows.len());
+    (split..rows.len())
+        .chain(0..split)
+        .find(|&i| {
+            rows[i]
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with(&prefix))
+        })
+        .map_or(-1, |i| i as H)
+}
+
+extern "system" fn notify(h: H, msg: u32, w: usize, l: H, id: usize, view: usize) -> H {
+    unsafe {
+        if msg == 0x4e && l != 0 && (*(l as *const Header)).from == view as H {
+            // WM_NOTIFY storage and text buffers belong to the calling control.
+            match (*(l as *const Header)).code {
+                LVN_GETDISPINFOW => {
+                    let item = &mut (*(l as *mut Display)).item;
+                    if item.mask & 1 != 0 && !item.text.is_null() && item.capacity > 0 {
+                        let out = std::slice::from_raw_parts_mut(item.text, item.capacity as usize);
+                        out[0] = 0;
+                        ROWS.with(|rows| {
+                            if let Some(name) = rows
+                                .borrow()
+                                .get(item.index as usize)
+                                .and_then(|p| p.file_name())
+                            {
+                                copy_name(name, out);
+                            }
+                        });
+                    }
+                    return 0;
+                }
+                LVN_ODFINDITEMW => {
+                    let f = &*(l as *const Find);
+                    if f.info.flags & 2 == 0 || f.info.text.is_null() {
+                        return -1;
+                    }
+                    let mut n = 0;
+                    while n < 32767 && *f.info.text.add(n) != 0 {
+                        n += 1;
+                    }
+                    let query =
+                        String::from_utf16_lossy(std::slice::from_raw_parts(f.info.text, n));
+                    return ROWS.with(|rows| find(&rows.borrow(), f.start.max(0) as usize, &query));
+                }
+                _ => {}
+            }
+        }
+        if msg == 0x82 {
+            RemoveWindowSubclass(h, notify, id);
+            ROWS.with(|rows| rows.take());
+        }
+        DefSubclassProc(h, msg, w, l)
+    }
+}
+
+unsafe fn create(frame: H) -> H {
+    if InitCommonControlsEx([8, 1].as_ptr()) == 0 {
+        return 0;
+    }
+    // LVS_REPORT | LVS_OWNERDATA | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS
+    let h = CreateWindowExW(
+        0,
+        wide("SysListView32").as_ptr(),
+        wide("Files").as_ptr(),
+        0x4081500d,
+        12,
+        96,
+        820,
+        386,
+        frame,
+        13,
+        0,
+        null(),
+    );
+    if h == 0 {
+        return 0;
+    }
+    SendMessageW(h, 0x2005, 1, 0); // CCM_SETUNICODEFORMAT
+    SendMessageW(h, 0x1036, 0x20, 0x20); // full-row selection
+    let name = wide("Name");
+    let col = Column {
+        mask: 6,
+        format: 0,
+        width: 790,
+        text: name.as_ptr(),
+        capacity: 0,
+        sub: 0,
+        image: 0,
+        order: 0,
+        min: 0,
+        preferred: 0,
+        ideal: 0,
+    };
+    if SendMessageW(h, 0x1061, 0, &col as *const _ as H) < 0
+        || SetWindowSubclass(frame, notify, 2, h as usize) == 0
+    {
+        DestroyWindow(h);
+        return 0;
+    }
+    h
+}
+
+pub struct View {
+    pub handle: H,
+    pub active: bool,
+}
+impl View {
+    pub fn new() -> Self {
+        Self {
+            handle: 0,
+            active: false,
+        }
+    }
+    // Return the control which should receive keyboard input and repaint.
+    pub unsafe fn set(
+        &mut self,
+        frame: H,
+        plain: H,
+        rows: &Snapshot,
+        selection: Option<usize>,
+        anchor: Option<usize>,
+    ) -> H {
+        let was = self.active;
+        self.active = false;
+        if !cfg!(eager_rows) && (LIMIT..=100_000_000).contains(&rows.len()) {
+            if self.handle == 0 {
+                self.handle = create(frame);
+            }
+            let h = self.handle;
+            if h != 0 {
+                SendMessageW(h, 0xb, 0, 0);
+                let clear = Item {
+                    state_mask: 3,
+                    ..std::mem::zeroed()
+                };
+                SendMessageW(h, LVM_SETITEMSTATE, usize::MAX, &clear as *const _ as H);
+                ROWS.with(|slot| slot.replace(rows.clone()));
+                if SendMessageW(h, LVM_SETITEMCOUNT, rows.len(), 0) != 0 {
+                    if let Some(i) = selection {
+                        let selected = Item {
+                            state: 3,
+                            state_mask: 3,
+                            ..std::mem::zeroed()
+                        };
+                        SendMessageW(h, LVM_SETITEMSTATE, i, &selected as *const _ as H);
+                    }
+                    SendMessageW(h, LVM_ENSUREVISIBLE, selection.unwrap_or(0), 0);
+                    if let Some(i) = anchor {
+                        let mut rect = [0i32; 4];
+                        if SendMessageW(h, 0x100e, i, rect.as_mut_ptr() as H) != 0 {
+                            SendMessageW(h, 0x1014, 0, rect[1] as H);
+                        }
+                    }
+                    ShowWindow(plain, 0);
+                    self.active = true;
+                    SendMessageW(h, 0xb, 1, 0);
+                    ShowWindow(h, 5);
+                    return h;
+                }
+                SendMessageW(h, 0xb, 1, 0);
+                ShowWindow(h, 0);
+                ROWS.with(|slot| slot.take());
+            }
+        }
+        if was {
+            ShowWindow(self.handle, 0);
+            SendMessageW(self.handle, LVM_SETITEMCOUNT, 0, 0);
+            ROWS.with(|slot| slot.take());
+            ShowWindow(plain, 5);
+        }
+        plain
+    }
+    pub unsafe fn selected(&self, list: H) -> usize {
+        if self.active {
+            SendMessageW(list, 0x100c, usize::MAX, 2) as usize
+        } else {
+            SendMessageW(list, 0x188, 0, 0) as usize
+        }
+    }
+    pub unsafe fn top(&self, list: H) -> usize {
+        SendMessageW(list, if self.active { 0x1027 } else { 0x18e }, 0, 0) as usize
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_utf16_labels() {
+        let mut buf = [9; 5];
+        copy_name("東京🚀".as_ref(), &mut buf);
+        assert_eq!(String::from_utf16(&buf[..4]).unwrap(), "東京🚀");
+        assert_eq!(buf[4], 0);
+        copy_name("東京🚀".as_ref(), &mut buf[..4]);
+        assert_eq!(buf[2], 0);
+        copy_name("x".as_ref(), &mut buf[..1]);
+        assert_eq!(buf[0], 0);
+    }
+    #[test]
+    fn type_ahead_wraps_and_skips_unmatched_names() {
+        let rows = vec!["d/Alpha".into(), "d/Beta".into(), "d/alpha2".into()];
+        assert_eq!(find(&rows, 1, "ALP"), 2);
+        assert_eq!(find(&rows, 3, "a"), 0);
+        assert_eq!(find(&rows, 0, "no"), -1);
+    }
+}
