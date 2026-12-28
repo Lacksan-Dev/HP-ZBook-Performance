@@ -44,7 +44,7 @@ function Await-View($variant,$path,$count){
     $clock=[Diagnostics.Stopwatch]::StartNew()
     while(![Nav]::Ready($frame,$lists[$variant],($prefix+$path),$count)){
         if($apps[$variant].HasExited){throw "$variant exited with code $($apps[$variant].ExitCode)"}
-        if($clock.ElapsedMilliseconds -gt 8000){throw "$variant folder timeout"}
+        if($clock.ElapsedMilliseconds -gt 8000){throw "$variant folder timeout (expected $count rows, phase $operation, step $direction)"}
         # Let the native host sample view state independently of its 10ms timer.
         $null=[Nav]::PostMessage($frame,0x8078,[intptr]::Zero,[intptr]::Zero)
         [Threading.Thread]::Sleep(1)
@@ -183,6 +183,13 @@ function Measure-Address([bool]$largeRun=$false) {
     }
 }
 function Test-Address {
+    # Give Back and Forward a known pair independent of benchmark order.
+    Set-AddressText $root
+    Send-Key $address 13
+    Await-View Rust $root 128
+    Set-AddressText $child
+    Send-Key $address 13
+    Await-View Rust $child 64
     # Entering an unavailable path or a file keeps Forward and the draft intact.
     Send-Key $lists.Rust 37 $true
     Await-View Rust $root 128
@@ -340,7 +347,9 @@ try{
     $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt')
     $null=[Nav]::List($lists.Rust,0x186,$idx,[intptr]::Zero)
     Assert-Selection 'child1.txt'
+    $operation='folder changes'
     Test-Changes
+    $operation='address rollback'
     Test-Address
     $variant='Rust'
     $operation='recovery'
