@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::null,
 };
+mod program_watch;
 mod programs;
 mod search_ui;
 mod task_events;
@@ -86,19 +87,6 @@ fn shortcuts(p: &Path, v: &mut Vec<PathBuf>, depth: u8) {
             }
         }
     }
-}
-fn load_programs() -> programs::Programs {
-    let mut shortcuts_found = vec![];
-    for key in ["APPDATA", "ProgramData"] {
-        if let Some(root) = std::env::var_os(key) {
-            shortcuts(
-                &PathBuf::from(root).join(r"Microsoft\Windows\Start Menu\Programs"),
-                &mut shortcuts_found,
-                12,
-            );
-        }
-    }
-    programs::Programs::build(shortcuts_found)
 }
 extern "system" fn collect(h: H, data: H) -> i32 {
     // EnumWindows calls synchronously with our live local vector.
@@ -205,7 +193,8 @@ fn main() {
         );
         assert_ne!(edit, 0);
         search_ui::init(frame, edit);
-        let mut catalog = None;
+        let mut catalog = programs::Programs::default();
+        let mut program_watch: Option<program_watch::Watch> = None;
         let mut query = String::new();
         let mut searching = false;
         let slots: [H; SLOTS] = std::array::from_fn(|i| {
@@ -298,8 +287,13 @@ fn main() {
                 match mode {
                     2 => {
                         title += "Programs";
-                        let apps = catalog.get_or_insert_with(load_programs);
-                        search_ui::render(list, apps, &query);
+                        if program_watch.is_none() {
+                            program_watch = program_watch::Watch::start(frame);
+                            if program_watch.is_none() {
+                                catalog = program_watch::scan();
+                            }
+                        }
+                        search_ui::render(list, &catalog, &query);
                     }
                     3 => {
                         title += "Windows";
@@ -340,12 +334,24 @@ fn main() {
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            if h == frame && event == program_watch::READY {
+                if let Some(next) = program_watch.as_ref().and_then(|w| w.take()) {
+                    if searching && catalog != next {
+                        let selected = SendMessageW(list, 0x188, 0, 0) as usize;
+                        let keep = catalog.selection_after(&query, selected, &next);
+                        search_ui::render_selected(list, &next, &query, keep);
+                        SetWindowTextW(frame, wide("Lacksan | Programs").as_ptr());
+                    }
+                    catalog = next;
+                }
+                continue;
+            }
             if searching && (event == search_ui::CHANGED || event == 0x100 || event == 0x203) {
                 // Check synchronously before activation even if EN_CHANGE is still queued.
                 let current = search_ui::query(edit);
                 if query != current {
                     query = current;
-                    search_ui::render(list, catalog.as_ref().unwrap(), &query);
+                    search_ui::render(list, &catalog, &query);
                 }
             }
             if event == search_ui::CHANGED {
@@ -444,7 +450,10 @@ fn main() {
                     }
                     5 => {
                         if mode == 2 {
-                            catalog = None;
+                            if let Some(worker) = &program_watch {
+                                worker.refresh();
+                                continue;
+                            }
                         }
                         refresh_tasks = true;
                         dirty = true
@@ -464,12 +473,7 @@ fn main() {
                         activate(task);
                     }
                 } else if let Some(p) = if searching {
-                    catalog
-                        .as_ref()
-                        .unwrap()
-                        .matches(&query)
-                        .get(i)
-                        .map(|entry| &entry.path)
+                    catalog.matches(&query).get(i).map(|entry| &entry.path)
                 } else {
                     paths.get(i)
                 } {

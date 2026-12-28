@@ -1,14 +1,14 @@
 // The sorted table owns the original paths. Folding names affects lookup only.
 use std::path::PathBuf;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     key: String,
     pub label: String,
     pub path: PathBuf,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Programs(Vec<Entry>);
 
 impl Programs {
@@ -47,6 +47,16 @@ impl Programs {
         }
         Self(rows)
     }
+    // Only a previously empty result set may auto-select its first arrival.
+    pub fn selection_after(&self, query: &str, selected: usize, next: &Self) -> Option<usize> {
+        let old = self.matches(query);
+        let new = next.matches(query);
+        if old.is_empty() {
+            return (!new.is_empty()).then_some(0);
+        }
+        let target = &old.get(selected)?.path;
+        new.iter().position(|row| &row.path == target)
+    }
     pub fn matches(&self, query: &str) -> &[Entry] {
         let prefix = query.trim().to_lowercase();
         let start = self.0.partition_point(|row| row.key < prefix);
@@ -59,6 +69,23 @@ impl Programs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_path_survives_reordering_but_never_moves_to_a_different_target() {
+        let old = Programs::build(vec!["A/Tool.lnk".into(), "B/Tool.lnk".into()]);
+        let next = Programs::build(vec![
+            "0/Tool.lnk".into(),
+            "B/Tool.lnk".into(),
+            "A/Tool.lnk".into(),
+        ]);
+        assert_eq!(old.selection_after("To", 1, &next), Some(2));
+        assert_eq!(next.selection_after("To", 0, &old), None);
+        assert_eq!(next.selection_after("To", usize::MAX, &old), None);
+        assert_eq!(
+            Programs::default().selection_after("To", usize::MAX, &old),
+            Some(0)
+        );
+        assert_eq!(old.selection_after("Missing", 0, &next), None);
+    }
     #[test]
     fn prefix_matches_linear_filter() {
         let mut paths: Vec<_> = (0..2048)

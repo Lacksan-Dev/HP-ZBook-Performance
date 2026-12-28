@@ -34,6 +34,8 @@ function List-Value($msg){
 }
 $root=Join-Path $env:TEMP ('SearchLab-'+[guid]::NewGuid())
 $rows=[Collections.Generic.List[object]]::new()
+$updates=[Collections.Generic.List[object]]::new()
+$phase='startup'
 $app=$null
 try {
     $user=Join-Path $root 'user'
@@ -90,26 +92,79 @@ public class Target {
     Wait-State 'old item' { (Find-Row 'Obsolete') -eq 0 }
     Remove-Item -LiteralPath $stale
     Key $edit 13
-    Wait-State 'stale shortcut' { $app.Refresh(); $app.MainWindowTitle -like '*Missing shortcut*' }
-    Key ([SearchProbe]::GetDlgItem($frame,5)) 13
-    Wait-State 'refresh' { (List-Value 0x18b) -eq 0 }
+    Wait-State 'stale shortcut' { $app.Refresh(); ($app.MainWindowTitle -like '*Missing shortcut*') -or (List-Value 0x18b) -eq 0 }
+    Wait-State 'automatic removal' { (List-Value 0x18b) -eq 0 }
+    $phase='watch'
+    $src=Join-Path $other 'Select Beta.lnk'
+    $nested=Join-Path $dir 'Tools'
+    $null=New-Item -ItemType Directory -Path $nested
+    Type-Query 'watch'
+    Wait-State 'watch query' { (List-Value 0x18b) -eq 0 }
+    foreach($trial in 0..20){
+        $base=if($trial%2){$nested}else{$other}
+        $label='Watch '+$trial
+        $path=Join-Path $base ($label+'.lnk')
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        [IO.File]::Copy($src,$path)
+        Wait-State 'automatic addition' { (Find-Row $label) -eq 0 -and (List-Value 0x18b) -eq 1 }
+        $watch.Stop()
+        $updates.Add([pscustomobject]@{trial=$trial;metric='add';ms=$watch.Elapsed.TotalMilliseconds;status='ok'})
+        $watch.Restart()
+        [IO.File]::Delete($path)
+        Wait-State 'automatic deletion' { (List-Value 0x18b) -eq 0 }
+        $watch.Stop()
+        $updates.Add([pscustomobject]@{trial=$trial;metric='remove';ms=$watch.Elapsed.TotalMilliseconds;status='ok'})
+    }
+    $phase='rename'
+    $first=Join-Path $nested 'Watch Before.lnk'
+    $second=Join-Path $nested 'Watch After.lnk'
+    [IO.File]::Copy($src,$first)
+    Wait-State 'rename baseline' { (Find-Row 'Watch Before') -eq 0 }
+    [IO.File]::Move($first,$second)
+    Wait-State 'automatic rename' { (Find-Row 'Watch After') -eq 0 -and (Find-Row 'Watch Before') -lt 0 }
+    if ((List-Value 0x188) -ne -1){throw 'Removed selection changed launch target'}
+    [IO.File]::Delete($second)
+    Wait-State 'rename cleanup' { (List-Value 0x18b) -eq 0 }
+    $phase='selection'
     Type-Query 'select'
     Wait-State 'two results' { (List-Value 0x18b) -eq 2 -and (Find-Row 'Select Beta') -eq 1 }
     Key $edit 40
     Wait-State 'arrow selection' { (List-Value 0x188) -eq 1 }
+    $earlier=Join-Path $nested 'Select A.lnk'
+    [IO.File]::Copy($src,$earlier)
+    Wait-State 'selection moved' { (Find-Row 'Select Beta') -eq 2 -and (List-Value 0x188) -eq 2 }
+    [IO.File]::Delete($earlier)
+    Wait-State 'selection restored' { (Find-Row 'Select Beta') -eq 1 -and (List-Value 0x188) -eq 1 }
     Key $edit 13
     Wait-State 'shortcut activation' { Test-Path -LiteralPath $marker }
     Key $edit 27
     Wait-State 'clear' { (List-Value 0x18b) -eq 515 }
     Key $edit 27
     Wait-State 'return to folder' { $app.Refresh(); $app.MainWindowTitle -eq "Lacksan | $root" }
+    $phase='hidden'
+    foreach($i in 1..32){[IO.File]::Copy($src,(Join-Path $nested ("Bulk $i.lnk")))}
+    Key ([SearchProbe]::GetDlgItem($frame,2)) 13
+    Wait-State 'burst across view change' { (List-Value 0x18b) -eq 547 }
+    Type-Query 'bulk'
+    Wait-State 'burst parity' { (List-Value 0x18b) -eq 32 }
+    Key ([SearchProbe]::GetDlgItem($frame,5)) 13
+    Wait-State 'manual refresh' { (List-Value 0x18b) -eq 32 }
+    foreach($metric in 'add','remove'){
+        $matched=@($updates|Where-Object {$_.metric -eq $metric -and $_.trial -gt 0})
+        if(($matched.trial -join ',') -ne ((1..20) -join ',')){throw 'Index update trials incomplete'}
+        $times=@($matched.ms|Sort-Object)
+        Write-Host "INDEXWATCH $metric n=20 median_ms=$(($times[9]+$times[10])/2) p95_ms=$($times[18])"
+    }
+    Write-Host 'INDEXWATCH PASS rename, selection identity, removal safety, both roots, nested burst'
     $a=@($rows|Where-Object trial -gt 0|ForEach-Object {$_.ms}|Sort-Object)
     if($a.Count -ne 20){throw 'Missing search samples'}
     Write-Host "SEARCH PASS index, Unicode, stale refresh, arrow, activation, escape. n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
 } catch {
-    $rows.Add([pscustomobject]@{trial=$rows.Count;ms=$null;status='failed'})
+    $updates.Add([pscustomobject]@{trial=$trial;metric=$phase;ms=$null;status='failed'})
+    if($phase -eq 'startup'){$rows.Add([pscustomobject]@{trial=$rows.Count;ms=$null;status='failed'})}
     throw
 } finally {
+    $updates|Export-Csv "$PSScriptRoot/index-updates.csv" -NoTypeInformation
     $rows|Export-Csv "$PSScriptRoot/search.csv" -NoTypeInformation
     if($app -and !$app.HasExited){$null=$app.CloseMainWindow();if(!$app.WaitForExit(2000)){$app.Kill()}}
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

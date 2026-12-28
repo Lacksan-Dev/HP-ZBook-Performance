@@ -74,6 +74,9 @@ pub fn query(edit: H) -> String {
     String::from_utf16_lossy(&text[..len as usize])
 }
 pub fn render(list: H, catalog: &Programs, query: &str) {
+    render_selected(list, catalog, query, Some(0));
+}
+pub fn render_selected(list: H, catalog: &Programs, query: &str, selected: Option<usize>) {
     let rows = catalog.matches(query);
     unsafe {
         SendMessageW(list, 0xb, 0, 0);
@@ -81,8 +84,8 @@ pub fn render(list: H, catalog: &Programs, query: &str) {
         for row in rows {
             assert!(SendMessageW(list, 0x180, 0, wide(&row.label).as_ptr() as H) >= 0);
         }
-        if !rows.is_empty() {
-            SendMessageW(list, 0x186, 0, 0);
+        if let Some(index) = selected.filter(|&i| i < rows.len()) {
+            SendMessageW(list, 0x186, index, 0);
         }
         SendMessageW(list, 0xb, 1, 0);
         #[link(name = "user32")]

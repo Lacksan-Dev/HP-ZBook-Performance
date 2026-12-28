@@ -69,6 +69,7 @@ jobs:
             architecture/shell/desktop.exe
             architecture/shell/comparison.csv
             architecture/shell/search.csv
+            architecture/shell/index-updates.csv
             architecture/shell/task-comparison.csv
             architecture/runs/*/*.csv
             architecture/runs/*/report.json
