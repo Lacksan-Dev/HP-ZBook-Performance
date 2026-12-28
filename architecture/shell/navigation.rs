@@ -48,11 +48,11 @@ impl History {
         let path = self.visits[self.cursor].selection.as_ref()?;
         entries.iter().position(|entry| entry == path)
     }
-    pub fn navigate(
+    pub fn navigate<T>(
         &mut self,
         action: Action,
-        mut list: impl FnMut(&Path) -> io::Result<Vec<PathBuf>>,
-    ) -> io::Result<Option<Vec<PathBuf>>> {
+        mut list: impl FnMut(&Path) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
         let (target, selection) = match action {
             Action::Back | Action::Forward => {
                 let mut i = self.cursor;

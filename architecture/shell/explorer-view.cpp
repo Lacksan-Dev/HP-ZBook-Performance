@@ -24,15 +24,15 @@ bool matches(IFolderView *view,const std::wstring &path){
     CoTaskMemFree(actual);
     return same;
 }
-int run(const wchar_t *path,bool history,bool startup) {
+int run(const wchar_t *path,bool history,bool startup,bool grid) {
     ComPtr<IExplorerBrowser> browser;
     if (FAILED(CoCreateInstance(CLSID_ExplorerBrowser, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&browser)))) return 2;
     HWND host = CreateWindowExW(0,L"STATIC",L"Shell view",WS_VISIBLE|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         60,60,860,580,nullptr,nullptr,GetModuleHandle(nullptr),nullptr);
     if (!host) return 3;
-    RECT rect = {12,58,832,482};
-    FOLDERSETTINGS options = {FVM_LIST, FWF_NOHEADERINALLVIEWS};
+    RECT rect = {12,grid ? 96 : 58,832,482};
+    FOLDERSETTINGS options = {grid ? FVM_ICON : FVM_LIST, FWF_NOHEADERINALLVIEWS};
     if (FAILED(browser->Initialize(host,&rect,&options))) return 4;
     browser->SetOptions(EBO_NOPERSISTVIEWSTATE);
     PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(path);
@@ -88,12 +88,14 @@ int run(const wchar_t *path,bool history,bool startup) {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if (result && (msg.message==WM_TIMER || (history && msg.message==WM_APP+120))) {
+            if (result && (msg.message==WM_TIMER || ((history || grid) && msg.message==WM_APP+120))) {
                 ComPtr<IFolderView> view;
                 int count=0;
+                UINT mode=0;
                 if (SUCCEEDED(browser->GetCurrentView(IID_PPV_ARGS(&view))) &&
                     SUCCEEDED(view->ItemCount(SVGIO_ALLVIEW,&count)) && count==expectedCount &&
-                    (!(history || startup) || matches(view.Get(),target))) {
+                    (!(history || startup || grid) || matches(view.Get(),target)) &&
+                    (!grid || (SUCCEEDED(view->GetCurrentViewMode(&mode)) && mode==FVM_ICON))) {
                     UpdateWindow(host);
                     SetWindowTextW(host,(std::wstring(L"Explorer control | ")+target).c_str());
                     result=0;
@@ -110,7 +112,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     auto args=CommandLineToArgvW(GetCommandLineW(),&n);
     if (!args || (n!=2 && n!=3) || FAILED(OleInitialize(nullptr))) return 1;
     int code=run(args[1],n==3 && std::wstring(args[2])==L"--history",
-                 n==3 && std::wstring(args[2])==L"--startup-large");
+                 n==3 && std::wstring(args[2])==L"--startup-large",
+                 n==3 && std::wstring(args[2])==L"--desktop");
     OleUninitialize();
     LocalFree(args);
     return code;

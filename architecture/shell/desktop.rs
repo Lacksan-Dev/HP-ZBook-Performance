@@ -1,8 +1,10 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod address;
 mod directory_events;
+mod folder_items;
 mod folder_load;
 mod folder_watch;
+mod icon_grid;
 const LOAD_READY: u32 = 0x8000 + 45;
 use std::{
     ffi::OsStr,
@@ -186,6 +188,13 @@ fn main() {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.clone());
         let mut history = History::new(std::path::absolute(&start).unwrap_or(start));
+        // Explicit preview root for a disposable fixture. Never redirect the OS desktop.
+        if std::env::args_os()
+            .nth(2)
+            .is_some_and(|arg| arg == "--desktop")
+        {
+            let _ = folder_items::DESKTOP.set(history.current().to_owned());
+        }
         let mut pending = None;
         let create = |class: &str, label: &str, style: u32, x, y, w, h, parent, id| {
             CreateWindowExW(
@@ -290,6 +299,7 @@ fn main() {
         let mut mode = 1;
         let mut dirty = true;
         let mut paths: Rc<Vec<PathBuf>> = Rc::default();
+        let mut directory_hints = std::collections::HashSet::new();
         let folders = folder_watch::Watch::start(frame);
         let notify = move || {
             PostMessageW(frame, LOAD_READY, 0, 0);
@@ -345,7 +355,10 @@ fn main() {
                     }
                     (Ok(a), None) => {
                         let mut next = history.clone();
-                        outcome = Some(next.navigate(a, files).map(|rows| rows.map(|v| (next, v))));
+                        outcome = Some(
+                            next.navigate(a, |p| folder_items::read(p, || Ok(())))
+                                .map(|rows| rows.map(|v| (next, v))),
+                        );
                     }
                     (Err(e), worker) => {
                         if let Some(worker) = worker {
@@ -409,7 +422,11 @@ fn main() {
                 if let Some(snapshot) = folders.as_ref().and_then(|w| w.take()) {
                     let failed = snapshot.is_err();
                     let entries = snapshot.unwrap_or_default();
-                    if awaiting_first || failed != unavailable || entries != *paths {
+                    if awaiting_first
+                        || failed != unavailable
+                        || entries.paths != *paths
+                        || entries.folders != directory_hints
+                    {
                         if !awaiting_first {
                             // Recheck the selection after a drag completes.
                             history.remember(paths.get(view.selected(list)));
@@ -501,6 +518,7 @@ fn main() {
                     SendMessageW(list, 0x184, 0, 0);
                 }
                 paths = Rc::default();
+                directory_hints.clear();
 
                 let mut title = String::from("Lacksan | ");
                 match mode {
@@ -522,9 +540,12 @@ fn main() {
                         match folder_watch::initial(
                             loaded,
                             folders.is_some() && !cfg!(sync_start),
-                            || files(history.current()),
+                            || folder_items::read(history.current(), || Ok(())),
                         ) {
-                            Some(Ok(v)) => paths = Rc::new(v),
+                            Some(Ok(v)) => {
+                                paths = Rc::new(v.paths);
+                                directory_hints = v.folders;
+                            }
                             Some(Err(_)) => unavailable = true,
                             None => awaiting_first = true,
                         }
@@ -537,7 +558,18 @@ fn main() {
                     None
                 };
                 let top = anchor.and_then(|p| paths.binary_search(&p).ok());
-                list = view.set(frame, plain, &paths, selected, top);
+                let grid = mode == 1
+                    && !awaiting_first
+                    && !unavailable
+                    && icon_grid::eligible(history.current(), paths.len());
+                list = view.set(
+                    frame,
+                    plain,
+                    &paths,
+                    selected,
+                    top,
+                    grid.then_some(&directory_hints),
+                );
                 if !view.active && mode == 1 && !paths.is_empty() {
                     // LB_INITSTORAGE accepts a capacity hint, including UTF-16 strings.
                     SendMessageW(
@@ -780,7 +812,10 @@ fn main() {
             if (event == 0x202 || enter) && h != list && h != edit {
                 match GetDlgCtrlID(h) {
                     1 => {
-                        pending = Some(Action::Open(home.join("Desktop")));
+                        let target = folder_items::DESKTOP.get_or_init(|| {
+                            icon_grid::known_folder().unwrap_or_else(|| home.join("Desktop"))
+                        });
+                        pending = Some(Action::Open(target.clone()));
                     }
                     2 => {
                         mode = 2;
@@ -823,6 +858,9 @@ fn main() {
             }
             if edit_enter || (h == list && (event == 0x203 || enter)) {
                 let i = view.selected(list);
+                if event == 0x203 && !view.hit_selected(list, msg[3], i) {
+                    continue;
+                }
                 if mode == 3 {
                     if let Some(task) = windows.get(i) {
                         activate(task);

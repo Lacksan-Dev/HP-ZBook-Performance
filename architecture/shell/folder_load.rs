@@ -3,7 +3,7 @@
 use super::navigation::{Action, History};
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex,
@@ -11,7 +11,7 @@ use std::{
     thread,
 };
 
-type Rows = Vec<PathBuf>;
+use super::folder_items::{self, Listing as Rows};
 pub type Outcome = io::Result<Option<(History, Rows)>>;
 struct Job {
     history: History,
@@ -28,15 +28,7 @@ fn check(cancel: &AtomicBool) -> io::Result<()> {
 }
 
 pub(super) fn scan(path: &Path, cancel: &AtomicBool) -> io::Result<Rows> {
-    check(cancel)?;
-    let mut rows = Vec::new();
-    for entry in path.read_dir()? {
-        check(cancel)?;
-        rows.push(entry?.path());
-    }
-    check(cancel)?;
-    rows.sort_unstable();
-    Ok(rows)
+    folder_items::read(path, || check(cancel))
 }
 
 #[derive(Default)]
@@ -174,7 +166,7 @@ mod tests {
                         .unwrap();
                     ended.send(check(cancel).is_err()).unwrap();
                 }
-                Ok(vec![path.join("file")])
+                Ok(vec![path.join("file")].into())
             },
         )
         .unwrap();
@@ -193,8 +185,8 @@ mod tests {
         release.send(()).unwrap();
         assert!(done.recv_timeout(Duration::from_secs(2)).unwrap());
         assert_eq!(next.current(), Path::new("latest"));
-        assert_eq!(rows, vec![Path::new("latest").join("file")]);
-        next.navigate(Action::Back, |_| Ok(vec![])).unwrap();
+        assert_eq!(rows.paths, vec![Path::new("latest").join("file")]);
+        next.navigate(Action::Back, |_| Ok(())).unwrap();
         assert_eq!(next.current(), h.current());
         assert!(!next.can_back());
     }

@@ -6,6 +6,7 @@ using System;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class Nav {
+ [DllImport("user32.dll",EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr h,int index);
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr parent,int id);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -30,7 +31,8 @@ public static class Nav {
   if(s.ToString()!=title || !IsWindowVisible(frame))return false;
   if(list==IntPtr.Zero)return true;
   if(IsWindowVisible(list))return List(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt32()==count;
-  IntPtr grid=GetDlgItem(frame,13);
+  IntPtr grid=GetDlgItem(frame,14);
+  if(!IsWindowVisible(grid))grid=GetDlgItem(frame,13);
   return IsWindowVisible(grid) && List(grid,0x1004,IntPtr.Zero,IntPtr.Zero).ToInt32()==count;
  }
 }
@@ -38,6 +40,7 @@ public static class Nav {
 $apps=@{}
 $frames=@{}
 $lists=@{}
+$gridRows=[Collections.Generic.List[object]]::new()
 $startup=[Collections.Generic.List[object]]::new()
 $direct=[Collections.Generic.List[object]]::new()
 $updates=[Collections.Generic.List[object]]::new()
@@ -481,6 +484,118 @@ function Measure-Startup($folder) {
         }
     }
 }
+function Test-DesktopGrid {
+    $fixture=Join-Path $root 'Grid'
+    $first=Join-Path $fixture '000Folder'
+    $last=Join-Path $fixture 'zzzFolder'
+    $null=New-Item -Type Directory -Path $first,$last -Force
+    foreach($i in 1..126){[IO.File]::WriteAllText((Join-Path $fixture ('row{0:D4}.txt' -f $i)),'')}
+    $arg='"'+$fixture+'" --desktop'
+    $apps=@{}
+    $frames=@{}
+    $lists=@{}
+    foreach($round in 0..10){
+        $order=if($round%2){'Rust','ExplorerControl'}else{'ExplorerControl','Rust'}
+        foreach($side in $order){
+            $exe=if($side -eq 'Rust'){'desktop.exe'}else{'explorer-view.exe'}
+            $prefix=if($side -eq 'Rust'){'Lacksan | '}else{'Explorer control | '}
+            $app=$ready=$null
+            $status='failed'
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            try {
+                $app=Start-Process "$PSScriptRoot\$exe" -ArgumentList $arg -PassThru
+                do {
+                    $app.Refresh()
+                    if($app.HasExited){throw "$side grid exited code=$($app.ExitCode)"}
+                    $frame=$app.MainWindowHandle
+                    if($frame -ne [intptr]::Zero){
+                        if([Nav]::Ready($frame,[intptr]::Zero,($prefix+$fixture),0)){
+                            $grid=[Nav]::GetDlgItem($frame,14)
+                            if($side -eq 'ExplorerControl' -or ([Nav]::IsWindowVisible($grid) -and [Nav]::List($grid,0x1004,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 128)){
+                                $ready=$timer.Elapsed.TotalMilliseconds
+                                break
+                            }
+                        }
+                        $null=[Nav]::PostMessage($frame,0x8078,[intptr]::Zero,[intptr]::Zero)
+                    }
+                    if($timer.ElapsedMilliseconds -gt 12000){$status='timeout';throw "$side icon view readiness timeout"}
+                    [Threading.Thread]::Sleep(1)
+                }while($true)
+                if($side -eq 'Rust'){
+                    if(([Nav]::GetWindowLong($grid,-16) -band 3) -ne 0 -or [Nav]::List($grid,0x1002,[intptr]::Zero,[intptr]::Zero) -eq [intptr]::Zero){throw 'Missing native large icons'}
+                    if([Nav]::RowName($grid,1) -cne '000Folder' -or [Nav]::RowName($grid,128) -cne 'zzzFolder'){throw 'Accessible icon names differ'}
+                }
+                $status='ok'
+            }finally{
+                $gridRows.Add([pscustomobject]@{variant=$side;trial=$round;position=$order.IndexOf($side);items=128;ms=$ready;elapsed_ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+                if($app){Close-Host $app}
+            }
+        }
+    }
+    foreach($side in 'Rust','ExplorerControl'){
+        $a=@($gridRows|Where-Object {$_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 10){throw 'Incomplete grid pairs'}
+        Write-Host "GRID $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    }
+
+    # Launch only a generated marker program through a fixture shortcut.
+    $target=Join-Path $root 'GridTarget.exe'
+    Add-Type -OutputAssembly $target -OutputType WindowsApplication -TypeDefinition @'
+public class GridTarget {
+ public static void Main() {
+  System.IO.File.WriteAllText(System.IO.Path.Combine(System.AppDomain.CurrentDomain.BaseDirectory,"grid.ok"),"ok");
+ }
+}
+'@
+    $link=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $fixture 'zzzzTest.lnk'))
+    $link.TargetPath=$target
+    $link.Save()
+    $app=Start-Process "$PSScriptRoot\desktop.exe" -ArgumentList $arg -PassThru
+    try{
+        $apps.Rust=$app
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do{
+            $app.Refresh()
+            if($app.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Grid frame unavailable'}
+            $frames.Rust=$app.MainWindowHandle
+            [Threading.Thread]::Sleep(2)
+        }while($frames.Rust -eq [intptr]::Zero)
+        $grid=Await-Control $frames.Rust 14
+        $lists.Rust=[Nav]::GetDlgItem($frames.Rust,9)
+        Await-View Rust $fixture 129
+        Send-Key $grid 36
+        Wait-Selection $grid 0
+        Send-Key $grid 13
+        Await-View Rust $first 0
+        Send-Key $lists.Rust 37 $true
+        Await-View Rust $fixture 129
+        Wait-Selection $grid 0
+        Send-Key $grid 39
+        Wait-Selection $grid 1
+        [IO.File]::WriteAllText((Join-Path $fixture '0000.txt'),'')
+        Await-View Rust $fixture 130
+        Wait-Selection $grid 2
+        if([Nav]::RowName($grid,3) -cne 'row0001.txt'){throw 'Live grid lost selection identity'}
+        Send-Key $grid 35
+        Wait-Selection $grid 129
+        if([Nav]::RowName($grid,130) -cne 'zzzzTest.lnk'){throw 'Wrong shortcut selection'}
+        Send-Key $grid 13
+        $timer.Restart()
+        while(!(Test-Path -LiteralPath (Join-Path $root 'grid.ok'))){
+            if($timer.ElapsedMilliseconds -gt 5000){throw 'Grid shortcut launch timeout'}
+            [Threading.Thread]::Sleep(5)
+        }
+        foreach($i in 1..383){[IO.File]::WriteAllText((Join-Path $fixture "more$i.txt"),'')}
+        Await-View Rust $fixture 513
+        if(![Nav]::IsWindowVisible($lists.Rust)){throw 'Missing list fallback above icon limit'}
+        Assert-Selection 'zzzzTest.lnk'
+        [IO.File]::Delete((Join-Path $fixture 'more1.txt'))
+        Await-View Rust $fixture 512
+        if(![Nav]::IsWindowVisible($grid)){throw 'Grid failed to recover at limit'}
+        Wait-Selection $grid 511
+        Write-Host 'GRID PASS accessible names, keyboard, folder history, live selection, shortcut, fallback and recovery'
+    }finally{Close-Host $app}
+}
 function Close-Host($app){
     if(!$app.HasExited){$null=$app.CloseMainWindow();if(!$app.WaitForExit(2000)){$app.Kill();$app.WaitForExit()}}
 }
@@ -613,6 +728,8 @@ try{
     Test-Cancellation
     $operation='first read'
     Test-FirstRead
+    $operation='desktop icons'
+    Test-DesktopGrid
     if($startupError){
         $operation='startup'
         throw $startupError
@@ -621,6 +738,7 @@ try{
     $rows.Add([pscustomobject]@{operation=$operation;variant=$variant;trial=$trial;ms=$null;status='failed'})
     throw
 }finally{
+    $gridRows|Export-Csv "$PSScriptRoot/grid.csv" -NoTypeInformation
     $startup|Export-Csv "$PSScriptRoot/startup.csv" -NoTypeInformation
     $direct|Export-Csv "$PSScriptRoot/address.csv" -NoTypeInformation
     $updates|Export-Csv "$PSScriptRoot/folder-updates.csv" -NoTypeInformation

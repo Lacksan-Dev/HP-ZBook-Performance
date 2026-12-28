@@ -1,8 +1,14 @@
 # Lacksan desktop prototype
 
-Run desktop.exe as a standard user in a test session. The default folder is the user's profile. A single directory argument selects another initial view. Desktop browses the conventional Desktop directory. Programs lists local Start Menu shortcuts. Windows enumerates visible titled windows. Double-click or press Enter on a selected row to open it or request foreground focus. Up navigates to the parent. Refresh reloads the current view. Close the window to exit. No installation or shell registration.
+Run desktop.exe as a standard user in a test session. The default folder is the user's profile. A single directory argument selects another initial view. Desktop opens the per-user Desktop known folder, with the profile Desktop directory as fallback. Programs lists local Start Menu shortcuts. Windows enumerates visible titled windows. Double-click or press Enter on a selected row to open it or request foreground focus. Up navigates to the parent. Refresh reloads the current view. Close the window to exit. No installation or shell registration.
 
 The first build is a companion window. Future work includes taskbar tracking, packaged apps, desktop hosting, virtual folders, notifications, focus and keyboard access, multiple monitors, high DPI, Explorer recovery and crash tests. Keep the stock shell running throughout development.
+
+## Desktop icon preview
+
+Use `desktop.exe "C:\Lab\Fixture" --desktop` to designate a test folder as this window's Desktop for one process. This leaves Windows folder mappings and the running shell untouched. The native list view uses large system images for folders, shortcuts, executables and other files. It avoids loading individual target icons. Arrow keys, Home, End, Enter, double-click, Back and live changes share the folder navigation model. The worker supplies directory hints. At 513 entries or on image/control failure the regular file view takes over. The grid returns at 512 entries. Public Desktop merging, virtual objects, drag placement and per-monitor layout remain open.
+
+`grid.csv` records fresh process launch through a visible, populated icon view on the same local tree of 126 files and two folders. The reference is an embedded Microsoft Explorer Browser with folder identity, icon mode and item count checks. The Rust probe checks the title, visibility and count, then verifies image list, style and accessible names outside timing. Trial zero warms both sides. Ten alternating pairs report median and nearest-rank p95 (the maximum here). This measures view readiness, excluding proof of final icon painting or standalone Explorer desktop startup.
 
 ## Windows evidence
 

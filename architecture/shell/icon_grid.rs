@@ -1,0 +1,133 @@
+// System image list indexes only. Never resolve icon locations from a shortcut.
+use super::{
+    folder_items::{DESKTOP, GRID_LIMIT},
+    wide, H,
+};
+use std::{
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    ptr::null_mut,
+};
+
+#[repr(C)]
+struct FileInfo {
+    icon: H,
+    index: i32,
+    attributes: u32,
+    name: [u16; 260],
+    kind: [u16; 80],
+}
+#[link(name = "shell32")]
+extern "system" {
+    fn SHGetKnownFolderPath(id: *const u32, flags: u32, token: H, path: *mut *mut u16) -> i32;
+    fn SHGetFileInfoW(
+        name: *const u16,
+        attrs: u32,
+        info: *mut FileInfo,
+        size: u32,
+        flags: u32,
+    ) -> H;
+}
+#[link(name = "ole32")]
+extern "system" {
+    fn CoTaskMemFree(data: *mut u16);
+    fn CoInitializeEx(reserved: *mut u8, flags: u32) -> i32;
+    fn CoUninitialize();
+}
+pub fn known_folder() -> Option<PathBuf> {
+    // FOLDERID_Desktop, KF_FLAG_DONT_VERIFY. Leave creation to Windows.
+    let id = [0xb4bfcc3a, 0x424cdb2c, 0xe97f29b0, 0x41c6879a];
+    unsafe {
+        let mut ptr = null_mut();
+        let hr = SHGetKnownFolderPath(id.as_ptr(), 0x4000, 0, &mut ptr);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = if hr >= 0 {
+            let mut n = 0;
+            while *ptr.add(n) != 0 {
+                n += 1;
+            }
+            Some(PathBuf::from(OsString::from_wide(
+                std::slice::from_raw_parts(ptr, n),
+            )))
+        } else {
+            None
+        };
+        CoTaskMemFree(ptr);
+        result.filter(|p| p.is_absolute())
+    }
+}
+pub fn eligible(path: &Path, count: usize) -> bool {
+    count <= GRID_LIMIT && DESKTOP.get().is_some_and(|root| root == path)
+}
+fn category(path: &Path, folder: bool) -> usize {
+    if folder {
+        return 0;
+    }
+    match path.extension() {
+        Some(ext) if ext.eq_ignore_ascii_case("lnk") => 1,
+        Some(ext) if ext.eq_ignore_ascii_case("exe") => 2,
+        _ => 3,
+    }
+}
+pub struct Icons {
+    pub list: H,
+    indices: [i32; 4],
+}
+impl Icons {
+    pub fn load() -> Option<Self> {
+        unsafe {
+            if CoInitializeEx(null_mut(), 2) < 0 {
+                return None;
+            }
+            let mut icons = Self {
+                list: 0,
+                indices: [0; 4],
+            };
+            for (i, name) in ["Folder", "Link.lnk", "App.exe", "Document"]
+                .into_iter()
+                .enumerate()
+            {
+                let mut info: FileInfo = std::mem::zeroed();
+                // SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES, large icons.
+                let list = SHGetFileInfoW(
+                    wide(name).as_ptr(),
+                    if i == 0 { 16 } else { 128 },
+                    &mut info,
+                    std::mem::size_of::<FileInfo>() as u32,
+                    0x4010,
+                );
+                if list == 0 || (i > 0 && list != icons.list) {
+                    return None;
+                }
+                icons.list = list;
+                icons.indices[i] = info.index;
+            }
+            Some(icons)
+        }
+    }
+    pub fn index(&self, path: &Path, folder: bool) -> i32 {
+        self.indices[category(path, folder)]
+    }
+}
+impl Drop for Icons {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn folder_takes_priority_and_shortcut_case_is_ignored() {
+        let p = Path::new("Tokyo.LNK");
+        assert_eq!(category(p, true), 0);
+        assert_eq!(category(p, false), 1);
+        assert_eq!(category(Path::new("tool.Exe"), false), 2);
+        assert_eq!(category(Path::new("tool.exe.txt"), false), 3);
+    }
+}

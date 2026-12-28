@@ -1,7 +1,8 @@
 // One background reader per shell. The UI owns folder history and selection.
 use super::{
     directory_events::{wait, Event, Notification, WAIT_TIMEOUT},
-    files, H,
+    folder_items::{self, Listing as Rows},
+    H,
 };
 use std::{
     io,
@@ -15,12 +16,12 @@ pub const READY: u32 = 0x8000 + 44;
 extern "system" {
     fn PostMessageW(h: H, m: u32, w: usize, l: H) -> i32;
 }
-type Listing = io::Result<Vec<PathBuf>>;
+type Listing = io::Result<Rows>;
 
 // Navigation and refresh already carry a complete listing. Startup and return
 // from Programs can consume the watcher’s first scan, even for an empty folder.
 pub fn initial(
-    loaded: Option<Vec<PathBuf>>,
+    loaded: Option<Rows>,
     background: bool,
     fallback: impl FnOnce() -> Listing,
 ) -> Option<Listing> {
@@ -107,7 +108,7 @@ fn run(frame: H, shared: Arc<Shared>) {
         if path.file_name().is_some_and(|name| name == "SlowStartup") {
             super::gate(frame, &path);
         }
-        let entries = files(&path);
+        let entries = folder_items::read(&path, || Ok(()));
         let delay = if notification.is_some() && entries.is_ok() {
             30_000
         } else {
@@ -155,15 +156,19 @@ mod tests {
     fn initial_scan_has_one_source() {
         assert!(initial(None, true, || panic!("unexpected foreground scan")).is_none());
         for background in [true, false] {
-            assert!(
-                initial(Some(vec![]), background, || panic!("duplicate read"))
-                    .unwrap()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(initial(Some(Rows::default()), background, || panic!(
+                "duplicate read"
+            ))
+            .unwrap()
+            .unwrap()
+            .paths
+            .is_empty());
         }
-        let fallback = initial(None, false, || Ok(vec!["fallback".into()]));
-        assert_eq!(fallback.unwrap().unwrap(), vec![PathBuf::from("fallback")]);
+        let fallback = initial(None, false, || Ok(vec!["fallback".into()].into()));
+        assert_eq!(
+            fallback.unwrap().unwrap().paths,
+            vec![PathBuf::from("fallback")]
+        );
         assert!(
             initial(None, false, || Err(io::ErrorKind::PermissionDenied.into()))
                 .unwrap()
@@ -176,8 +181,8 @@ mod tests {
         let mut s = State::default();
         s.follow(Some(Path::new("empty")));
         assert!(s.latest.is_none());
-        assert!(s.publish(s.generation, Ok(vec![])));
-        assert!(s.latest.take().unwrap().unwrap().is_empty());
+        assert!(s.publish(s.generation, Ok(Rows::default())));
+        assert!(s.latest.take().unwrap().unwrap().paths.is_empty());
     }
 
     #[test]
@@ -187,10 +192,10 @@ mod tests {
         let first = s.generation;
         s.follow(Some(Path::new("B")));
         s.follow(Some(Path::new("A")));
-        assert!(s.publish(s.generation, Ok(vec!["fresh".into()])));
-        assert!(!s.publish(first, Ok(vec!["stale".into()])));
+        assert!(s.publish(s.generation, Ok(vec!["fresh".into()].into())));
+        assert!(!s.publish(first, Ok(vec!["stale".into()].into())));
         assert_eq!(
-            s.latest.take().unwrap().unwrap(),
+            s.latest.take().unwrap().unwrap().paths,
             vec![PathBuf::from("fresh")]
         );
     }
@@ -198,9 +203,9 @@ mod tests {
     fn switching_views_discards_pending_snapshot() {
         let mut s = State::default();
         s.follow(Some(Path::new("folder")));
-        assert!(s.publish(s.generation, Ok(vec![])));
+        assert!(s.publish(s.generation, Ok(Rows::default())));
         s.follow(None);
         assert!(s.latest.is_none());
-        assert!(!s.publish(s.generation, Ok(vec![])));
+        assert!(!s.publish(s.generation, Ok(Rows::default())));
     }
 }

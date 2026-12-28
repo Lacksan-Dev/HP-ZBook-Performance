@@ -1,6 +1,8 @@
 // One shell frame per UI thread. The native owner-data control requests names
 // synchronously. Share the immutable snapshot instead of retaining UI pointers.
+use super::icon_grid::Icons;
 use super::{wide, CreateWindowExW, SendMessageW, H};
+use std::collections::HashSet;
 use std::{cell::RefCell, path::PathBuf, ptr::null, rc::Rc};
 
 type Snapshot = Rc<Vec<PathBuf>>;
@@ -208,13 +210,83 @@ unsafe fn create(frame: H) -> H {
     h
 }
 
+unsafe fn create_grid(frame: H, icons: &Icons) -> H {
+    if InitCommonControlsEx([8, 1].as_ptr()) == 0 {
+        return 0;
+    }
+    // LVS_ICON | LVS_AUTOARRANGE | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
+    // LVS_SHAREIMAGELISTS. Windows owns the image list.
+    let h = CreateWindowExW(
+        0,
+        wide("SysListView32").as_ptr(),
+        wide("Desktop").as_ptr(),
+        0x4081014c,
+        12,
+        96,
+        820,
+        386,
+        frame,
+        14,
+        0,
+        null(),
+    );
+    if h != 0 {
+        SendMessageW(h, 0x1003, 0, icons.list);
+        SendMessageW(h, 0x1035, 0, (84 << 16) | 112);
+    }
+    h
+}
+unsafe fn populate_grid(
+    h: H,
+    icons: &Icons,
+    rows: &[PathBuf],
+    folders: &HashSet<PathBuf>,
+    selection: Option<usize>,
+) -> bool {
+    SendMessageW(h, 0xb, 0, 0);
+    SendMessageW(h, 0x1009, 0, 0);
+    let mut ok = true;
+    for (i, path) in rows.iter().enumerate() {
+        let mut label = wide(path.file_name().unwrap_or_default());
+        let item = Item {
+            mask: 3,
+            index: i as i32,
+            text: label.as_mut_ptr(),
+            image: icons.index(path, folders.contains(path)),
+            ..std::mem::zeroed()
+        };
+        if SendMessageW(h, 0x104d, 0, &item as *const _ as H) != i as H {
+            ok = false;
+            break;
+        }
+    }
+    SendMessageW(h, 0x1016, 0, 0);
+    if let Some(i) = selection {
+        let state = Item {
+            state: 3,
+            state_mask: 3,
+            ..std::mem::zeroed()
+        };
+        SendMessageW(h, LVM_SETITEMSTATE, i, &state as *const _ as H);
+        SendMessageW(h, LVM_ENSUREVISIBLE, i, 0);
+    }
+    SendMessageW(h, 0xb, 1, 0);
+    ok
+}
+
 pub struct View {
+    grid: H,
+    icons: Option<Icons>,
+    showing_grid: bool,
     pub handle: H,
     pub active: bool,
 }
 impl View {
     pub fn new() -> Self {
         Self {
+            grid: 0,
+            icons: None,
+            showing_grid: false,
             handle: 0,
             active: false,
         }
@@ -227,9 +299,40 @@ impl View {
         rows: &Snapshot,
         selection: Option<usize>,
         anchor: Option<usize>,
+        folders: Option<&HashSet<PathBuf>>,
     ) -> H {
-        let was = self.active;
+        let was = self.active && !self.showing_grid;
         self.active = false;
+        if let Some(folders) = folders {
+            if self.icons.is_none() {
+                self.icons = Icons::load();
+            }
+            if let Some(icons) = &self.icons {
+                if self.grid == 0 {
+                    self.grid = create_grid(frame, icons);
+                }
+                if self.grid != 0 && populate_grid(self.grid, icons, rows, folders, selection) {
+                    if was {
+                        ShowWindow(self.handle, 0);
+                        SendMessageW(self.handle, LVM_SETITEMCOUNT, 0, 0);
+                        ROWS.with(|slot| slot.take());
+                    }
+                    ShowWindow(plain, 0);
+                    ShowWindow(self.grid, 5);
+                    self.showing_grid = true;
+                    self.active = true;
+                    return self.grid;
+                }
+            }
+        }
+        if self.grid != 0 {
+            ShowWindow(self.grid, 0);
+            SendMessageW(self.grid, 0x1009, 0, 0);
+            if self.showing_grid {
+                ShowWindow(plain, 5);
+            }
+            self.showing_grid = false;
+        }
         if !cfg!(eager_rows) && (LIMIT..=100_000_000).contains(&rows.len()) {
             if self.handle == 0 {
                 self.handle = create(frame);
@@ -278,6 +381,16 @@ impl View {
         }
         plain
     }
+    // A double-click on empty space must never launch a retained selection.
+    pub unsafe fn hit_selected(&self, list: H, point: usize, index: usize) -> bool {
+        if !self.showing_grid {
+            return true;
+        }
+        // LVHITTESTINFO starts with a signed client POINT followed by flags.
+        let mut hit = [point as i16 as i32, (point >> 16) as i16 as i32, 0, 0, 0, 0];
+        let row = SendMessageW(list, 0x1012, 0, hit.as_mut_ptr() as H);
+        row >= 0 && row as usize == index && hit[2] & 6 != 0
+    }
     pub unsafe fn selected(&self, list: H) -> usize {
         if self.active {
             SendMessageW(list, 0x100c, usize::MAX, 2) as usize
@@ -286,6 +399,9 @@ impl View {
         }
     }
     pub unsafe fn top(&self, list: H) -> usize {
+        if self.showing_grid {
+            return usize::MAX;
+        }
         SendMessageW(list, if self.active { 0x1027 } else { 0x18e }, 0, 0) as usize
     }
 }
