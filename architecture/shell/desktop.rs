@@ -148,6 +148,7 @@ fn gate(frame: H, path: &Path) {
     let id = match path.file_name().and_then(|s| s.to_str()) {
         Some("SlowEscape") => 1,
         Some("SlowReplace") => 2,
+        Some("SlowStartup") => 3,
         _ => return,
     };
     let flag = wide("Lacksan.Probe.State");
@@ -165,6 +166,18 @@ fn gate(frame: H, path: &Path) {
         SetPropW(frame, flag.as_ptr(), id + 10);
     }
 }
+fn folder_status(waiting: bool, unavailable: bool, failed: bool) -> &'static str {
+    if unavailable {
+        " (unavailable)"
+    } else if failed {
+        " (destination unavailable)"
+    } else if waiting {
+        " (loading)"
+    } else {
+        ""
+    }
+}
+
 fn main() {
     unsafe {
         let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
@@ -291,6 +304,8 @@ fn main() {
         let mut submitted: Option<String> = None;
         let mut following = false;
         let mut folder_ready = false;
+        // An empty placeholder has no selection to commit to history.
+        let mut awaiting_first = false;
         let mut unavailable = false;
         let mut destination_failed = false;
         let mut windows: Vec<Task> = vec![];
@@ -371,7 +386,12 @@ fn main() {
                     _ => {
                         SetWindowTextW(
                             frame,
-                            wide(format!("Lacksan | {}", history.current().display())).as_ptr(),
+                            wide(format!(
+                                "Lacksan | {}{}",
+                                history.current().display(),
+                                folder_status(awaiting_first, unavailable, destination_failed)
+                            ))
+                            .as_ptr(),
                         );
                     }
                 }
@@ -379,15 +399,23 @@ fn main() {
             let loading = loader.as_ref().is_some_and(|w| w.busy());
             let mut live = false;
             let mut anchor = None;
-            if folder_ready && !loading && !dirty && mode == 1 && GetCapture() == 0 {
+            if (folder_ready || awaiting_first)
+                && !loading
+                && !dirty
+                && mode == 1
+                && GetCapture() == 0
+            {
                 folder_ready = false;
                 if let Some(snapshot) = folders.as_ref().and_then(|w| w.take()) {
                     let failed = snapshot.is_err();
                     let entries = snapshot.unwrap_or_default();
-                    if failed != unavailable || entries != *paths {
-                        // Recheck the selection after a drag completes.
-                        history.remember(paths.get(view.selected(list)));
-                        anchor = paths.get(view.top(list)).cloned();
+                    if awaiting_first || failed != unavailable || entries != *paths {
+                        if !awaiting_first {
+                            // Recheck the selection after a drag completes.
+                            history.remember(paths.get(view.selected(list)));
+                            anchor = paths.get(view.top(list)).cloned();
+                        }
+                        awaiting_first = false;
                         loaded = Some(entries);
                         live = true;
                         dirty = true;
@@ -442,6 +470,7 @@ fn main() {
             if dirty {
                 if !live {
                     folder_ready = false;
+                    awaiting_first = false;
                     unavailable = false;
                     destination_failed = false;
                     if mode == 1 || following {
@@ -490,15 +519,16 @@ fn main() {
                     }
                     _ => {
                         title += &history.current().to_string_lossy();
-                        match loaded.map_or_else(|| files(history.current()), Ok) {
-                            Ok(v) => paths = Rc::new(v),
-                            Err(_) => unavailable = true,
+                        match folder_watch::initial(
+                            loaded,
+                            folders.is_some() && !cfg!(sync_start),
+                            || files(history.current()),
+                        ) {
+                            Some(Ok(v)) => paths = Rc::new(v),
+                            Some(Err(_)) => unavailable = true,
+                            None => awaiting_first = true,
                         }
-                        if unavailable {
-                            title += " (unavailable)";
-                        } else if destination_failed {
-                            title += " (destination unavailable)";
-                        }
+                        title += folder_status(awaiting_first, unavailable, destination_failed);
                     }
                 }
                 let selected = if mode == 1 {
@@ -567,9 +597,20 @@ fn main() {
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            // CI-only handshake measures arrival in the UI loop independently of row count.
+            #[cfg(startup_probe)]
+            if h == frame && event == 0x8000 + 123 {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn SetPropW(h: H, key: *const u16, value: H) -> i32;
+                }
+                SetPropW(frame, wide("Lacksan.Probe.Pumped").as_ptr(), 1);
+                continue;
+            }
             if mode == 1 {
-                let selected = view.selected(list);
-                history.remember(paths.get(selected));
+                if !awaiting_first {
+                    history.remember(paths.get(view.selected(list)));
+                }
                 let alt = event == 0x104 && msg[3] & (1 << 29) != 0;
                 if h == address && (event == 0x100 || alt) && search_ui::composing(address) {
                     TranslateMessage(msg.as_ptr());
@@ -583,7 +624,7 @@ fn main() {
                     submitted = None;
                     destination_failed = false;
                     address::set(address, history.current());
-                    let suffix = if unavailable { " (unavailable)" } else { "" };
+                    let suffix = folder_status(awaiting_first, unavailable, false);
                     SetWindowTextW(
                         frame,
                         wide(format!("Lacksan | {}{suffix}", history.current().display())).as_ptr(),
@@ -608,7 +649,7 @@ fn main() {
                             address::set(address, history.current());
                             if destination_failed {
                                 destination_failed = false;
-                                let suffix = if unavailable { " (unavailable)" } else { "" };
+                                let suffix = folder_status(awaiting_first, unavailable, false);
                                 SetWindowTextW(
                                     frame,
                                     wide(format!(

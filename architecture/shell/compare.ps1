@@ -68,7 +68,15 @@ function Measure-Ui($dir,$kind,$trial){
  }
  if($window -and [Probe]::IsWindowVisible([intptr]$window.HWND) -and $window.Document.Folder.Items().Count -eq 128){break}
  }
- if($clock.Elapsed.TotalSeconds -gt 12){throw "Timed out $kind"}
+ if($clock.Elapsed.TotalSeconds -gt 12){
+  if($kind -eq 'ExplorerWindow'){
+   # Only report availability signals from the disposable desktop.
+   $cabinet=[Probe]::FindWindowEx([intptr]::Zero,[intptr]::Zero,'CabinetWClass',$null)
+   $visible=($cabinet -ne [intptr]::Zero -and [Probe]::IsWindowVisible($cabinet))
+   Write-Host "Standalone Explorer diagnostic: cabinet_present=$($cabinet -ne [intptr]::Zero) first_visible=$visible matched_fixture=$($null -ne $window)"
+  }
+  throw "Timed out $kind"
+ }
  Start-Sleep -Milliseconds 10
  }while($true)
  $clock.Stop()

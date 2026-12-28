@@ -24,7 +24,7 @@ bool matches(IFolderView *view,const std::wstring &path){
     CoTaskMemFree(actual);
     return same;
 }
-int run(const wchar_t *path,bool history) {
+int run(const wchar_t *path,bool history,bool startup) {
     ComPtr<IExplorerBrowser> browser;
     if (FAILED(CoCreateInstance(CLSID_ExplorerBrowser, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&browser)))) return 2;
@@ -43,11 +43,15 @@ int run(const wchar_t *path,bool history) {
         MSG msg{};
         std::wstring child=std::wstring(path)+L"\\Child";
         std::wstring target=path;
-        int expectedCount=128;
+        int expectedCount=startup ? 16384 : 128;
         SetTimer(host,1,10,nullptr);
         ULONGLONG start=GetTickCount64();
         while (IsWindow(host) && GetMessageW(&msg,nullptr,0,0)>0) {
             if (msg.message==WM_CLOSE && msg.hwnd==host) break;
+            if (startup && msg.hwnd==host && msg.message==WM_APP+123) {
+                SetPropW(host,L"Lacksan.Probe.Pumped",reinterpret_cast<HANDLE>(1));
+                continue;
+            }
             // Direct navigation uses only known fixture paths.
             bool direct=msg.message==WM_APP+122;
             if (history && msg.hwnd==host && result==0 &&
@@ -89,7 +93,7 @@ int run(const wchar_t *path,bool history) {
                 int count=0;
                 if (SUCCEEDED(browser->GetCurrentView(IID_PPV_ARGS(&view))) &&
                     SUCCEEDED(view->ItemCount(SVGIO_ALLVIEW,&count)) && count==expectedCount &&
-                    (!history || matches(view.Get(),target))) {
+                    (!(history || startup) || matches(view.Get(),target))) {
                     UpdateWindow(host);
                     SetWindowTextW(host,(std::wstring(L"Explorer control | ")+target).c_str());
                     result=0;
@@ -105,7 +109,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     int n=0;
     auto args=CommandLineToArgvW(GetCommandLineW(),&n);
     if (!args || (n!=2 && n!=3) || FAILED(OleInitialize(nullptr))) return 1;
-    int code=run(args[1],n==3 && std::wstring(args[2])==L"--history");
+    int code=run(args[1],n==3 && std::wstring(args[2])==L"--history",
+                 n==3 && std::wstring(args[2])==L"--startup-large");
     OleUninitialize();
     LocalFree(args);
     return code;

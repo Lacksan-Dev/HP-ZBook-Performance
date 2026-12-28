@@ -16,6 +16,20 @@ extern "system" {
     fn PostMessageW(h: H, m: u32, w: usize, l: H) -> i32;
 }
 type Listing = io::Result<Vec<PathBuf>>;
+
+// Navigation and refresh already carry a complete listing. Startup and return
+// from Programs can consume the watcher’s first scan, even for an empty folder.
+pub fn initial(
+    loaded: Option<Vec<PathBuf>>,
+    background: bool,
+    fallback: impl FnOnce() -> Listing,
+) -> Option<Listing> {
+    match loaded {
+        Some(rows) => Some(Ok(rows)),
+        None if background => None,
+        None => Some(fallback()),
+    }
+}
 #[derive(Default)]
 struct State {
     generation: u64,
@@ -89,6 +103,10 @@ fn run(frame: H, shared: Arc<Shared>) {
         };
         // Arm before scanning to cover files created between navigation and subscription.
         let notification = Notification::open(&path, false);
+        #[cfg(load_probe)]
+        if path.file_name().is_some_and(|name| name == "SlowStartup") {
+            super::gate(frame, &path);
+        }
         let entries = files(&path);
         let delay = if notification.is_some() && entries.is_ok() {
             30_000
@@ -133,6 +151,35 @@ fn run(frame: H, shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initial_scan_has_one_source() {
+        assert!(initial(None, true, || panic!("unexpected foreground scan")).is_none());
+        for background in [true, false] {
+            assert!(
+                initial(Some(vec![]), background, || panic!("duplicate read"))
+                    .unwrap()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let fallback = initial(None, false, || Ok(vec!["fallback".into()]));
+        assert_eq!(fallback.unwrap().unwrap(), vec![PathBuf::from("fallback")]);
+        assert!(
+            initial(None, false, || Err(io::ErrorKind::PermissionDenied.into()))
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn first_empty_result_is_distinct_from_pending() {
+        let mut s = State::default();
+        s.follow(Some(Path::new("empty")));
+        assert!(s.latest.is_none());
+        assert!(s.publish(s.generation, Ok(vec![])));
+        assert!(s.latest.take().unwrap().unwrap().is_empty());
+    }
+
     #[test]
     fn late_results_never_replace_new_visit() {
         let mut s = State::default();

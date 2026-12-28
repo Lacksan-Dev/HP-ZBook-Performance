@@ -38,6 +38,7 @@ public static class Nav {
 $apps=@{}
 $frames=@{}
 $lists=@{}
+$startup=[Collections.Generic.List[object]]::new()
 $direct=[Collections.Generic.List[object]]::new()
 $updates=[Collections.Generic.List[object]]::new()
 $rows=[Collections.Generic.List[object]]::new()
@@ -359,6 +360,121 @@ function Test-Cancellation {
         Write-Host 'ASYNC PASS Escape and replacement completed while readers were held, history intact'
     }finally{Close-Host $probe}
 }
+function Test-FirstRead {
+    $fixture=Join-Path $root 'SlowStartup'
+    $fast=Join-Path $fixture 'Fast'
+    $null=[IO.Directory]::CreateDirectory($fast)
+    $probe=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('"'+$fixture+'"') -PassThru
+    try{
+        $apps=@{Rust=$probe}
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            [Threading.Thread]::Sleep(5)
+            $probe.Refresh()
+            if($probe.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Initial read probe startup failed'}
+        }while($probe.MainWindowHandle -eq [intptr]::Zero)
+        $frames=@{Rust=$probe.MainWindowHandle}
+        $lists=@{Rust=(Await-Control $frames.Rust 9)}
+        $address=Await-Control $frames.Rust 12
+        Wait-Probe 3
+        Await-View Rust ($fixture+' (loading)') 0
+        Set-AddressText 'unfinished draft'
+        Assert-Address 'unfinished draft'
+        if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]3)){throw 'Startup release failed'}
+        Wait-Probe 13
+        Await-View Rust $fixture 1
+        Assert-Address 'unfinished draft'
+        $null=[Nav]::List($lists.Rust,0x186,[intptr]::Zero,[intptr]::Zero)
+        Assert-Selection 'Fast'
+        foreach($attempt in 1,2){
+            Send-Key ([Nav]::GetDlgItem($frames.Rust,2)) 13
+            $edit=Await-Control $frames.Rust 10
+            if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]4)){throw 'Gate reset failed'}
+            Send-Key $edit 27
+            Wait-Probe 3
+            Await-View Rust ($fixture+' (loading)') 0
+            if($attempt -eq 2){
+                Set-AddressText 'Fast'
+                Send-Key $address 13
+                # This must complete before the previous monitor is released.
+                Await-View Rust $fast 0
+            }
+            if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]3)){throw 'Return release failed'}
+            Wait-Probe 13
+            if($attempt -eq 1){
+                Await-View Rust $fixture 1
+                Assert-Selection 'Fast'
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $fast 'fresh.txt'),'')
+        Await-View Rust $fast 1
+        Assert-Address $fast
+        if([Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'fresh.txt').ToInt32() -ne 0){throw 'Stale startup snapshot'}
+        Write-Host 'STARTUP PASS held read, draft, Programs return, selection, replacement, empty folder and live recovery'
+    }finally{Close-Host $probe}
+}
+function Measure-Startup($folder) {
+    $names='Async','Sync','ExplorerControl'
+    $bins='startup.exe','sync.exe','explorer-view.exe'
+    foreach($round in 0..10){
+        $offset=[int][math]::Floor(($round+1)/2)
+        $order=if($round%2){0,1,2}else{2,1,0}
+        foreach($pos in $order){
+            $n=($pos+$offset)%3
+            $side=$names[$n]
+            $exe=Join-Path $PSScriptRoot $bins[$n]
+            $arg='"'+$folder+'" --startup-large'
+            $app=$ack=$ready=$null
+            $status='failed'
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            try{
+                $app=Start-Process $exe -ArgumentList $arg -PassThru
+                do {
+                    $app.Refresh()
+                    if($app.HasExited){throw "$side startup process exited"}
+                    $frame=$app.MainWindowHandle
+                    if($timer.ElapsedMilliseconds -gt 12000){$status='timeout';throw "$side startup frame timeout"}
+                    if($frame -eq [intptr]::Zero){[Threading.Thread]::Sleep(1)}
+                }while($frame -eq [intptr]::Zero)
+                if(![Nav]::PostMessage($frame,0x807b,[intptr]::Zero,[intptr]::Zero)){throw 'Startup message failed'}
+                $prefix=if($side -eq 'ExplorerControl'){'Explorer control | '}else{'Lacksan | '}
+                do {
+                    if($app.HasExited){throw "$side exited before readiness"}
+                    if($null -eq $ack -and [Nav]::GetProp($frame,'Lacksan.Probe.Pumped') -ne [intptr]::Zero){
+                        $ack=$timer.Elapsed.TotalMilliseconds
+                    }
+                    # Query the count only after the ready caption is published.
+                    if($null -eq $ready -and [Nav]::Ready($frame,[intptr]::Zero,($prefix+$folder),0)){
+                        $grid=[Nav]::GetDlgItem($frame,13)
+                        if($side -eq 'ExplorerControl' -or ([Nav]::IsWindowVisible($grid) -and [Nav]::List($grid,0x1004,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 16384)){
+                            $ready=$timer.Elapsed.TotalMilliseconds
+                        }
+                    }
+                    if($timer.ElapsedMilliseconds -gt 12000){$status='timeout';throw "$side startup readiness timeout"}
+                    if($null -ne $ready -and $null -ne $ack){break}
+                    [Threading.Thread]::Sleep(1)
+                }while($true)
+                if($side -ne 'ExplorerControl'){
+                    foreach($i in 1,8192,16384){
+                        if([Nav]::RowName($grid,$i) -cne ('row{0:D5}.txt' -f $i)){throw 'Startup row mismatch'}
+                    }
+                }
+                $status='ok'
+            }finally{
+                $startup.Add([pscustomobject]@{variant=$side;trial=$round;position=$order.IndexOf($pos);pump_ms=$ack;listing_ms=$ready;status=$status})
+                if($app){Close-Host $app}
+            }
+        }
+    }
+    foreach($side in $names){
+        $samples=@($startup|Where-Object {$_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'})
+        if($samples.Count -ne 10){throw 'Incomplete startup trials'}
+        foreach($metric in 'pump_ms','listing_ms'){
+            $a=@($samples|ForEach-Object {$_.$metric}|Sort-Object)
+            Write-Host "STARTUP $side $metric n=10 median=$(($a[4]+$a[5])/2) p95=$($a[9])"
+        }
+    }
+}
 function Close-Host($app){
     if(!$app.HasExited){$null=$app.CloseMainWindow();if(!$app.WaitForExit(2000)){$app.Kill();$app.WaitForExit()}}
 }
@@ -439,6 +555,8 @@ try{
     Close-Host $apps.ExplorerControl
     $operation='virtual'
     Test-VirtualList
+    $operation='startup'
+    Measure-Startup $huge
     [IO.Directory]::Delete($huge,$true)
     [IO.Directory]::Delete($large,$true)
     $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt')
@@ -483,10 +601,13 @@ try{
     $operation='cancellation'
     $variant='Rust'
     Test-Cancellation
+    $operation='first read'
+    Test-FirstRead
 }catch{
     $rows.Add([pscustomobject]@{operation=$operation;variant=$variant;trial=$trial;ms=$null;status='failed'})
     throw
 }finally{
+    $startup|Export-Csv "$PSScriptRoot/startup.csv" -NoTypeInformation
     $direct|Export-Csv "$PSScriptRoot/address.csv" -NoTypeInformation
     $updates|Export-Csv "$PSScriptRoot/folder-updates.csv" -NoTypeInformation
     $rows|Export-Csv "$PSScriptRoot/navigation.csv" -NoTypeInformation

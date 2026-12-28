@@ -42,6 +42,10 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           rustc --edition 2021 -O --cfg eager_rows desktop.rs -o eager.exe
           if ($LASTEXITCODE) { exit 1 }
+          rustc --edition 2021 -O --cfg startup_probe desktop.rs -o startup.exe
+          if ($LASTEXITCODE) { exit 1 }
+          rustc --edition 2021 -O --cfg startup_probe --cfg sync_start desktop.rs -o sync.exe
+          if ($LASTEXITCODE) { exit 1 }
           ./navigation.ps1
       - name: Verify indexed Programs search and shortcut activation
         if: always()
@@ -83,6 +87,7 @@ jobs:
             architecture/shell/desktop.exe
             architecture/shell/comparison.csv
             architecture/shell/navigation.csv
+            architecture/shell/startup.csv
             architecture/shell/address.csv
             architecture/shell/folder-updates.csv
             architecture/shell/search.csv
