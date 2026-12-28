@@ -39,6 +39,16 @@ jobs:
           ./task-tests.exe
           if ($LASTEXITCODE) { exit 1 }
           ./task-smoke.ps1
+      - name: Measure taskbar update latency and idle CPU
+        if: always()
+        working-directory: architecture/shell
+        shell: powershell
+        run: |
+          rustc --edition 2021 -O --cfg task_metrics --cfg poll_only desktop.rs -o poll.exe
+          if ($LASTEXITCODE) { exit 1 }
+          rustc --edition 2021 -O --cfg task_metrics desktop.rs -o events.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./task-bench.ps1
       - run: python architecture/cycle.py
         if: always()
       - uses: actions/upload-artifact@v4
@@ -48,6 +58,7 @@ jobs:
           path: |
             architecture/shell/desktop.exe
             architecture/shell/comparison.csv
+            architecture/shell/task-comparison.csv
             architecture/runs/*/*.csv
             architecture/runs/*/report.json
             architecture/runs/*/launcher.exe

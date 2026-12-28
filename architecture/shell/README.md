@@ -16,8 +16,15 @@ ExplorerControl is a fresh native test host for Microsoft's in-process IExplorer
 
 ## Experimental live taskbar
 
-The bottom row shows up to four visible titled windows in discovery order. Ctrl+1 through Ctrl+4 select them. All or Ctrl+0 opens the full list, including overflow. Use arrows and Enter to activate a window. Window creation, changes of title and closure refresh at 500 ms intervals. Focus changes preserve slots. The shell checks process identity before requesting activation. Foreground policy remains under Windows control. Exit the app to discard all task state.
+The bottom row shows up to four visible titled windows in discovery order. Ctrl+1 through Ctrl+4 select them. All or Ctrl+0 opens the full list, including overflow. Use arrows and Enter to activate a window. Show, hide, destroy and title-change events trigger a refresh. A 20 ms timer groups bursts starting with the first event. Focus changes preserve slots. The shell checks process identity before requesting activation. Foreground policy remains under Windows control. Exit the app to discard all task state.
 
-The timer reuses the existing message loop. A future event-driven alternative should compare idle CPU and update latency before replacing it. This first iteration follows EnumWindows visibility, so tool windows and virtual desktop behavior can differ from Explorer. On a disposable desktop the Windows workflow exercises real window creation, title changes, selection persistence, restore and close. No window titles are logged.
+The UI thread subscribes to out-of-context WinEvents, skipping this process. A ten-second rescan repairs missed events. If registration fails the shell removes any partial subscription and resumes 500 ms polling. The original polling path can also be selected at build time with --cfg poll_only. This first iteration follows EnumWindows visibility, so tool windows and virtual desktop behavior can differ from Explorer. On a disposable desktop the Windows workflow exercises real window creation, title changes, selection persistence, restore and close. No window titles are logged.
 
 The benchmark allocates 820 by 424 pixels to each file view. Trial zero warms up the probes. Only complete matching pairs contribute to median and nearest-rank p95. Failed UI probes are retained with a status and an empty duration in comparison.csv. A timeout remains missing evidence even when the rest of CI succeeds.
+
+
+## Taskbar A/B evidence
+
+The disposable Windows workflow runs two instrumented builds of the same source. Both observe one real WinForms window. The control forces 500 ms polling. The candidate uses WinEvents with recovery. The scan counter is a test-only window property. No window names or identifiers enter the CSV.
+
+task-comparison.csv measures 20 matching title changes from assignment to list-box discovery, alternating probe order and varying the change phase. Trial 0 warms up and trial -1 checks convergence after 50 intermediate titles. Probing adds scheduler delay. This measures list content, separate from first paint and foreground activation. The idle section records ten roughly one-second deltas of process cycles, scheduled CPU milliseconds and scan counts. CPU time has coarse resolution and cycles vary with runner load. Compare totals on the same runner. Retain timeouts and errors, and treat incomplete pairs as inconclusive. This comparison is internal to the Rust shell. The Windows Shell API and Explorer UI benchmarks remain separate.

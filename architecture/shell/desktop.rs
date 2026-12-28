@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::null,
 };
+mod task_events;
 mod tasks;
 use tasks::{Task, SLOTS};
 type H = isize;
@@ -200,13 +201,24 @@ fn main() {
         let mut windows: Vec<Task> = vec![];
         let mut refresh_tasks = true;
         let mut msg = [0usize; 8];
-        assert_ne!(SetTimer(frame, 1, 500, 0), 0);
+        let watch = task_events::Watch::new(frame);
+        #[cfg(task_metrics)]
+        let mut scans = 0isize;
         while IsWindow(frame) != 0 {
             let mut restore = None;
             if refresh_tasks && GetCapture() == 0 {
                 refresh_tasks = false;
                 let mut snapshot: Vec<Task> = vec![];
                 if EnumWindows(collect, &mut snapshot as *mut _ as H) != 0 {
+                    #[cfg(task_metrics)]
+                    {
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn SetPropW(h: H, key: *const u16, value: H) -> i32;
+                        }
+                        scans += 1;
+                        SetPropW(frame, wide("Lacksan.Test.Scans").as_ptr(), scans);
+                    }
                     snapshot.retain(|t| t.hwnd != frame);
                     let next = tasks::reconcile(&windows, snapshot);
                     if next != windows {
@@ -292,7 +304,7 @@ fn main() {
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
-            if event == 0x113 && h == frame && msg[2] == 1 {
+            if watch.refresh(h, event, msg[2]) {
                 refresh_tasks = true;
                 continue;
             }
