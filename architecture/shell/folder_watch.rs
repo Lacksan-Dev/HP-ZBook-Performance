@@ -1,0 +1,159 @@
+// One background reader per shell. The UI owns folder history and selection.
+use super::{
+    directory_events::{wait, Event, Notification, WAIT_TIMEOUT},
+    files, H,
+};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
+};
+
+pub const READY: u32 = 0x8000 + 44;
+#[link(name = "user32")]
+extern "system" {
+    fn PostMessageW(h: H, m: u32, w: usize, l: H) -> i32;
+}
+type Listing = io::Result<Vec<PathBuf>>;
+#[derive(Default)]
+struct State {
+    generation: u64,
+    folder: Option<PathBuf>,
+    latest: Option<Listing>,
+}
+impl State {
+    fn follow(&mut self, folder: Option<&Path>) {
+        // Even A -> B -> A and F5 invalidate a slow read of the original A.
+        self.generation = self.generation.wrapping_add(1);
+        self.folder = folder.map(Path::to_owned);
+        self.latest = None;
+    }
+    fn publish(&mut self, generation: u64, rows: Listing) -> bool {
+        if self.generation != generation || self.folder.is_none() {
+            return false;
+        }
+        self.latest = Some(rows);
+        true
+    }
+}
+struct Shared {
+    stop: Event,
+    changed: Event,
+    state: Mutex<State>,
+}
+pub struct Watch(Arc<Shared>);
+impl Watch {
+    pub fn start(frame: H) -> Option<Self> {
+        let shared = Arc::new(Shared {
+            stop: Event::new(true)?,
+            changed: Event::new(false)?,
+            state: Mutex::default(),
+        });
+        let worker = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("folder-monitor".into())
+            .spawn(move || run(frame, worker))
+            .ok()?;
+        Some(Self(shared))
+    }
+    pub fn follow(&self, path: Option<&Path>) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.follow(path);
+        }
+        self.0.changed.signal();
+    }
+    pub fn take(&self) -> Option<Listing> {
+        self.0.state.lock().ok()?.latest.take()
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.stop.signal();
+    }
+}
+fn run(frame: H, shared: Arc<Shared>) {
+    let commands = [shared.stop.0, shared.changed.0];
+    loop {
+        let (generation, path) = {
+            let Ok(state) = shared.state.lock() else {
+                return;
+            };
+            (state.generation, state.folder.clone())
+        };
+        let Some(path) = path else {
+            if wait(&commands, u32::MAX) != 1 {
+                return;
+            }
+            continue;
+        };
+        // Arm before scanning to cover files created between navigation and subscription.
+        let notification = Notification::open(&path, false);
+        let entries = files(&path);
+        let delay = if notification.is_some() && entries.is_ok() {
+            30_000
+        } else {
+            2_000
+        };
+        if wait(&commands[..1], 0) == 0 {
+            return;
+        }
+        let accepted = {
+            let Ok(mut state) = shared.state.lock() else {
+                return;
+            };
+            state.publish(generation, entries)
+        };
+        if accepted {
+            unsafe {
+                PostMessageW(frame, READY, 0, 0);
+            }
+        }
+        let signal = match &notification {
+            Some(n) => wait(&[commands[0], commands[1], n.0], delay),
+            None => wait(&commands, delay),
+        };
+        match signal {
+            0 => return,
+            1 | WAIT_TIMEOUT => continue,
+            // Coalesce short bursts. A folder switch always preempts the delay.
+            2 => {
+                if wait(&commands, 35) == 0 {
+                    return;
+                }
+            }
+            _ => {
+                if wait(&commands, 2_000) == 0 {
+                    return;
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn late_results_never_replace_new_visit() {
+        let mut s = State::default();
+        s.follow(Some(Path::new("A")));
+        let first = s.generation;
+        s.follow(Some(Path::new("B")));
+        s.follow(Some(Path::new("A")));
+        assert!(s.publish(s.generation, Ok(vec!["fresh".into()])));
+        assert!(!s.publish(first, Ok(vec!["stale".into()])));
+        assert_eq!(
+            s.latest.take().unwrap().unwrap(),
+            vec![PathBuf::from("fresh")]
+        );
+    }
+    #[test]
+    fn switching_views_discards_pending_snapshot() {
+        let mut s = State::default();
+        s.follow(Some(Path::new("folder")));
+        assert!(s.publish(s.generation, Ok(vec![])));
+        s.follow(None);
+        assert!(s.latest.is_none());
+        assert!(!s.publish(s.generation, Ok(vec![])));
+    }
+}

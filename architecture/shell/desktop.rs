@@ -1,4 +1,6 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+mod directory_events;
+mod folder_watch;
 use std::{
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
@@ -230,7 +232,12 @@ fn main() {
         assert_ne!(more, 0);
         let mut mode = 1;
         let mut dirty = true;
-        let mut paths = vec![];
+        let mut paths: Vec<PathBuf> = vec![];
+        let folders = folder_watch::Watch::start(frame);
+        let mut following = false;
+        let mut folder_ready = false;
+        let mut unavailable = false;
+        let mut destination_failed = false;
         let mut windows: Vec<Task> = vec![];
         let mut refresh_tasks = true;
         let mut msg = [0usize; 8];
@@ -248,11 +255,30 @@ fn main() {
                     }
                     Ok(None) => {}
                     Err(_) => {
+                        destination_failed = true;
                         let warning = format!(
                             "Lacksan | {} (destination unavailable)",
                             history.current().display()
                         );
                         SetWindowTextW(frame, wide(warning).as_ptr());
+                    }
+                }
+            }
+            let mut live = false;
+            let mut anchor = None;
+            if folder_ready && !dirty && mode == 1 && GetCapture() == 0 {
+                folder_ready = false;
+                if let Some(snapshot) = folders.as_ref().and_then(|w| w.take()) {
+                    let failed = snapshot.is_err();
+                    let entries = snapshot.unwrap_or_default();
+                    if failed != unavailable || entries != paths {
+                        // Recheck the selection after a drag completes.
+                        history.remember(paths.get(SendMessageW(list, 0x188, 0, 0) as usize));
+                        anchor = paths.get(SendMessageW(list, 0x18e, 0, 0) as usize).cloned();
+                        loaded = Some(entries);
+                        live = true;
+                        dirty = true;
+                        unavailable = failed;
                     }
                 }
             }
@@ -301,6 +327,17 @@ fn main() {
                 }
             }
             if dirty {
+                if !live {
+                    folder_ready = false;
+                    unavailable = false;
+                    destination_failed = false;
+                    if mode == 1 || following {
+                        following = mode == 1;
+                        if let Some(w) = &folders {
+                            w.follow(following.then(|| history.current()));
+                        }
+                    }
+                }
                 if searching != (mode == 2) {
                     searching = mode == 2;
                     search_ui::layout(list, edit, searching);
@@ -335,7 +372,12 @@ fn main() {
                         title += &history.current().to_string_lossy();
                         match loaded.map_or_else(|| files(history.current()), Ok) {
                             Ok(v) => paths = v,
-                            Err(_) => title += " (unavailable)",
+                            Err(_) => unavailable = true,
+                        }
+                        if unavailable {
+                            title += " (unavailable)";
+                        } else if destination_failed {
+                            title += " (destination unavailable)";
                         }
                     }
                 }
@@ -368,6 +410,9 @@ fn main() {
                     if let Some(i) = history.selection(&paths) {
                         SendMessageW(list, 0x186, i, 0);
                     }
+                    if let Some(i) = anchor.and_then(|p| paths.binary_search(&p).ok()) {
+                        SendMessageW(list, 0x197, i, 0); // LB_SETTOPINDEX
+                    }
                 }
                 if mode == 3 {
                     for t in &windows {
@@ -381,7 +426,9 @@ fn main() {
                     SendMessageW(list, 0x000b, 1, 0);
                     InvalidateRect(list, null(), 1);
                 }
-                SetFocus(if searching { edit } else { list });
+                if !live {
+                    SetFocus(if searching { edit } else { list });
+                }
                 UpdateWindow(list);
                 SetWindowTextW(frame, wide(title).as_ptr());
                 dirty = false;
@@ -410,6 +457,10 @@ fn main() {
                     dirty = true;
                     continue;
                 }
+            }
+            if h == frame && event == folder_watch::READY {
+                folder_ready = mode == 1;
+                continue;
             }
             if h == frame && event == program_watch::READY {
                 if let Some(next) = program_watch.as_ref().and_then(|w| w.take()) {

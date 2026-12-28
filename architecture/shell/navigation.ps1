@@ -13,6 +13,7 @@ public static class Nav {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h,StringBuilder s,int n);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,string s);
  [DllImport("user32.dll",EntryPoint="SendMessageW")] public static extern IntPtr List(IntPtr h,int m,IntPtr w,IntPtr l);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr h,string key);
  public static bool Ready(IntPtr frame,IntPtr list,string title,int count) {
   var s=new StringBuilder(1024);
   GetWindowText(frame,s,s.Capacity);
@@ -24,6 +25,7 @@ public static class Nav {
 $apps=@{}
 $frames=@{}
 $lists=@{}
+$updates=[Collections.Generic.List[object]]::new()
 $rows=[Collections.Generic.List[object]]::new()
 $root=Join-Path $env:TEMP ('FolderLab-'+[guid]::NewGuid())
 $child=Join-Path $root 'Child'
@@ -54,6 +56,75 @@ function Choose-Folder($name){
 function Assert-Selection($name){
     $selected=[Nav]::List($lists.Rust,0x188,[intptr]::Zero,[intptr]::Zero)
     if($selected.ToInt32() -lt 0 -or $selected -ne [Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$name)){throw 'Selection identity lost'}
+}
+function Measure-Updates {
+    $probe=Join-Path $child 'AAA.txt'
+    $compare=$true
+    $sequence=0
+    foreach($round in 0..10){
+        foreach($change in 'Create','Delete'){
+            $sequence++
+            $create=$change -eq 'Create'
+            $expected=if($create){65}else{64}
+            $rustMs=$refMs=$null
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            if($create){[IO.File]::WriteAllText($probe,'')}else{[IO.File]::Delete($probe)}
+            do{
+                if($compare -and $null -eq $refMs){
+                    # A unique request ID excludes delayed replies from the previous change.
+                    $null=[Nav]::PostMessage($frames.ExplorerControl,0x8079,[intptr]$expected,[intptr]$sequence)
+                    if([Nav]::GetProp($frames.ExplorerControl,'Lacksan.Test.Observed').ToInt32() -eq $sequence){
+                        $refMs=$timer.Elapsed.TotalMilliseconds
+                    }
+                }
+                if($null -eq $rustMs -and [Nav]::List($lists.Rust,0x18b,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq $expected){
+                    $rustMs=$timer.Elapsed.TotalMilliseconds
+                }
+                if($null -ne $rustMs -and (!$compare -or $null -ne $refMs)){break}
+                [Threading.Thread]::Sleep(4)
+            }while($timer.ElapsedMilliseconds -lt 6000)
+            $found=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'AAA.txt').ToInt32() -ge 0
+            $status=if($null -eq $rustMs){'timeout'}elseif($found -ne $create){'wrong-name'}else{'ok'}
+            $updates.Add([pscustomobject]@{operation=$change;variant='Rust';trial=$round;ms=$rustMs;status=$status})
+            if($compare){
+                $refStatus=if($null -eq $refMs){'timeout'}else{'ok'}
+                $updates.Add([pscustomobject]@{operation=$change;variant='ExplorerControl';trial=$round;ms=$refMs;status=$refStatus})
+                if($null -eq $refMs){
+                    Write-Warning "FOLDERWATCH ExplorerControl $change timeout trial=$round. Continuing Rust checks."
+                    $compare=$false
+                }
+            }
+            if($status -ne 'ok'){throw "Rust $change $status trial=$round"}
+            Assert-Selection 'child1.txt'
+        }
+    }
+    foreach($change in 'Create','Delete'){
+        foreach($side in 'Rust','ExplorerControl'){
+            $a=@($updates|Where-Object {$_.operation -eq $change -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+            if($a.Count -eq 10){
+                Write-Host "FOLDERWATCH $change $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+            }
+        }
+    }
+}
+function Test-Changes {
+    # Same-count rename must clear selection instead of choosing a neighbor.
+    $old=Join-Path $child 'child1.txt'
+    $new=Join-Path $child 'renamed.txt'
+    [IO.File]::Move($old,$new)
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while([Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'renamed.txt').ToInt32() -lt 0){
+        if($timer.ElapsedMilliseconds -gt 6000){throw 'Rename timeout'}
+        [Threading.Thread]::Sleep(5)
+    }
+    if([Nav]::List($lists.Rust,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne -1){throw 'Selected neighbor on rename'}
+    [IO.File]::Move($new,$old)
+    foreach($i in 1..32){[IO.File]::WriteAllText((Join-Path $child "burst$i.txt"),'')}
+    Await-View Rust $child 96
+    foreach($i in 1..32){[IO.File]::Delete((Join-Path $child "burst$i.txt"))}
+    Await-View Rust $child 64
+    if([Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt').ToInt32() -lt 0){throw 'Missing restored path'}
+    Write-Host 'FOLDERWATCH PASS selection, rename and 32-file burst'
 }
 function Close-Host($app){
     if(!$app.HasExited){$null=$app.CloseMainWindow();if(!$app.WaitForExit(2000)){$app.Kill();$app.WaitForExit()}}
@@ -98,7 +169,15 @@ try{
             }
         }
     }
+    $operation='updates'
+    $variant='Rust'
+    $trial=-1
+    $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt')
+    $null=[Nav]::List($lists.Rust,0x186,$idx,[intptr]::Zero)
+    Assert-Selection 'child1.txt'
+    Measure-Updates
     Close-Host $apps.ExplorerControl
+    Test-Changes
     $variant='Rust'
     $operation='recovery'
     $trial=-1
@@ -135,6 +214,7 @@ try{
     $rows.Add([pscustomobject]@{operation=$operation;variant=$variant;trial=$trial;ms=$null;status='failed'})
     throw
 }finally{
+    $updates|Export-Csv "$PSScriptRoot/folder-updates.csv" -NoTypeInformation
     $rows|Export-Csv "$PSScriptRoot/navigation.csv" -NoTypeInformation
     foreach($app in $apps.Values){Close-Host $app}
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

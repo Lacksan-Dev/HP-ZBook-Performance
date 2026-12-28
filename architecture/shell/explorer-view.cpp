@@ -64,6 +64,17 @@ int run(const wchar_t *path,bool history) {
                 start=GetTickCount64();
                 continue;
             }
+            // Observe spontaneous changes only. Never call Refresh or navigate here.
+            if (history && result==0 && msg.hwnd==host && msg.message==WM_APP+121) {
+                ComPtr<IFolderView> view;
+                int count=0;
+                if (SUCCEEDED(browser->GetCurrentView(IID_PPV_ARGS(&view))) &&
+                    SUCCEEDED(view->ItemCount(SVGIO_ALLVIEW,&count)) &&
+                    count==static_cast<int>(msg.wParam)) {
+                    SetPropW(host,L"Lacksan.Test.Observed",reinterpret_cast<HANDLE>(msg.lParam));
+                }
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if (result && (msg.message==WM_TIMER || (history && msg.message==WM_APP+120))) {
