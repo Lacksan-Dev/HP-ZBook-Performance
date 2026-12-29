@@ -295,6 +295,11 @@ pub unsafe fn arrange(frame: H, dpi: u32) {
     let input = IsWindowVisible(child(10)) != 0 || IsWindowVisible(child(12)) != 0;
     let mut layout = Layout::new(r[2], r[3], dpi, input);
     if IsWindowVisible(child(27)) != 0 {
+        if child(32) != 0 {
+            for (id, b) in (32..=34).zip(layout.settings_row(dpi)) {
+                place(child(id), b);
+            }
+        }
         let (title, list, buttons) = layout.split_notifications(dpi);
         place(child(26), title);
         place(child(27), list);
@@ -341,7 +346,11 @@ extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize)
         }
         match m {
             // Forward BN_CLICKED, including Space and accessibility activation.
-            0x111 if l != 0 && matches!(w, 25 | 28..=31) && GetDlgItem(frame, w as i32) == l => {
+            0x111
+                if l != 0
+                    && matches!(w, 25 | 28..=31 | 33 | 34)
+                    && GetDlgItem(frame, w as i32) == l =>
+            {
                 PostMessageW(frame, super::notification_ui::COMMAND, w, 0);
                 return 0;
             }
@@ -493,7 +502,7 @@ impl Display {
         self.dpi = dpi;
         view.scale_icons(px(32, dpi));
         if self.font != 0 {
-            for id in (1..=14).chain(20..=31) {
+            for id in (1..=14).chain(20..=34) {
                 let h = GetDlgItem(frame, id);
                 if h != 0 && SendMessageW(h, 0x31, 0, 0) != self.font {
                     SendMessageW(h, 0x30, self.font as usize, 1);

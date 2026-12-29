@@ -1,7 +1,8 @@
 // A modeless native drawer. Leave the folder watcher, query and history alive.
 use super::{
     display,
-    notifications::{Inbox, Notice, QuietMode},
+    notifications::{Inbox, Notice},
+    settings::Settings,
     topology::Session,
     wide, EnableWindow, GetFocus, GetKeyState, IsWindowVisible, SendMessageW, SetFocus,
     SetWindowTextW, H,
@@ -15,15 +16,17 @@ extern "system" {
 }
 
 // Control IDs in visual and keyboard traversal order.
-const IDS: [usize; 5] = [27, 31, 28, 29, 30];
+const IDS: [usize; 7] = [27, 31, 28, 29, 30, 33, 34];
 
 pub struct Panel<'a> {
     session: Option<&'a Session>,
-    mode: QuietMode,
+    prefs: &'a Settings,
+    status: Option<H>,
+    last_label: Option<&'static str>,
     frame: H,
     toggle: H,
     heading: H,
-    controls: [H; IDS.len()],
+    controls: Vec<H>,
     previous: H,
     open: bool,
     inbox: Inbox,
@@ -33,11 +36,12 @@ impl<'a> Panel<'a> {
     pub fn new(
         frame: H,
         session: Option<&'a Session>,
+        prefs: &'a Settings,
         mut create: impl FnMut(&str, &str, u32, H) -> H,
     ) -> Self {
         let toggle = create("BUTTON", "Alerts (0)", 0x50010000, 25);
         let heading = create("STATIC", "Notifications", 0x40000200, 26);
-        let controls = [
+        let mut controls = vec![
             create("LISTBOX", "", 0x40a10101, 27),
             // BS_CHECKBOX. The model supplies the checked state for both
             // the native click path (including Space) and Enter.
@@ -46,9 +50,17 @@ impl<'a> Panel<'a> {
             create("BUTTON", "Clear all", 0x40010000, 29),
             create("BUTTON", "Close", 0x40010000, 30),
         ];
+        let status = prefs.has_profile().then(|| {
+            let label = create("STATIC", "", 0x40000200, 32);
+            controls.push(create("BUTTON", "Save default", 0x40010000, 33));
+            controls.push(create("BUTTON", "Reset alerts", 0x40010000, 34));
+            label
+        });
         Self {
             session,
-            mode: session.map(|s| s.quiet.clone()).unwrap_or_default(),
+            prefs,
+            status,
+            last_label: None,
             frame,
             toggle,
             heading,
@@ -59,7 +71,15 @@ impl<'a> Panel<'a> {
         }
     }
     pub unsafe fn sync(&mut self) {
-        if self.inbox.sync(&self.mode) {
+        if let Some(status) = self.status.filter(|_| self.open) {
+            if let Some(label) = self.prefs.label() {
+                if self.last_label != Some(label) {
+                    SetWindowTextW(status, wide(label).as_ptr());
+                    self.last_label = Some(label);
+                }
+            }
+        }
+        if self.inbox.sync(&self.prefs.quiet) {
             // Leave list selection, keyboard focus and the drawer alone.
             SendMessageW(self.controls[1], 0xf1, usize::from(self.inbox.quiet()), 0);
             self.update_badge();
@@ -84,7 +104,7 @@ impl<'a> Panel<'a> {
         if !self.open {
             return;
         }
-        let [list, _, dismiss, clear, _] = self.controls;
+        let (list, dismiss, clear) = (self.controls[0], self.controls[2], self.controls[3]);
         SendMessageW(list, 0x184, 0, 0);
         for label in self.inbox.labels() {
             if SendMessageW(list, 0x180, 0, wide(label).as_ptr() as H) < 0 {
@@ -116,9 +136,14 @@ impl<'a> Panel<'a> {
         self.open = !self.open;
         if self.open {
             self.previous = GetFocus();
+            self.sync();
             self.draw(Some(0));
         }
-        for h in [self.heading].into_iter().chain(self.controls) {
+        for h in [self.heading]
+            .into_iter()
+            .chain(self.status)
+            .chain(self.controls.iter().copied())
+        {
             ShowWindow(h, if self.open { 5 } else { 0 });
         }
         display::arrange(self.frame, dpi);
@@ -162,12 +187,12 @@ impl<'a> Panel<'a> {
                 27 => 30,
                 9 => {
                     let step = if GetKeyState(0x10) < 0 {
-                        IDS.len() - 1
+                        self.controls.len() - 1
                     } else {
                         1
                     };
-                    for n in 1..=IDS.len() {
-                        let next = self.controls[(i + n * step) % IDS.len()];
+                    for n in 1..=self.controls.len() {
+                        let next = self.controls[(i + n * step) % self.controls.len()];
                         if IsWindowEnabled(next) != 0 {
                             SetFocus(next);
                             break;
@@ -186,10 +211,20 @@ impl<'a> Panel<'a> {
             25 => self.toggle(fallback, dpi),
             30 if self.open => self.toggle(fallback, dpi),
             31 if self.open && !repeat => {
-                if self.mode.set(!self.inbox.quiet()) {
+                if self.prefs.quiet.set(!self.inbox.quiet()) {
                     if let Some(session) = self.session {
                         session.preferences_changed();
                     }
+                }
+                self.sync();
+            }
+            33 | 34 if self.open && !repeat && self.status.is_some() => {
+                let reset = command == 34;
+                if self.prefs.save(!reset && self.inbox.quiet()) && reset {
+                    self.prefs.quiet.set(false);
+                }
+                if let Some(session) = self.session {
+                    session.preferences_changed();
                 }
                 self.sync();
             }

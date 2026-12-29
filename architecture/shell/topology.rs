@@ -1,8 +1,8 @@
 // The supervisor owns logical slots. Only the UI thread may move or destroy its
 // window. WM_NULL wakes an idle pump, while the private channel carries intent.
 use super::{
-    display, geometry::BoxPx, navigation::History, notifications::QuietMode, placement, resume,
-    run_frame, GetWindowThreadProcessId, PostMessageW, H,
+    display, geometry::BoxPx, navigation::History, placement, resume, run_frame,
+    settings::Settings, GetWindowThreadProcessId, PostMessageW, H,
 };
 use std::{
     path::Path,
@@ -22,7 +22,6 @@ enum Event {
 }
 
 pub struct Session {
-    pub quiet: QuietMode,
     events: mpsc::Sender<Event>,
     hwnd: Arc<AtomicIsize>,
     updates: mpsc::Receiver<BoxPx>,
@@ -91,10 +90,9 @@ impl Drop for Worker {
     }
 }
 
-pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>) -> bool {
+pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>, prefs: &Settings) -> bool {
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
-        let quiet = QuietMode::default();
         let mut detached = resume::Detached::default();
         let launch = |area, pending| {
             let (snapshot, reply) = mpsc::channel();
@@ -102,7 +100,6 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>) -> bool
             let (updates, inbox) = mpsc::channel();
             let hwnd = Arc::new(AtomicIsize::new(0));
             let session = Session {
-                quiet: quiet.clone(),
                 events: tx.clone(),
                 hwnd: hwnd.clone(),
                 updates: inbox,
@@ -112,7 +109,7 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>) -> bool
                 .name("shell-preview".into())
                 .spawn_scoped(scope, move || {
                     let history = resume::restore(start, pending);
-                    run_frame(home, history, Some(area), Some(ready), Some(session))
+                    run_frame(home, history, Some(area), Some(ready), Some(session), prefs)
                 })
                 .ok()?;
             // Stagger common-control and icon initialization with a bounded wait.

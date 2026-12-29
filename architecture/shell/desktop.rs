@@ -24,6 +24,7 @@ mod program_watch;
 mod programs;
 mod resume;
 mod search_ui;
+mod settings;
 mod task_events;
 mod tasks;
 mod topology;
@@ -216,6 +217,13 @@ fn folder_status(
 fn main() {
     let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
     let mut args = std::env::args_os().skip(1).peekable();
+    let profile = if args.peek().is_some_and(|s| s == "--profile") {
+        args.next();
+        Some(PathBuf::from(args.next().unwrap_or_default()))
+    } else {
+        None
+    };
+    let prefs = settings::Settings::load(profile);
     let per_monitor = args.peek().is_some_and(|s| s == "--per-monitor");
     if per_monitor {
         args.next();
@@ -244,11 +252,11 @@ fn main() {
             display::enable();
         }
         let areas = unsafe { display::screens() };
-        if !areas.is_empty() && topology::run(&home, &start, areas) {
+        if !areas.is_empty() && topology::run(&home, &start, areas, &prefs) {
             return;
         }
     }
-    run_frame(&home, History::new(start), None, None, None);
+    run_frame(&home, History::new(start), None, None, None, &prefs);
 }
 
 fn run_frame(
@@ -257,6 +265,7 @@ fn run_frame(
     area: Option<geometry::BoxPx>,
     mut ready: Option<std::sync::mpsc::Sender<()>>,
     session: Option<topology::Session>,
+    prefs: &settings::Settings,
 ) {
     unsafe {
         let scoped = area.is_some();
@@ -365,12 +374,16 @@ fn run_frame(
         });
         let more = create("BUTTON", "All", 0x50010000, 680, 490, 152, 38, frame, 24);
         assert_ne!(more, 0);
-        let mut alerts =
-            notification_ui::Panel::new(frame, session.as_ref(), |class, label, style, id| {
+        let mut alerts = notification_ui::Panel::new(
+            frame,
+            session.as_ref(),
+            prefs,
+            |class, label, style, id| {
                 let h = create(class, label, style, 0, 0, 1, 1, frame, id);
                 assert_ne!(h, 0);
                 h
-            });
+            },
+        );
         alerts.sync();
         let mut display = display::Display::init(frame, area);
         view.scale_icons(geometry::px(32, display.dpi));

@@ -433,6 +433,95 @@ try {
     Send-To ([Scope]::GetDlgItem($pair[1],1)) 256 13
     Await-State 'surviving desktop' {[Scope]::IsWindowVisible([Scope]::GetDlgItem($pair[1],14))}
     Write-Host 'SCOPE PASS local slots, independent views, global selection, restore and sibling close'
+
+    # Use a separate profile outside the listing. Save once from a simulated
+    # display, then restart the uninstrumented release build for each sample.
+    foreach($app in $apps.Values){Close-Frames $app}
+    $profileDir=Join-Path $root 'Settings fixture'
+    $marker=Join-Path $profileDir 'lacksan-quiet-v1'
+    $listing=Join-Path $root 'Listing'
+    $null=[IO.Directory]::CreateDirectory($profileDir)
+    $null=[IO.Directory]::CreateDirectory($listing)
+    foreach($i in 1..128){[IO.File]::WriteAllText((Join-Path $listing ('item{0:D3}.txt' -f $i)),'')}
+    $prefix='--profile "'+$profileDir+'" '
+    $plain='"'+$listing+'"'
+    $apps.profile=Start-Process "$PSScriptRoot\local-events.exe" -ArgumentList ($prefix+'--per-monitor '+$plain) -PassThru
+    Await-State 'profile grids' {
+        $views=[Scope]::Frames($apps.profile.Id)
+        $views.Length -eq 2 -and [Scope]::Quiet($views,$false) -and
+            [Scope]::IsWindowVisible([Scope]::GetDlgItem($views[0],14)) -and
+            [Scope]::IsWindowVisible([Scope]::GetDlgItem($views[1],14))
+    }
+    $views=[Scope]::Frames($apps.profile.Id)
+    foreach($h in $views){Set-Drawer $h $true}
+    Send-To ([Scope]::GetDlgItem($views[0],31)) 256 13
+    Await-State 'live quiet only' {[Scope]::Quiet($views,$true)}
+    if([IO.Directory]::Exists($marker)){throw 'Implicit profile write'}
+    $save=[Scope]::GetDlgItem($views[1],33)
+    if(![Scope]::IsWindowVisible($save) -or [Scope]::Text($save) -ne 'Save default'){throw 'Save control unavailable'}
+    $null=[Scope]::List($save,0xf5,[intptr]::Zero,[intptr]::Zero)
+    Await-State 'saved startup label on both displays' {
+        [Scope]::Text([Scope]::GetDlgItem($views[0],32)) -eq 'Startup: Quiet' -and
+        [Scope]::Text([Scope]::GetDlgItem($views[1],32)) -eq 'Startup: Quiet' -and [IO.Directory]::Exists($marker)
+    }
+    Send-To ([Scope]::GetDlgItem($views[0],31)) 256 13
+    Await-State 'unsaved change' {[Scope]::Quiet($views,$false)}
+    Close-Frames $apps.profile
+
+    foreach($trial in 0..10){
+        $order=if($trial%2){'plain','profile'}else{'profile','plain'}
+        foreach($kind in $order){
+            $savedQuiet=($kind -eq 'profile')
+            $launch=if($savedQuiet){$prefix+$plain}else{$plain}
+            $status='failed'
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            try {
+                $apps.profile=Start-Process "$PSScriptRoot\desktop.exe" -ArgumentList $launch -PassThru
+                Await-State "restart $kind $trial" {
+                    $live=[Scope]::Frames($apps.profile.Id)
+                    $live.Length -eq 1 -and [Scope]::Folder($live[0],$listing,128) -and [Scope]::Quiet($live,$savedQuiet)
+                }
+                $timer.Stop()
+                $h=([Scope]::Frames($apps.profile.Id))[0]
+                if(([Scope]::GetDlgItem($h,33) -ne [intptr]::Zero) -ne $savedQuiet){throw 'Profile control scope'}
+                if($trial -eq 10 -and $savedQuiet){
+                    Set-Drawer $h $true
+                    $reset=[Scope]::GetDlgItem($h,34)
+                    if([Scope]::Text($reset) -ne 'Reset alerts'){throw 'Reset control unavailable'}
+                    Send-To $reset 256 13
+                    Await-State 'reset startup and live badge' {
+                        [Scope]::Quiet(@($h),$false) -and [Scope]::Text([Scope]::GetDlgItem($h,32)) -eq 'Startup: Alerts on' -and
+                            ![IO.Directory]::Exists($marker)
+                    }
+                }
+                Close-Frames $apps.profile
+                $status='ok'
+            } finally {
+                $timer.Stop()
+                $rows.Add([pscustomobject]@{variant="restart-$kind";trial=$trial;side=$null;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+            }
+        }
+    }
+    foreach($kind in 'plain','profile'){
+        $a=@($rows|Where-Object {$_.variant -eq "restart-$kind" -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 10){throw 'Missing restart timings'}
+        Write-Host "PREF restart-$kind n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    }
+    [IO.File]::WriteAllText($marker,'foreign')
+    $apps.profile=Start-Process "$PSScriptRoot\desktop.exe" -ArgumentList ($prefix+$plain) -PassThru
+    Await-State 'invalid profile fallback' {
+        $live=[Scope]::Frames($apps.profile.Id)
+        $live.Length -eq 1 -and [Scope]::Folder($live[0],$listing,128) -and [Scope]::Quiet($live,$false)
+    }
+    $h=([Scope]::Frames($apps.profile.Id))[0]
+    Set-Drawer $h $true
+    Await-State 'fallback status' {[Scope]::Text([Scope]::GetDlgItem($h,32)) -eq 'Profile unavailable. Session only.'}
+    Send-To ([Scope]::GetDlgItem($h,31)) 256 13
+    Send-To ([Scope]::GetDlgItem($h,33)) 256 13
+    Set-Drawer $h $false
+    if(![Scope]::Quiet(@($h),$true) -or [IO.File]::ReadAllText($marker) -ne 'foreign'){throw 'Damaged profile modified'}
+    Close-Frames $apps.profile
+    Write-Host 'PREF PASS explicit save, shared status, session override, relaunch, reset and invalid profile fallback'
 } catch {
     $rows.Add([pscustomobject]@{variant='pair';trial=-1;side=$null;ms=$null;status='failed'})
     throw

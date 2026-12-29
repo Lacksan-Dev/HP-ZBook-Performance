@@ -34,12 +34,36 @@ pub struct Layout {
 }
 
 impl Layout {
+    pub fn settings_row(&mut self, dpi: u32) -> [BoxPx; 3] {
+        let full = self.content;
+        let gap = px(6, dpi);
+        let h = px(30, dpi);
+        let w = px(120, dpi);
+        self.content.h = (full.h - h - gap).max(1);
+        let reset = BoxPx {
+            x: full.x + full.w - w,
+            y: full.y + full.h - h,
+            w,
+            h,
+        };
+        let save = BoxPx {
+            x: reset.x - w - gap,
+            ..reset
+        };
+        let status = BoxPx {
+            x: full.x,
+            w: (save.x - gap - full.x).max(1),
+            ..reset
+        };
+        [status, save, reset]
+    }
+
     // Reserve space from the current content rectangle. The same task row
     // stays available while reading alerts or interacting with the folder.
     pub fn split_notifications(&mut self, dpi: u32) -> (BoxPx, BoxPx, [BoxPx; 4]) {
         let full = self.content;
         let gap = px(6, dpi);
-        let panel = (full.h / 2).min(px(218, dpi));
+        let panel = (full.h / 2).clamp(px(68, dpi), px(218, dpi)).min(full.h);
         self.content.h = (full.h - panel - gap).max(1);
         let y = full.y + full.h - panel;
         let h = px(30, dpi).min((panel / 2).max(1));
@@ -183,6 +207,22 @@ mod tests {
                     assert!(list.y + list.h < layout.tasks[0].y);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn settings_fit_with_alerts_at_minimum_size() {
+        for dpi in [96, 120, 144, 168, 192, 288, 384] {
+            let mut layout = Layout::new(px(592, dpi), px(310, dpi), dpi, true);
+            let row = layout.settings_row(dpi);
+            let (heading, list, _) = layout.split_notifications(dpi);
+            assert!(layout.content.h >= px(44, dpi));
+            assert!(layout.content.y + layout.content.h < heading.y);
+            assert!(list.h >= px(31, dpi) && list.y + list.h < row[0].y);
+            assert!(row[0].w >= px(300, dpi));
+            assert!(row.windows(2).all(|a| a[0].x + a[0].w < a[1].x));
+            assert_eq!(row[2].x + row[2].w, list.x + list.w);
+            assert!(row[2].y + row[2].h < layout.tasks[0].y);
         }
     }
 
