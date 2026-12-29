@@ -104,7 +104,10 @@ extern "system" fn collect(monitor: H, _dc: H, _rect: *const i32, data: H) -> i3
     }
 }
 
-// Enumerate only on a preview request or a cycle command. No monitor names
+#[cfg(scope_probe)]
+static DISPLAY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+
+// Enumerate on startup, topology notifications and cycle commands. No monitor names
 // or handles are persisted. Invalid enumeration leaves the single-window path.
 pub unsafe fn areas() -> Vec<BoxPx> {
     let mut work = Vec::<BoxPx>::new();
@@ -130,6 +133,7 @@ pub unsafe fn areas() -> Vec<BoxPx> {
                 h: 460,
             },
         ];
+        work.truncate(DISPLAY_COUNT.load(std::sync::atomic::Ordering::Acquire));
     }
     work
 }
@@ -162,6 +166,10 @@ thread_local! {
 const RECHECK: u32 = 0x8000 + 47;
 
 unsafe fn recover(frame: H) {
+    refit(frame, None);
+}
+
+pub unsafe fn refit(frame: H, assigned: Option<BoxPx>) {
     // Leave Windows in charge of minimized or maximized bounds. Recheck the
     // normal rectangle only after Windows has finished restoring the frame.
     if IsIconic(frame) != 0 || IsZoomed(frame) != 0 {
@@ -175,7 +183,7 @@ unsafe fn recover(frame: H) {
     let Some(bounds) = box_px(rect) else {
         return;
     };
-    let Some(work) = work_area(MonitorFromRect(rect.as_ptr(), 2)) else {
+    let Some(work) = assigned.or_else(|| work_area(MonitorFromRect(rect.as_ptr(), 2))) else {
         return;
     };
     let target = bounds.fit(work);
@@ -231,8 +239,17 @@ extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize)
         match m {
             // Only react to display topology and work-area notifications.
             // Never store or dereference WM_SETTINGCHANGE's optional string.
-            0x007e | RECHECK => recover(frame),
-            0x001a if w == 0x002f => recover(frame),
+            #[cfg(scope_probe)]
+            0x807d if w <= 2 => {
+                DISPLAY_COUNT.store(w, std::sync::atomic::Ordering::Release);
+                PostMessageW(frame, 0x007e, 0, 0);
+                return 0;
+            }
+            0x007e | 0x001a if m == 0x007e || w == 0x002f => {
+                recover(frame);
+                PostMessageW(frame, super::topology::RESCAN, 0, 0);
+            }
+            RECHECK => recover(frame),
             0x02e0 if l != 0 => {
                 // WM_DPICHANGED: copy the suggested RECT synchronously.
                 if IsIconic(frame) != 0 || IsZoomed(frame) != 0 {

@@ -22,6 +22,7 @@ mod programs;
 mod search_ui;
 mod task_events;
 mod tasks;
+mod topology;
 mod virtual_list;
 use std::rc::Rc;
 use tasks::{Task, SLOTS};
@@ -47,6 +48,7 @@ extern "system" {
     fn GetMessageW(msg: *mut usize, h: H, a: u32, b: u32) -> i32;
     fn TranslateMessage(msg: *const usize) -> i32;
     fn DispatchMessageW(msg: *const usize) -> H;
+    fn DestroyWindow(h: H) -> i32;
     fn IsWindow(h: H) -> i32;
     fn IsWindowVisible(h: H) -> i32;
     fn GetWindowTextW(h: H, s: *mut u16, n: i32) -> i32;
@@ -238,30 +240,11 @@ fn main() {
             display::enable();
         }
         let areas = unsafe { display::areas() };
-        if let Some((&first, others)) = areas.split_first() {
-            // Each window owns its message pump, WinEvent hooks and navigation
-            // state. Closing one frame leaves all remaining previews usable.
-            std::thread::scope(|scope| {
-                let (home, start) = (&home, &start);
-                // Let a sibling finish its initial common-control and shell icon
-                // setup before starting another UI thread. Never wait on its
-                // lifetime or indefinitely on a slow folder.
-                for &area in others {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    if std::thread::Builder::new()
-                        .name("shell-preview".into())
-                        .spawn_scoped(scope, move || run_frame(home, start, Some(area), Some(tx)))
-                        .is_ok()
-                    {
-                        let _ = rx.recv_timeout(std::time::Duration::from_millis(750));
-                    }
-                }
-                run_frame(home, start, Some(first), None);
-            });
+        if !areas.is_empty() && topology::run(&home, &start, areas) {
             return;
         }
     }
-    run_frame(&home, &start, None, None);
+    run_frame(&home, &start, None, None, None);
 }
 
 fn run_frame(
@@ -269,6 +252,7 @@ fn run_frame(
     start: &Path,
     area: Option<geometry::BoxPx>,
     mut ready: Option<std::sync::mpsc::Sender<()>>,
+    session: Option<topology::Session>,
 ) {
     unsafe {
         let scoped = area.is_some();
@@ -303,6 +287,9 @@ fn run_frame(
             0,
         );
         assert_ne!(frame, 0);
+        if let Some(control) = &session {
+            control.register(frame);
+        }
         // Keep the established control IDs for automation and keyboard handling.
         let mut toolbar = [0; 8];
         for (i, (id, label)) in [
@@ -409,6 +396,13 @@ fn run_frame(
         #[cfg(task_metrics)]
         let mut scans = 0isize;
         while IsWindow(frame) != 0 {
+            if session
+                .as_ref()
+                .is_some_and(|control| !control.apply(frame))
+            {
+                DestroyWindow(frame);
+                break;
+            }
             let mut loaded = None;
             let request = address_request.take();
             let action = match &request {
@@ -747,6 +741,12 @@ fn run_frame(
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            if h == frame && event == topology::RESCAN {
+                if let Some(control) = &session {
+                    control.changed();
+                }
+                continue;
+            }
             // F8 / Shift+F8 in the preview only. Keep conversion keys in both edits.
             if event == 0x100
                 && msg[2] == 0x77

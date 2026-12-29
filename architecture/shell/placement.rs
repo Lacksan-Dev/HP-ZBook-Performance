@@ -2,6 +2,39 @@
 // Re-enumerate on each command so detached monitors cannot be selected.
 use super::geometry::BoxPx;
 
+// Each prior slot can be reused once. Reserve all exact matches before
+// pairing resized or displaced work areas by their top-left coordinates.
+pub fn assign(old: &[BoxPx], next: &[BoxPx]) -> Vec<Option<usize>> {
+    let mut used = vec![false; old.len()];
+    let mut result = vec![None; next.len()];
+    for pass in 0..3 {
+        for (area, slot) in next.iter().zip(&mut result) {
+            if slot.is_some() {
+                continue;
+            }
+            let candidate = old
+                .iter()
+                .enumerate()
+                .filter(|(i, prior)| {
+                    !used[*i]
+                        && match pass {
+                            0 => *prior == area,
+                            1 => prior.x == area.x && prior.y == area.y,
+                            _ => true,
+                        }
+                })
+                .min_by_key(|(_, prior)| {
+                    u64::from(area.x.abs_diff(prior.x)) + u64::from(area.y.abs_diff(prior.y))
+                });
+            if let Some((i, _)) = candidate {
+                used[i] = true;
+                *slot = Some(i);
+            }
+        }
+    }
+    result
+}
+
 #[derive(Default)]
 pub struct Placements {
     slots: Vec<(BoxPx, Option<BoxPx>)>,
@@ -68,6 +101,34 @@ mod tests {
         w: 976,
         h: 712,
     };
+
+    #[test]
+    fn insertion_removal_and_reconnect_keep_surviving_slots() {
+        assert_eq!(assign(&[MAIN], &[LEFT, MAIN]), [None, Some(0)]);
+        assert_eq!(
+            assign(&[LEFT, MAIN, SMALL], &[MAIN, SMALL]),
+            [Some(1), Some(2)]
+        );
+        assert_eq!(
+            assign(&[MAIN, SMALL], &[LEFT, MAIN, SMALL]),
+            [None, Some(0), Some(1)]
+        );
+    }
+
+    #[test]
+    fn resize_reserves_same_origin_before_matching_displaced_frames() {
+        let resized = BoxPx { w: 1600, ..MAIN };
+        let shifted = BoxPx { x: -10, ..LEFT };
+        assert_eq!(
+            assign(&[LEFT, MAIN], &[shifted, resized]),
+            [Some(0), Some(1)]
+        );
+        assert_eq!(
+            assign(&[MAIN], &[LEFT, resized, SMALL]),
+            [None, Some(0), None]
+        );
+        assert_eq!(assign(&[LEFT, SMALL], &[shifted]), [Some(0)]);
+    }
 
     #[test]
     fn cycle_wraps_in_both_directions_and_remembers_resizes() {

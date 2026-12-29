@@ -168,8 +168,58 @@ try {
     Await-State 'minimized task' {[Scope]::IsIconic($form.Handle) -and [Scope]::Matched($pair,0)}
     Send-To ([Scope]::GetDlgItem($pair[0],20)) 256 13
     Await-State 'local task restore' {![Scope]::IsIconic($form.Handle)}
+    # Keep a live global selection on the surviving frame. Probe-only messages
+    # adjust enumeration within this process and dispatch WM_DISPLAYCHANGE.
+    $owner=$apps['local-events'].Id
+    $stable=$pair[0]
+    Send-To ([Scope]::GetDlgItem($stable,24)) 256 13
+    $saved=[Scope]::GetDlgItem($stable,9)
+    Await-State 'surviving list' {
+        [Scope]::IsWindowVisible($saved) -and [Scope]::List($saved,0x18b,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 1
+    }
+    $null=[Scope]::List($saved,0x186,[intptr]::Zero,[intptr]::Zero)
+    Send-To $stable 0x807d 0
+    [Threading.Thread]::Sleep(350)
+    if([Scope]::Frames($owner).Length -ne 2){throw 'Empty enumeration removed previews'}
+    foreach($trial in 0..10){
+        foreach($expected in 1,2){
+            $op=if($expected -eq 1){'disconnect'}else{'reconnect'}
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            $status='failed'
+            try {
+                Send-To $stable 0x807d $expected
+                Send-To $stable 0x807d $expected
+                Await-State "$op $trial" {
+                    $live=[Scope]::Frames($owner)
+                    if($live.Length -ne $expected -or $live[0] -ne $stable){return $false}
+                    if($expected -eq 1){return $true}
+                    [Scope]::IsWindowVisible([Scope]::GetDlgItem($live[1],14)) -and [Scope]::Matched($live,1)
+                }
+                $timer.Stop()
+                if([Scope]::GetDlgItem($stable,9) -ne $saved -or ![Scope]::IsWindowVisible($saved) -or
+                   [Scope]::List($saved,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0){
+                    throw 'Surviving selection changed'
+                }
+                $status='ok'
+            } finally {
+                $rows.Add([pscustomobject]@{variant=$op;trial=$trial;side=1;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+            }
+        }
+    }
+    foreach($op in 'disconnect','reconnect'){
+        $a=@($rows|Where-Object {$_.variant -eq $op -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 10){throw 'Missing topology samples'}
+        Write-Host "TOPOLOGY simulated $op n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    }
+    $pair=[Scope]::Frames($owner)
+    Send-To ([Scope]::GetDlgItem($pair[1],24)) 256 13
+    Await-State 'reconnected global list' {[Scope]::IsWindowVisible([Scope]::GetDlgItem($pair[1],9))}
     Send-To $pair[0] 16 0
     Await-State 'independent close' {[Scope]::Frames($apps['local-events'].Id).Length -eq 1}
+    Send-To $pair[1] 0x807d 2
+    [Threading.Thread]::Sleep(350)
+    if([Scope]::Frames($owner).Length -ne 1){throw 'Manually closed preview reopened'}
+    Write-Host 'TOPOLOGY PASS empty scan, duplicate events, surviving selection, local tasks and manual close'
     Send-To ([Scope]::GetDlgItem($pair[1],1)) 256 13
     Await-State 'surviving desktop' {[Scope]::IsWindowVisible([Scope]::GetDlgItem($pair[1],14))}
     Write-Host 'SCOPE PASS local slots, independent views, global selection, restore and sibling close'

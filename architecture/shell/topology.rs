@@ -1,0 +1,164 @@
+// The supervisor owns logical slots. Only the UI thread may move or destroy its
+// window. WM_NULL wakes an idle pump, while the private channel carries intent.
+use super::{
+    display, geometry::BoxPx, placement, run_frame, GetWindowThreadProcessId, PostMessageW, H,
+};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicIsize, Ordering},
+        mpsc, Arc,
+    },
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
+};
+
+pub const RESCAN: u32 = 0x8000 + 48;
+enum Event {
+    Change,
+    Exit(ThreadId),
+}
+
+pub struct Session {
+    events: mpsc::Sender<Event>,
+    hwnd: Arc<AtomicIsize>,
+    updates: mpsc::Receiver<BoxPx>,
+}
+impl Session {
+    pub fn register(&self, frame: H) {
+        self.hwnd.store(frame, Ordering::Release);
+    }
+    pub fn changed(&self) {
+        let _ = self.events.send(Event::Change);
+    }
+    pub unsafe fn apply(&self, frame: H) -> bool {
+        let mut target = None;
+        loop {
+            match self.updates.try_recv() {
+                Ok(area) => target = Some(area),
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if let Some(area) = target {
+            display::refit(frame, Some(area));
+        }
+        true
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.hwnd.store(0, Ordering::Release);
+        let _ = self.events.send(Event::Exit(thread::current().id()));
+    }
+}
+
+struct Worker {
+    id: ThreadId,
+    hwnd: Arc<AtomicIsize>,
+    updates: Option<mpsc::Sender<BoxPx>>,
+}
+impl Worker {
+    fn wake(&self) {
+        let frame = self.hwnd.load(Ordering::Acquire);
+        let mut pid = 0;
+        unsafe {
+            if frame != 0
+                && GetWindowThreadProcessId(frame, &mut pid) != 0
+                && pid == std::process::id()
+            {
+                PostMessageW(frame, 0, 0, 0);
+            }
+        }
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Disconnect before waking. Even a frame still starting up will observe it.
+        self.updates.take();
+        self.wake();
+    }
+}
+
+pub fn run(home: &Path, start: &Path, mut areas: Vec<BoxPx>) -> bool {
+    thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let launch = |area| {
+            let (ready, wait) = mpsc::channel();
+            let (updates, inbox) = mpsc::channel();
+            let hwnd = Arc::new(AtomicIsize::new(0));
+            let session = Session {
+                events: tx.clone(),
+                hwnd: hwnd.clone(),
+                updates: inbox,
+            };
+            let handle = thread::Builder::new()
+                .name("shell-preview".into())
+                .spawn_scoped(scope, move || {
+                    run_frame(home, start, Some(area), Some(ready), Some(session))
+                })
+                .ok()?;
+            // Stagger common-control and icon initialization with a bounded wait.
+            let _ = wait.recv_timeout(Duration::from_millis(750));
+            Some(Worker {
+                id: handle.thread().id(),
+                hwnd,
+                updates: Some(updates),
+            })
+        };
+        // Vacant slots preserve manual closes across repeated notifications.
+        let mut slots: Vec<_> = areas.iter().copied().map(launch).collect();
+        if slots.iter().all(Option::is_none) {
+            return false;
+        }
+        let mut deadline = None;
+        while slots.iter().any(Option::is_some) {
+            let event = match deadline {
+                None => rx.recv().ok(),
+                Some(end) if Instant::now() >= end => None,
+                Some(end) => rx
+                    .recv_timeout(end.saturating_duration_since(Instant::now()))
+                    .ok(),
+            };
+            match event {
+                Some(Event::Exit(id)) => {
+                    for slot in &mut slots {
+                        if slot.as_ref().is_some_and(|worker| worker.id == id) {
+                            *slot = None;
+                        }
+                    }
+                }
+                Some(Event::Change) => {
+                    deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+                }
+                None => {
+                    deadline = None;
+                    let next = unsafe { display::areas() };
+                    if next.is_empty() || next == areas {
+                        continue;
+                    }
+                    let mapping = placement::assign(&areas, &next);
+                    slots = next
+                        .iter()
+                        .zip(mapping)
+                        .map(|(&area, previous)| {
+                            let Some(i) = previous else {
+                                return launch(area);
+                            };
+                            let worker = slots[i].take()?;
+                            if area != areas[i] {
+                                if let Some(sender) = &worker.updates {
+                                    let _ = sender.send(area);
+                                    worker.wake();
+                                }
+                            }
+                            Some(worker)
+                        })
+                        .collect();
+                    areas = next;
+                }
+            }
+        }
+        true
+    })
+}
