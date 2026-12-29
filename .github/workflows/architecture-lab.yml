@@ -89,6 +89,7 @@ jobs:
             architecture/shell/navigation.csv
             architecture/shell/startup.csv
             architecture/shell/grid.csv
+            architecture/shell/monitor.csv
             architecture/shell/address.csv
             architecture/shell/folder-updates.csv
             architecture/shell/search.csv

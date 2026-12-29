@@ -16,6 +16,7 @@ use std::{
 };
 mod navigation;
 use navigation::{Action, History};
+mod placement;
 mod program_watch;
 mod programs;
 mod search_ui;
@@ -672,6 +673,18 @@ fn main() {
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            // F8 / Shift+F8 in the preview only. Keep conversion keys in both edits.
+            if event == 0x100
+                && msg[2] == 0x77
+                && h != edit
+                && h != address
+                && GetKeyState(0x11) >= 0
+            {
+                if msg[3] & (1 << 30) == 0 {
+                    display.cycle(frame, GetKeyState(0x10) < 0);
+                }
+                continue;
+            }
             if h == frame && event == display::CHANGED {
                 display.apply(frame, &mut view, None);
                 continue;

@@ -21,6 +21,50 @@ public static class Nav {
  [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int width,int height,uint flags);
+ [StructLayout(LayoutKind.Sequential)] struct MonitorInfo {
+  public int size;
+  public Rect bounds,work;
+  public uint flags;
+ }
+ [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr frame,uint flags);
+ [DllImport("user32.dll",EntryPoint="GetMonitorInfoW")] static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+ [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+ [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW")] static extern IntPtr SendTimeout(IntPtr frame,int msg,IntPtr w,IntPtr l,uint flags,uint timeout,out IntPtr result);
+ [DllImport("user32.dll")] static extern bool IsIconic(IntPtr frame);
+ [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr frame,int cmd);
+ public static int Screens(){return GetSystemMetrics(80);}
+ static Rect Work(IntPtr frame){
+  MonitorInfo info=new MonitorInfo();
+  info.size=Marshal.SizeOf(typeof(MonitorInfo));
+  if(!GetMonitorInfo(MonitorFromWindow(frame,2),ref info))throw new Exception("Missing monitor");
+  return info.work;
+ }
+ public static bool Inside(IntPtr frame){
+  Rect r,area=Work(frame);
+  return !IsIconic(frame) && GetWindowRect(frame,out r) && r.left>=area.left && r.top>=area.top &&
+    r.right<=area.right && r.bottom<=area.bottom;
+ }
+ public static void Displace(IntPtr frame){
+  // Only this fixture frame moves. Leave every physical display as found.
+  int edge=GetSystemMetrics(76)+GetSystemMetrics(78);
+  if(!SetWindowPos(frame,IntPtr.Zero,edge+64,32,700,420,0x14) || Inside(frame))
+   throw new Exception("Off-screen precondition failed");
+ }
+ public static double Recover(IntPtr frame,bool display){
+  IntPtr result;
+  var watch=System.Diagnostics.Stopwatch.StartNew();
+  IntPtr sent=SendTimeout(frame,display?0x7e:0x1a,new IntPtr(display?32:47),IntPtr.Zero,2,3000,out result);
+  watch.Stop();
+  if(sent==IntPtr.Zero)throw new Exception("Monitor notification timeout");
+  return watch.Elapsed.TotalMilliseconds;
+ }
+ public static void MinimizedChange(IntPtr frame){
+  ShowWindow(frame,6);
+  if(!IsIconic(frame))throw new Exception("Minimize failed");
+  Recover(frame,true);
+  if(!IsIconic(frame))throw new Exception("Display event activated minimized shell");
+  ShowWindow(frame,9);
+ }
  static Rect Bounds(IntPtr frame,int id) {
   Rect r;
   IntPtr h=GetDlgItem(frame,id);
@@ -61,6 +105,7 @@ public static class Nav {
 $apps=@{}
 $frames=@{}
 $lists=@{}
+$monitorRows=[Collections.Generic.List[object]]::new()
 $gridRows=[Collections.Generic.List[object]]::new()
 $startup=[Collections.Generic.List[object]]::new()
 $direct=[Collections.Generic.List[object]]::new()
@@ -582,6 +627,50 @@ function Test-MergedDesktop($personal,$public,$target) {
         Write-Host 'MERGED PASS missing root recovery, interleaved selection, public folder and Back, personal precedence, public activation, stale selection cleared'
     }finally{Close-Host $app}
 }
+function Test-MonitorRecovery($frame,$grid){
+    $screens=[Nav]::Screens()
+    if($screens -lt 1){throw 'Missing monitor for recovery probe'}
+    $timer=[Diagnostics.Stopwatch]::new()
+    foreach($round in 0..10){
+        $order=if($round%2){'Display','WorkArea'}else{'WorkArea','Display'}
+        foreach($signal in $order){
+            $status='failed'
+            $ms=$null
+            try{
+                [Nav]::Displace($frame)
+                $ms=[Nav]::Recover($frame,($signal -eq 'Display'))
+                if(![Nav]::Inside($frame)){throw "$signal left frame outside work area"}
+                Wait-Selection $grid 127
+                if([Nav]::RowName($grid,128) -cne 'zzzFolder'){throw 'Recovery lost selected item'}
+                $status='ok'
+            }finally{
+                $monitorRows.Add([pscustomobject]@{signal=$signal;trial=$round;monitors=$screens;ms=$ms;status=$status})
+            }
+        }
+    }
+    foreach($signal in 'Display','WorkArea'){
+        $a=@($monitorRows|Where-Object {$_.trial -gt 0 -and $_.signal -eq $signal -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 10){throw 'Incomplete monitor samples'}
+        Write-Host "RECOVERY simulated=$signal n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    }
+    [Nav]::Displace($frame)
+    Send-Key $grid 0x77
+    $timer.Restart()
+    while(![Nav]::Inside($frame)){
+        if($timer.ElapsedMilliseconds -gt 5000){throw 'F8 failed to reach a work area'}
+        [Threading.Thread]::Sleep(5)
+    }
+    [Nav]::Displace($frame)
+    [Nav]::MinimizedChange($frame)
+    $timer.Restart()
+    while(![Nav]::Inside($frame)){
+        if($timer.ElapsedMilliseconds -gt 5000){throw 'Deferred monitor recovery failed'}
+        [Threading.Thread]::Sleep(5)
+    }
+    Wait-Selection $grid 127
+    $null=[Nav]::CheckGrid($frame)
+    Write-Host "MONITOR PASS displays=$screens off-screen recovery, F8, minimize and restore, grid selection"
+}
 function Test-Display($folder) {
     # Keep injected DPI values out of desktop.exe and measured trials.
     $app=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('"'+$folder+'" --desktop') -PassThru
@@ -621,6 +710,7 @@ function Test-Display($folder) {
             if([Nav]::RowName($grid,128) -cne 'zzzFolder'){throw 'DPI changed accessible identity'}
             Write-Host "LAYOUT simulated_dpi=$dpi icon_px=$expected cell_px=$x,$y"
         }
+        Test-MonitorRecovery $frame $grid
         Send-Key $grid 13
         Await-View Rust (Join-Path $folder 'zzzFolder') 0
         Send-Key $lists.Rust 37 $true
@@ -905,6 +995,7 @@ try{
     $rows.Add([pscustomobject]@{operation=$operation;variant=$variant;trial=$trial;ms=$null;status='failed'})
     throw
 }finally{
+    $monitorRows|Export-Csv "$PSScriptRoot/monitor.csv" -NoTypeInformation
     $gridRows|Export-Csv "$PSScriptRoot/grid.csv" -NoTypeInformation
     $startup|Export-Csv "$PSScriptRoot/startup.csv" -NoTypeInformation
     $direct|Export-Csv "$PSScriptRoot/address.csv" -NoTypeInformation

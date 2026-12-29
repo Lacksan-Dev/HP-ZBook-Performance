@@ -10,6 +10,14 @@ The Windows 10 version 1607+ preview requests per-monitor DPI awareness for the 
 
 The Windows navigation test resizes a disposable probe and checks control bounds, keyboard selection and activation. Synthetic DPI inputs at 96, 120, 144 and 192 exercise the layout, font and image path. Only the probe accepts those inputs. These checks are separate from the timed grid trials. Physical mixed-DPI monitor transitions, display removal, icon sharpness and text clipping still need interactive verification.
 
+## Monitor placement and recovery
+
+With focus on the grid, list or toolbar in a restored window, press F8 to move to the next monitor or Shift+F8 to move back. The shortcut stays local to the preview and leaves address and search input alone. Work areas are ordered by left edge, then top edge. On a single display both commands bring the frame into bounds. When cycling, the preview remembers its last rectangle per work area in memory. A changed set of rectangles resets the saved positions on the next cycle. Each monitor still shares one shell window.
+
+Windows display-change and work-area notifications fit the restored frame to the nearest usable work area. This can bring a spanning window onto one screen. A minimized or maximized frame waits until restoration. Closing the preview discards the placement state.
+
+On a disposable Windows runner, the test moves only its own probe off screen and sends simulated WM_DISPLAYCHANGE and SPI_SETWORKAREA notifications directly to it. `monitor.csv` records the synchronous message round trip through the window procedure. Verification of bounds and selection follows each sample. Trial zero warms up both cases. Ten trials alternate order and report the median and nearest-rank p95. These timings exclude physical disconnection, OS detection, painting and Explorer. Synthetic multi-monitor geometry tests cover negative coordinates, wraparound, resizing, duplicates and stale snapshots.
+
 ## Desktop icon preview
 
 Use `desktop.exe "C:\Lab\Fixture" --desktop` to designate a test folder as this window's Desktop for one process. This leaves Windows folder mappings and the running shell untouched. The native list view uses large system images for folders, shortcuts, executables and other files. It avoids loading individual target icons. Arrow keys, Home, End, Enter, double-click, Back and live changes share the folder navigation model. The worker supplies directory hints. At 513 entries or on image/control failure the regular file view takes over. The grid returns at 512 entries. Virtual objects, drag placement and separate desktop surfaces per monitor remain open.

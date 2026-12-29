@@ -2,6 +2,7 @@
 // modal sizing loop. Font and icon ownership stays in the outer message loop.
 use super::{
     geometry::{px, BoxPx, Layout},
+    placement::Placements,
     virtual_list::View,
     wide, IsIconic, IsWindowVisible, PostMessageW, SendMessageW, H,
 };
@@ -21,6 +22,14 @@ extern "system" {
     fn GetClientRect(h: H, r: *mut i32) -> i32;
     fn GetWindowRect(h: H, r: *mut i32) -> i32;
     fn SetWindowPos(h: H, after: H, x: i32, y: i32, w: i32, height: i32, flags: u32) -> i32;
+    fn IsZoomed(h: H) -> i32;
+    fn EnumDisplayMonitors(
+        dc: H,
+        clip: *const i32,
+        cb: extern "system" fn(H, H, *const i32, H) -> i32,
+        data: H,
+    ) -> i32;
+    fn MonitorFromWindow(h: H, flags: u32) -> H;
     fn MonitorFromRect(r: *const i32, flags: u32) -> H;
     fn GetMonitorInfoW(monitor: H, info: *mut i32) -> i32;
 }
@@ -57,27 +66,70 @@ unsafe fn place(h: H, b: BoxPx) {
         SetWindowPos(h, 0, b.x, b.y, b.w, b.h, 0x14);
     } // no activation or z-order change
 }
-unsafe fn fit(frame: H, rect: [i32; 4]) {
-    let monitor = MonitorFromRect(rect.as_ptr(), 2);
-    let mut info = [0i32; 10];
+fn box_px(r: [i32; 4]) -> Option<BoxPx> {
+    let w = r[2].checked_sub(r[0])?;
+    let h = r[3].checked_sub(r[1])?;
+    (w > 0 && h > 0).then_some(BoxPx {
+        x: r[0],
+        y: r[1],
+        w,
+        h,
+    })
+}
+
+unsafe fn work_area(monitor: H) -> Option<BoxPx> {
+    let mut info = [0i32; 10]; // MONITORINFO
     info[0] = 40;
-    if GetMonitorInfoW(monitor, info.as_mut_ptr()) == 0 {
+    if monitor == 0 || GetMonitorInfoW(monitor, info.as_mut_ptr()) == 0 {
+        return None;
+    }
+    box_px([info[5], info[6], info[7], info[8]])
+}
+
+unsafe fn fit(frame: H, rect: [i32; 4]) {
+    if let (Some(bounds), Some(work)) = (box_px(rect), work_area(MonitorFromRect(rect.as_ptr(), 2)))
+    {
+        place(frame, bounds.fit(work));
+    }
+}
+
+extern "system" fn collect(monitor: H, _dc: H, _rect: *const i32, data: H) -> i32 {
+    // EnumDisplayMonitors is synchronous. Abort rather than using a partial set.
+    unsafe {
+        let Some(area) = work_area(monitor) else {
+            return 0;
+        };
+        (*(data as *mut Vec<BoxPx>)).push(area);
+        1
+    }
+}
+
+thread_local! {
+    // The preview has a single top-level window on this UI thread.
+    static ON_RESTORE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+const RECHECK: u32 = 0x8000 + 47;
+
+unsafe fn recover(frame: H) {
+    // Leave Windows in charge of minimized or maximized bounds. Recheck the
+    // normal rectangle only after Windows has finished restoring the frame.
+    if IsIconic(frame) != 0 || IsZoomed(frame) != 0 {
+        ON_RESTORE.with(|pending| pending.set(true));
         return;
     }
-    let work = BoxPx {
-        x: info[5],
-        y: info[6],
-        w: info[7] - info[5],
-        h: info[8] - info[6],
+    let mut rect = [0; 4];
+    if GetWindowRect(frame, rect.as_mut_ptr()) == 0 {
+        return;
+    }
+    let Some(bounds) = box_px(rect) else {
+        return;
     };
-    let proposed = BoxPx {
-        x: rect[0],
-        y: rect[1],
-        w: rect[2] - rect[0],
-        h: rect[3] - rect[1],
+    let Some(work) = work_area(MonitorFromRect(rect.as_ptr(), 2)) else {
+        return;
     };
-    if work.w > 0 && work.h > 0 && proposed.w > 0 && proposed.h > 0 {
-        place(frame, proposed.fit(work));
+    let target = bounds.fit(work);
+    if target != bounds {
+        place(frame, target);
     }
 }
 unsafe fn arrange(frame: H, dpi: u32) {
@@ -123,10 +175,18 @@ unsafe fn arrange(frame: H, dpi: u32) {
 extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize) -> H {
     unsafe {
         match m {
+            // Only react to display topology and work-area notifications.
+            // Never store or dereference WM_SETTINGCHANGE's optional string.
+            0x007e | RECHECK => recover(frame),
+            0x001a if w == 0x002f => recover(frame),
             0x02e0 if l != 0 => {
                 // WM_DPICHANGED: copy the suggested RECT synchronously.
-                let rect = *(l as *const [i32; 4]);
-                fit(frame, rect);
+                if IsIconic(frame) != 0 || IsZoomed(frame) != 0 {
+                    ON_RESTORE.with(|pending| pending.set(true));
+                } else {
+                    let rect = *(l as *const [i32; 4]);
+                    fit(frame, rect);
+                }
                 PostMessageW(frame, CHANGED, 0, 0);
                 return 0;
             }
@@ -136,9 +196,19 @@ extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize)
                 let dpi = GetDpiForWindow(frame);
                 limits[6] = px(620, dpi);
                 limits[7] = px(360, dpi);
+                // A high scaling factor must still allow the frame to fit.
+                if let Some(area) = work_area(MonitorFromWindow(frame, 2)) {
+                    limits[6] = limits[6].min(area.w);
+                    limits[7] = limits[7].min(area.h);
+                }
                 return result;
             }
-            5 if w != 1 => arrange(frame, GetDpiForWindow(frame)),
+            5 if w != 1 => {
+                arrange(frame, GetDpiForWindow(frame));
+                if w == 0 && ON_RESTORE.with(|pending| pending.replace(false)) {
+                    PostMessageW(frame, RECHECK, 0, 0);
+                }
+            }
             0x82 => {
                 RemoveWindowSubclass(frame, notify, id);
             }
@@ -148,6 +218,7 @@ extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize)
     }
 }
 pub struct Display {
+    placements: Placements,
     font: H,
     pub dpi: u32,
 }
@@ -161,7 +232,35 @@ impl Display {
             fit(frame, r);
         }
         assert_ne!(SetWindowSubclass(frame, notify, 4, 0), 0);
-        Self { font: 0, dpi }
+        Self {
+            placements: Placements::default(),
+            font: 0,
+            dpi,
+        }
+    }
+    pub unsafe fn cycle(&mut self, frame: H, reverse: bool) {
+        if IsIconic(frame) != 0 || IsZoomed(frame) != 0 {
+            return;
+        }
+        let mut rect = [0; 4];
+        if GetWindowRect(frame, rect.as_mut_ptr()) == 0 {
+            return;
+        }
+        let Some(bounds) = box_px(rect) else {
+            return;
+        };
+        let Some(current) = work_area(MonitorFromRect(rect.as_ptr(), 2)) else {
+            return;
+        };
+        let mut work = Vec::<BoxPx>::new();
+        if EnumDisplayMonitors(0, std::ptr::null(), collect, &mut work as *mut _ as H) == 0 {
+            return;
+        }
+        if let Some(target) = self.placements.cycle(bounds, current, work, reverse) {
+            if target != bounds {
+                place(frame, target);
+            }
+        }
     }
     pub unsafe fn apply(&mut self, frame: H, view: &mut View, requested: Option<u32>) {
         let dpi = requested
