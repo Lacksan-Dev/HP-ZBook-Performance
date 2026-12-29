@@ -2,7 +2,7 @@
 // modal sizing loop. Font and icon ownership stays in the outer message loop.
 use super::{
     geometry::{px, BoxPx, Layout},
-    placement::Placements,
+    placement::{self, MonitorId, Placements, Screen},
     virtual_list::View,
     wide, IsIconic, IsWindowVisible, PostMessageW, SendMessageW, H,
 };
@@ -31,6 +31,8 @@ extern "system" {
     ) -> i32;
     fn MonitorFromWindow(h: H, flags: u32) -> H;
     fn MonitorFromRect(r: *const i32, flags: u32) -> H;
+    fn EnumDisplayDevicesW(adapter: *const u16, index: u32, device: *mut Device, flags: u32)
+        -> i32;
     fn GetMonitorInfoW(monitor: H, info: *mut i32) -> i32;
 }
 #[link(name = "gdi32")]
@@ -93,49 +95,142 @@ unsafe fn fit(frame: H, rect: [i32; 4]) {
     }
 }
 
+// MONITORINFOEXW and DISPLAY_DEVICEW. Query identifiers only for the
+// per-monitor supervisor, outside every frame's message pump.
+#[repr(C)]
+struct MonitorInfo {
+    base: [i32; 10],
+    adapter: [u16; 32],
+}
+#[repr(C)]
+struct Device {
+    size: u32,
+    name: [u16; 32],
+    description: [u16; 128],
+    flags: u32,
+    interface: MonitorId,
+    registry_key: [u16; 128],
+}
+const _: () = assert!(std::mem::size_of::<MonitorInfo>() == 104);
+const _: () = assert!(std::mem::size_of::<Device>() == 840);
+
+unsafe fn monitor_id(adapter: &[u16; 32]) -> Option<MonitorId> {
+    if adapter[0] == 0 || !adapter.contains(&0) {
+        return None;
+    }
+    let mut found = None;
+    for index in 0..32 {
+        let mut device: Device = std::mem::zeroed();
+        device.size = std::mem::size_of::<Device>() as u32;
+        // EDD_GET_DEVICE_INTERFACE_NAME. Ignore inactive monitor records.
+        if EnumDisplayDevicesW(adapter.as_ptr(), index, &mut device, 1) == 0 {
+            return found;
+        }
+        if device.flags & 1 == 0 {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let end = device.interface.iter().position(|&c| c == 0)?;
+        if end == 0 {
+            return None;
+        }
+        device.interface[end..].fill(0);
+        found = Some(device.interface);
+    }
+    None
+}
+
+type Output = (BoxPx, [u16; 32]);
 extern "system" fn collect(monitor: H, _dc: H, _rect: *const i32, data: H) -> i32 {
-    // EnumDisplayMonitors is synchronous. Abort rather than using a partial set.
     unsafe {
-        let Some(area) = work_area(monitor) else {
+        let mut info = MonitorInfo {
+            base: [0; 10],
+            adapter: [0; 32],
+        };
+        info.base[0] = std::mem::size_of::<MonitorInfo>() as i32;
+        if GetMonitorInfoW(monitor, std::ptr::addr_of_mut!(info).cast()) == 0 {
+            return 0;
+        }
+        let r = info.base;
+        let Some(work) = box_px([r[5], r[6], r[7], r[8]]) else {
             return 0;
         };
-        (*(data as *mut Vec<BoxPx>)).push(area);
+        (*(data as *mut Vec<Output>)).push((work, info.adapter));
         1
     }
 }
 
-#[cfg(scope_probe)]
-static DISPLAY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
-
-// Enumerate on startup, topology notifications and cycle commands. No monitor names
-// or handles are persisted. Invalid enumeration leaves the single-window path.
-pub unsafe fn areas() -> Vec<BoxPx> {
-    let mut work = Vec::<BoxPx>::new();
+unsafe fn outputs() -> Vec<Output> {
+    let mut work = Vec::<Output>::new();
     if EnumDisplayMonitors(0, std::ptr::null(), collect, &mut work as *mut _ as H) == 0 {
         return Vec::new();
     }
-    work.sort_unstable_by_key(|a| (a.x, a.y, a.w, a.h));
-    work.dedup();
+    work
+}
+
+#[cfg(scope_probe)]
+static LAYOUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+#[cfg(scope_probe)]
+static IDENTIFIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub unsafe fn screens() -> Vec<Screen> {
+    let native = placement::normalize(
+        outputs()
+            .into_iter()
+            .map(|(work, adapter)| Screen {
+                work,
+                id: monitor_id(&adapter),
+            })
+            .collect(),
+    );
     #[cfg(scope_probe)]
-    if !work.is_empty() {
-        // Two overlapping preview frames on the single hosted runner display.
-        work = vec![
-            BoxPx {
+    if !native.is_empty() {
+        use std::sync::atomic::Ordering;
+        IDENTIFIED.store(
+            native.iter().filter(|s| s.id.is_some()).count(),
+            Ordering::Release,
+        );
+        let layout = LAYOUT.load(Ordering::Acquire);
+        let mut left = Screen {
+            work: BoxPx {
                 x: 10,
                 y: 10,
                 w: 700,
                 h: 460,
             },
-            BoxPx {
+            id: Some([1; 128]),
+        };
+        let mut right = Screen {
+            work: BoxPx {
                 x: 350,
                 y: 60,
                 w: 700,
                 h: 460,
             },
-        ];
-        work.truncate(DISPLAY_COUNT.load(std::sync::atomic::Ordering::Acquire));
+            id: Some([2; 128]),
+        };
+        match layout {
+            0 => return Vec::new(),
+            1 => return vec![left],
+            4 => std::mem::swap(&mut left.id, &mut right.id),
+            3 | 5 => {
+                if layout == 5 {
+                    right.id = Some([3; 128]);
+                }
+                right.work = BoxPx {
+                    x: 425,
+                    y: 85,
+                    w: 640,
+                    h: 400,
+                };
+            }
+            _ => {}
+        }
+        return placement::normalize(vec![left, right]);
     }
-    work
+    native
 }
 
 pub fn monitor(hwnd: H) -> H {
@@ -240,8 +335,8 @@ extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize)
             // Only react to display topology and work-area notifications.
             // Never store or dereference WM_SETTINGCHANGE's optional string.
             #[cfg(scope_probe)]
-            0x807d if w <= 2 => {
-                DISPLAY_COUNT.store(w, std::sync::atomic::Ordering::Release);
+            0x807d if w <= 5 => {
+                LAYOUT.store(w, std::sync::atomic::Ordering::Release);
                 PostMessageW(frame, 0x007e, 0, 0);
                 return 0;
             }
@@ -315,6 +410,19 @@ impl Display {
                 fit(frame, r);
             }
         }
+        #[cfg(scope_probe)]
+        {
+            #[link(name = "user32")]
+            extern "system" {
+                fn SetPropW(h: H, key: *const u16, value: H) -> i32;
+            }
+            // Expose only the count to the disposable test observer.
+            SetPropW(
+                frame,
+                wide("Lacksan.Test.Identified").as_ptr(),
+                IDENTIFIED.load(std::sync::atomic::Ordering::Acquire) as H,
+            );
+        }
         assert_ne!(SetWindowSubclass(frame, notify, 4, 0), 0);
         Self {
             placements: Placements::default(),
@@ -336,7 +444,8 @@ impl Display {
         let Some(current) = work_area(MonitorFromRect(rect.as_ptr(), 2)) else {
             return;
         };
-        if let Some(target) = self.placements.cycle(bounds, current, areas(), reverse) {
+        let work = outputs().into_iter().map(|(area, _)| area).collect();
+        if let Some(target) = self.placements.cycle(bounds, current, work, reverse) {
             if target != bounds {
                 place(frame, target);
             }

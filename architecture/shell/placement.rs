@@ -1,30 +1,74 @@
-// A work rectangle identifies a layout slot, without storing device names.
-// Re-enumerate on each command so detached monitors cannot be selected.
 use super::geometry::BoxPx;
 
-// Each prior slot can be reused once. Reserve all exact matches before
-// pairing resized or displaced work areas by their top-left coordinates.
-pub fn assign(old: &[BoxPx], next: &[BoxPx]) -> Vec<Option<usize>> {
+// The interface path is process-local. Keep it out of diagnostics and files.
+pub type MonitorId = [u16; 128];
+#[derive(Clone, Copy, PartialEq)]
+pub struct Screen {
+    pub work: BoxPx,
+    pub id: Option<MonitorId>,
+}
+
+impl Screen {
+    pub fn same_slot(&self, other: &Self) -> bool {
+        match (&self.id, &other.id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.work == other.work,
+            _ => false,
+        }
+    }
+}
+
+// Mirrored rectangles and repeated interface names cannot identify a single
+// monitor. Remove ambiguity before matching or caching any history.
+pub fn normalize(mut screens: Vec<Screen>) -> Vec<Screen> {
+    screens.sort_unstable_by_key(|s| (s.work.x, s.work.y, s.work.w, s.work.h));
+    let ids: Vec<_> = screens.iter().filter_map(|s| s.id).collect();
+    for screen in &mut screens {
+        if let Some(id) = screen.id {
+            if ids.iter().filter(|other| **other == id).count() > 1 {
+                screen.id = None;
+            }
+        }
+    }
+    screens.dedup_by(|a, b| {
+        if a.work == b.work {
+            b.id = None;
+            true
+        } else {
+            false
+        }
+    });
+    screens
+}
+
+// A known monitor keeps its own frame through an origin or resolution change.
+// Only anonymous live slots may fall back to nearby geometry.
+pub fn assign(old: &[Screen], next: &[Screen]) -> Vec<Option<usize>> {
     let mut used = vec![false; old.len()];
     let mut result = vec![None; next.len()];
     for pass in 0..3 {
-        for (area, slot) in next.iter().zip(&mut result) {
+        for (screen, slot) in next.iter().zip(&mut result) {
             if slot.is_some() {
                 continue;
             }
+            let area = screen.work;
             let candidate = old
                 .iter()
                 .enumerate()
                 .filter(|(i, prior)| {
-                    !used[*i]
-                        && match pass {
-                            0 => *prior == area,
-                            1 => prior.x == area.x && prior.y == area.y,
-                            _ => true,
-                        }
+                    if used[*i] {
+                        return false;
+                    }
+                    if pass == 0 {
+                        return prior.same_slot(screen);
+                    }
+                    prior.id.is_none()
+                        && screen.id.is_none()
+                        && (pass == 2 || (prior.work.x == area.x && prior.work.y == area.y))
                 })
                 .min_by_key(|(_, prior)| {
-                    u64::from(area.x.abs_diff(prior.x)) + u64::from(area.y.abs_diff(prior.y))
+                    u64::from(area.x.abs_diff(prior.work.x))
+                        + u64::from(area.y.abs_diff(prior.work.y))
                 });
             if let Some((i, _)) = candidate {
                 used[i] = true;
@@ -102,15 +146,59 @@ mod tests {
         h: 712,
     };
 
+    fn panel(work: BoxPx, id: u16) -> Screen {
+        Screen {
+            work,
+            id: Some([id; 128]),
+        }
+    }
+
+    fn anonymous(old: &[BoxPx], next: &[BoxPx]) -> Vec<Option<usize>> {
+        let convert = |v: &[BoxPx]| {
+            v.iter()
+                .map(|&work| Screen { work, id: None })
+                .collect::<Vec<_>>()
+        };
+        assign(&convert(old), &convert(next))
+    }
+
+    #[test]
+    fn known_panels_follow_swaps_and_changed_bounds() {
+        let original = [panel(LEFT, 1), panel(MAIN, 2)];
+        assert_eq!(
+            assign(&original, &[panel(LEFT, 2), panel(MAIN, 1)]),
+            [Some(1), Some(0)]
+        );
+        assert_eq!(assign(&original, &[panel(SMALL, 2)]), [Some(1)]);
+        assert_eq!(
+            assign(&original, &[panel(LEFT, 3), panel(MAIN, 1)]),
+            [None, Some(0)]
+        );
+    }
+
+    #[test]
+    fn ambiguous_screens_cannot_claim_a_known_slot() {
+        let mirrors = normalize(vec![
+            panel(LEFT, 1),
+            panel(LEFT, 2),
+            panel(MAIN, 3),
+            panel(SMALL, 3),
+        ]);
+        assert_eq!(mirrors.len(), 3);
+        assert!(mirrors.iter().all(|s| s.id.is_none()));
+        assert_eq!(assign(&[panel(LEFT, 1)], &mirrors), [None; 3]);
+        assert_eq!(assign(&mirrors, &[panel(MAIN, 3)]), [None]);
+    }
+
     #[test]
     fn insertion_removal_and_reconnect_keep_surviving_slots() {
-        assert_eq!(assign(&[MAIN], &[LEFT, MAIN]), [None, Some(0)]);
+        assert_eq!(anonymous(&[MAIN], &[LEFT, MAIN]), [None, Some(0)]);
         assert_eq!(
-            assign(&[LEFT, MAIN, SMALL], &[MAIN, SMALL]),
+            anonymous(&[LEFT, MAIN, SMALL], &[MAIN, SMALL]),
             [Some(1), Some(2)]
         );
         assert_eq!(
-            assign(&[MAIN, SMALL], &[LEFT, MAIN, SMALL]),
+            anonymous(&[MAIN, SMALL], &[LEFT, MAIN, SMALL]),
             [None, Some(0), Some(1)]
         );
     }
@@ -120,14 +208,14 @@ mod tests {
         let resized = BoxPx { w: 1600, ..MAIN };
         let shifted = BoxPx { x: -10, ..LEFT };
         assert_eq!(
-            assign(&[LEFT, MAIN], &[shifted, resized]),
+            anonymous(&[LEFT, MAIN], &[shifted, resized]),
             [Some(0), Some(1)]
         );
         assert_eq!(
-            assign(&[MAIN], &[LEFT, resized, SMALL]),
+            anonymous(&[MAIN], &[LEFT, resized, SMALL]),
             [None, Some(0), None]
         );
-        assert_eq!(assign(&[LEFT, SMALL], &[shifted]), [Some(0)]);
+        assert_eq!(anonymous(&[LEFT, SMALL], &[shifted]), [Some(0)]);
     }
 
     #[test]

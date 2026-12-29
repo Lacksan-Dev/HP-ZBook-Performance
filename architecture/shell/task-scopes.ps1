@@ -23,7 +23,7 @@ public static class Scope {
  [DllImport("user32.dll",EntryPoint="SendMessageW")] public static extern IntPtr List(IntPtr h,int msg,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
  [StructLayout(LayoutKind.Sequential)] struct Rect {public int x,y,right,bottom;}
- static int Left(IntPtr h){Rect r; if(!GetWindowRect(h,out r))throw new Exception("Missing frame"); return r.x;}
+ public static int Left(IntPtr h){Rect r; if(!GetWindowRect(h,out r))throw new Exception("Missing frame"); return r.x;}
  public static IntPtr[] Frames(uint pid){
   var found=new List<IntPtr>();
   EnumWindows(delegate(IntPtr h,IntPtr unused){
@@ -177,6 +177,8 @@ try {
     # adjust enumeration within this process and dispatch WM_DISPLAYCHANGE.
     $owner=$apps['local-events'].Id
     $stable=$pair[0]
+    $identified=[Scope]::GetProp($stable,'Lacksan.Test.Identified').ToInt32()
+    Write-Host "IDENTITY native unique interfaces=$identified displays=$count"
     Send-To ([Scope]::GetDlgItem($stable,24)) 256 13
     $saved=[Scope]::GetDlgItem($stable,9)
     Await-State 'surviving list' {
@@ -266,7 +268,68 @@ try {
     $a=@($rows|Where-Object {$_.variant -eq 'resume' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
     if($a.Count -ne 10){throw 'Missing resume samples'}
     Write-Host "RESUME simulated n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    # Same panel, alternating work area. Check actual replacement frame bounds
+    # and the selected row as well as both directions of folder history.
+    $originalX=[Scope]::Left(([Scope]::Frames($owner))[1])
+    foreach($trial in 0..10){
+        $timer=[Diagnostics.Stopwatch]::new()
+        $status='failed'
+        try {
+            Send-To $stable 0x807d 1
+            Await-State 'detach before layout change' {[Scope]::Frames($owner).Length -eq 1}
+            $layout=3-($trial%2)
+            $timer.Start()
+            Send-To $stable 0x807d $layout
+            Await-State "changed bounds $trial" {
+                $live=[Scope]::Frames($owner)
+                if($live.Length -ne 2 -or $live[0] -ne $stable){return $false}
+                $x=[Scope]::Left($live[1])
+                if(($layout -eq 3 -and $x -le $originalX) -or ($layout -eq 2 -and $x -ne $originalX)){return $false}
+                [Scope]::Folder($live[1],$childPath,3) -and
+                    [Scope]::List([Scope]::GetDlgItem($live[1],9),0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 1 -and
+                    [Scope]::IsWindowEnabled([Scope]::GetDlgItem($live[1],6)) -and
+                    [Scope]::IsWindowEnabled([Scope]::GetDlgItem($live[1],7)) -and [Scope]::Matched($live,1)
+            }
+            $timer.Stop()
+            $status='ok'
+        } finally {
+            $rows.Add([pscustomobject]@{variant='resume-layout';trial=$trial;side=1;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+        }
+    }
+    $a=@($rows|Where-Object {$_.variant -eq 'resume-layout' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 10){throw 'Missing changed layout samples'}
+    Write-Host "IDENTITY simulated changed bounds n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+
+    # Replace the right panel at identical coordinates. Its predecessor's
+    # history must remain available only to the original interface.
+    Send-To $stable 0x807d 1
+    Await-State 'remove original' {[Scope]::Frames($owner).Length -eq 1}
+    Send-To $stable 0x807d 5
+    Await-State 'replacement starts fresh' {
+        $live=[Scope]::Frames($owner)
+        $live.Length -eq 2 -and [Scope]::IsWindowVisible([Scope]::GetDlgItem($live[1],14)) -and
+            ![Scope]::IsWindowEnabled([Scope]::GetDlgItem($live[1],6))
+    }
+    Send-To $stable 0x807d 1
+    Await-State 'remove replacement' {[Scope]::Frames($owner).Length -eq 1}
+    Send-To $stable 0x807d 3
+    Await-State 'recover original' {
+        $live=[Scope]::Frames($owner)
+        $live.Length -eq 2 -and [Scope]::Folder($live[1],$childPath,3)
+    }
     $right=([Scope]::Frames($owner))[1]
+    foreach($layout in 4,2){
+        $leftIndex=if($layout -eq 4){1}else{0}
+        Send-To $stable 0x807d $layout
+        Await-State "live swap $layout" {
+            $live=[Scope]::Frames($owner)
+            $live.Length -eq 2 -and $live[$leftIndex] -eq $stable -and $live[1-$leftIndex] -eq $right -and
+                [Scope]::Folder($right,$childPath,3) -and [Scope]::Matched($live,1) -and
+                [Scope]::List([Scope]::GetDlgItem($right,9),0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 1 -and
+                [Scope]::List($saved,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 0
+        }
+    }
+    Write-Host 'IDENTITY PASS same-coordinate replacement, restored original and live swaps with local task routing'
     Send-To ([Scope]::GetDlgItem($right,7)) 256 13
     Await-State 'restored forward' {[Scope]::Folder($right,$nextPath,0)}
     Send-To $stable 0x807d 1

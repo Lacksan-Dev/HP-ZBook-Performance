@@ -240,7 +240,7 @@ fn main() {
         unsafe {
             display::enable();
         }
-        let areas = unsafe { display::areas() };
+        let areas = unsafe { display::screens() };
         if !areas.is_empty() && topology::run(&home, &start, areas) {
             return;
         }

@@ -1,15 +1,15 @@
 // Keep a bounded, process-local handoff, never a cached directory listing.
 // Each retiring frame has its own channel. Late replies cannot overwrite a
 // newer generation or an actively navigated frame.
-use super::{geometry::BoxPx, navigation::History};
+use super::{navigation::History, placement::Screen};
 use std::{collections::VecDeque, path::Path, sync::mpsc::Receiver, time::Duration};
 
 const LIMIT: usize = 8;
 #[derive(Default)]
-pub struct Detached(VecDeque<(BoxPx, Receiver<History>)>);
+pub struct Detached(VecDeque<(Screen, Receiver<History>)>);
 
 impl Detached {
-    pub fn save(&mut self, area: BoxPx, incoming: Receiver<History>) {
+    pub fn save(&mut self, area: Screen, incoming: Receiver<History>) {
         self.take(area);
         if self.0.len() == LIMIT {
             self.0.pop_front();
@@ -17,8 +17,8 @@ impl Detached {
         self.0.push_back((area, incoming));
     }
 
-    pub fn take(&mut self, area: BoxPx) -> Option<Receiver<History>> {
-        let i = self.0.iter().position(|(key, _)| *key == area)?;
+    pub fn take(&mut self, area: Screen) -> Option<Receiver<History>> {
+        let i = self.0.iter().position(|(key, _)| key.same_slot(&area))?;
         self.0.remove(i).map(|(_, reply)| reply)
     }
 }
@@ -34,16 +34,47 @@ pub fn restore(start: &Path, pending: Option<Receiver<History>>) -> History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::navigation::Action;
+    use crate::{geometry::BoxPx, navigation::Action};
     use std::sync::mpsc;
 
-    fn slot(x: i32) -> BoxPx {
-        BoxPx {
-            x,
-            y: 0,
-            w: 1280,
-            h: 720,
+    fn slot(x: i32) -> Screen {
+        Screen {
+            id: None,
+            work: BoxPx {
+                x,
+                y: 0,
+                w: 1280,
+                h: 720,
+            },
         }
+    }
+
+    #[test]
+    fn replacement_cannot_consume_a_moved_panels_history() {
+        let mut cache = Detached::default();
+        let mut original = slot(0);
+        original.id = Some([1; 128]);
+        let mut replacement = original;
+        replacement.id = Some([2; 128]);
+        let (tx, rx) = mpsc::channel();
+        cache.save(original, rx);
+        tx.send(History::new("expected".into())).unwrap();
+        assert!(cache.take(replacement).is_none());
+        assert!(cache.take(slot(0)).is_none());
+        let moved = Screen {
+            work: BoxPx {
+                x: -1600,
+                y: 120,
+                w: 1600,
+                h: 900,
+            },
+            ..original
+        };
+        assert_eq!(
+            restore(Path::new("fallback"), cache.take(moved)).current(),
+            Path::new("expected")
+        );
+        assert!(cache.take(original).is_none());
     }
 
     #[test]

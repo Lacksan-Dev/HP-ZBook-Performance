@@ -86,7 +86,7 @@ impl Drop for Worker {
     }
 }
 
-pub fn run(home: &Path, start: &Path, mut areas: Vec<BoxPx>) -> bool {
+pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>) -> bool {
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let mut detached = resume::Detached::default();
@@ -121,7 +121,7 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<BoxPx>) -> bool {
         let mut slots: Vec<_> = areas
             .iter()
             .copied()
-            .map(|area| launch(area, None))
+            .map(|area| launch(area.work, None))
             .collect();
         if slots.iter().all(Option::is_none) {
             return false;
@@ -148,7 +148,7 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<BoxPx>) -> bool {
                 }
                 None => {
                     deadline = None;
-                    let next = unsafe { display::areas() };
+                    let next = unsafe { display::screens() };
                     if next.is_empty() || next == areas {
                         continue;
                     }
@@ -171,12 +171,12 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<BoxPx>) -> bool {
                             // A live slot moving here supersedes any older snapshot.
                             let pending = detached.take(area);
                             let Some(i) = previous else {
-                                return launch(area, pending);
+                                return launch(area.work, pending);
                             };
                             let worker = slots[i].take()?;
-                            if area != areas[i] {
+                            if area.work != areas[i].work {
                                 if let Some(sender) = &worker.updates {
-                                    let _ = sender.send(area);
+                                    let _ = sender.send(area.work);
                                     worker.wake();
                                 }
                             }
