@@ -13,6 +13,13 @@ use std::{
 pub struct QuietMode(Arc<AtomicU64>);
 
 impl QuietMode {
+    // Even a complete on/off cycle during startup supersedes a late profile.
+    pub fn restore_if_untouched(&self) {
+        let _ = self
+            .0
+            .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
     // A delayed reset may clear only the exact live choice the user saw.
     pub fn reset_if_unchanged(&self, revision: u64) {
         if revision & 1 != 0 {

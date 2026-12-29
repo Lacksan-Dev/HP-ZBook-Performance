@@ -18,6 +18,17 @@ extern "system" {
 // Control IDs in visual and keyboard traversal order.
 const IDS: [usize; 7] = [27, 31, 28, 29, 30, 33, 34];
 
+fn waker(frame: H, session: Option<&Session>) -> impl FnOnce() + Send + 'static {
+    let broadcast = session.map(Session::preference_waker);
+    move || {
+        if let Some(wake) = broadcast {
+            wake();
+        } else {
+            super::topology::wake_frame(frame);
+        }
+    }
+}
+
 pub struct Panel<'a> {
     session: Option<&'a Session>,
     prefs: &'a Settings,
@@ -51,6 +62,7 @@ impl<'a> Panel<'a> {
             create("BUTTON", "Close", 0x40010000, 30),
         ];
         let status = prefs.has_profile().then(|| {
+            prefs.on_loaded(waker(frame, session));
             let label = create("STATIC", "", 0x40000200, 32);
             controls.push(create("BUTTON", "Save default", 0x40010000, 33));
             controls.push(create("BUTTON", "Reset alerts", 0x40010000, 34));
@@ -71,10 +83,13 @@ impl<'a> Panel<'a> {
         }
     }
     pub unsafe fn sync(&mut self) {
-        if let Some(status) = self.status.filter(|_| self.open) {
+        let mut refresh = false;
+        let track = self.open || matches!(self.last_status, None | Some(Status::Loading));
+        if let Some(status) = self.status.filter(|_| track) {
             let state = self.prefs.status();
             if self.last_status != Some(state) {
-                let busy = state == Status::Saving;
+                refresh = state == Status::Loading || self.last_status == Some(Status::Loading);
+                let busy = state.busy();
                 // Keep Tab and Escape available if the active button goes away.
                 let actions = &self.controls[5..];
                 if busy && actions.contains(&GetFocus()) {
@@ -90,6 +105,9 @@ impl<'a> Panel<'a> {
         if self.inbox.sync(&self.prefs.quiet) {
             // Leave list selection, keyboard focus and the drawer alone.
             SendMessageW(self.controls[1], 0xf1, usize::from(self.inbox.quiet()), 0);
+            refresh = true;
+        }
+        if refresh {
             self.update_badge();
         }
     }
@@ -97,7 +115,10 @@ impl<'a> Panel<'a> {
         usize::try_from(SendMessageW(self.controls[0], 0x188, 0, 0)).ok()
     }
     unsafe fn update_badge(&self) {
-        let label = if self.inbox.quiet() {
+        // Defer the unread count until we know the default or have live input.
+        let label = if self.last_status == Some(Status::Loading) && self.inbox.revision() == 0 {
+            "Loading (F9)".to_owned()
+        } else if self.inbox.quiet() {
             "Quiet (F9)".to_owned()
         } else {
             format!("Alerts ({})", self.inbox.unread())
@@ -232,15 +253,7 @@ impl<'a> Panel<'a> {
                 } else {
                     Change::Save(self.inbox.quiet())
                 };
-                let frame = self.frame;
-                let broadcast = self.session.map(Session::preference_waker);
-                self.prefs.submit(change, move || {
-                    if let Some(wake) = broadcast {
-                        wake();
-                    } else {
-                        super::topology::wake_frame(frame);
-                    }
-                });
+                self.prefs.submit(change, waker(self.frame, self.session));
                 // Publish pending state or a worker launch failure too.
                 if let Some(session) = self.session {
                     session.preferences_changed();

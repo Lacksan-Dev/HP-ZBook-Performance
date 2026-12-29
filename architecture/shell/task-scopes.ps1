@@ -514,15 +514,96 @@ try {
     Write-Host 'PREF PASS pending write, sibling exclusion, Escape, reopen, keyboard, captured default and live override'
     Close-Frames $apps.profile
 
+    # A held startup read must leave the folder usable and permit exit.
+    $readGate=Join-Path $profileDir 'hold-load'
+    foreach($scenario in 'exit','restore','override'){
+        [IO.File]::WriteAllText($readGate,'')
+        $multi=$scenario -eq 'override'
+        $launch=if($multi){$prefix+'--per-monitor '+$plain}else{$prefix+$plain}
+        try {
+            $apps.profile=Start-Process "$PSScriptRoot\local-events.exe" -ArgumentList $launch -PassThru
+            Await-State "held startup $scenario" {
+                $live=[Scope]::Frames($apps.profile.Id)
+                if($live.Length -ne (1+[int]$multi)){return $false}
+                foreach($h in $live){
+                    if($multi){
+                        if(![Scope]::IsWindowVisible([Scope]::GetDlgItem($h,14))){return $false}
+                    }elseif(![Scope]::Folder($h,$listing,128)){return $false}
+                    if([Scope]::Text([Scope]::GetDlgItem($h,25)) -ne 'Loading (F9)'){return $false}
+                }
+                return $true
+            }
+            $views=[Scope]::Frames($apps.profile.Id)
+            if($scenario -eq 'exit'){
+                Close-Frames $apps.profile
+                continue
+            }
+            foreach($h in $views){Set-Drawer $h $true}
+            Await-State 'read-only startup controls' {
+                foreach($h in $views){
+                    if([Scope]::Text([Scope]::GetDlgItem($h,32)) -ne 'Loading alert settings...' -or
+                       [Scope]::IsWindowEnabled([Scope]::GetDlgItem($h,33)) -or
+                       [Scope]::IsWindowEnabled([Scope]::GetDlgItem($h,34))){return $false}
+                }
+                return $true
+            }
+            if($multi){
+                # End with alerts on after an explicit on/off cycle. The stored
+                # default is quiet and must survive for the next launch.
+                Send-To ([Scope]::GetDlgItem($views[0],34)) 256 13
+                foreach($trial in 0..21){
+                    $side=if($trial%4 -in 0,1){1}else{0}
+                    $enabled=($trial%2 -eq 0)
+                    $check=[Scope]::GetDlgItem($views[$side],31)
+                    $status='failed'
+                    $timer=[Diagnostics.Stopwatch]::StartNew()
+                    try {
+                        Send-To $check 256 13
+                        Await-State "held read $trial" {[Scope]::Quiet($views,$enabled)}
+                        $timer.Stop()
+                        if(![IO.Directory]::Exists($marker) -or [Scope]::Text([Scope]::GetDlgItem($views[0],32)) -ne 'Loading alert settings...'){
+                            throw 'Profile changed during a held read'
+                        }
+                        $status='ok'
+                    } finally {
+                        $timer.Stop()
+                        $rows.Add([pscustomobject]@{variant='quiet-reading';trial=$trial;side=$side;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+                    }
+                }
+            }
+        } finally {
+            [IO.File]::Delete($readGate)
+        }
+        Await-State "completed startup $scenario" {
+            foreach($h in $views){
+                if([Scope]::Text([Scope]::GetDlgItem($h,32)) -ne 'Startup: Quiet' -or
+                    ![Scope]::IsWindowEnabled([Scope]::GetDlgItem($h,33)) -or
+                    ![Scope]::IsWindowEnabled([Scope]::GetDlgItem($h,34))){return $false}
+            }
+            [Scope]::Quiet($views,(!$multi))
+        }
+        Close-Frames $apps.profile
+    }
+    $a=@($rows|Where-Object {$_.variant -eq 'quiet-reading' -and $_.trial -ge 2 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 20){throw 'Missing pending read samples'}
+    Write-Host "PREF quiet-reading n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+    Write-Host 'PREF PASS held read, folder readiness, early exit, deferred restore, write exclusion and live override'
+
+    # Same controls and marker in both profile variants. Only the startup
+    # barrier differs. Keep the ordinary session as a separate reference.
+    $syncExe=Join-Path $PSScriptRoot 'profile-sync.exe'
+    rustc --edition 2021 -O --cfg sync_profile desktop.rs -o $syncExe
+    if($LASTEXITCODE){throw 'Synchronous profile build failed'}
     foreach($trial in 0..10){
-        $order=if($trial%2){'plain','profile'}else{'profile','plain'}
+        $order=if($trial%2){'plain','profile','profile-sync'}else{'plain','profile-sync','profile'}
         foreach($kind in $order){
-            $savedQuiet=($kind -eq 'profile')
+            $savedQuiet=($kind -ne 'plain')
+            $exe=if($kind -eq 'profile-sync'){$syncExe}else{"$PSScriptRoot\desktop.exe"}
             $launch=if($savedQuiet){$prefix+$plain}else{$plain}
             $status='failed'
             $timer=[Diagnostics.Stopwatch]::StartNew()
             try {
-                $apps.profile=Start-Process "$PSScriptRoot\desktop.exe" -ArgumentList $launch -PassThru
+                $apps.profile=Start-Process $exe -ArgumentList $launch -PassThru
                 Await-State "restart $kind $trial" {
                     $live=[Scope]::Frames($apps.profile.Id)
                     $live.Length -eq 1 -and [Scope]::Folder($live[0],$listing,128) -and [Scope]::Quiet($live,$savedQuiet)
@@ -530,7 +611,7 @@ try {
                 $timer.Stop()
                 $h=([Scope]::Frames($apps.profile.Id))[0]
                 if(([Scope]::GetDlgItem($h,33) -ne [intptr]::Zero) -ne $savedQuiet){throw 'Profile control scope'}
-                if($trial -eq 10 -and $savedQuiet){
+                if($trial -eq 10 -and $kind -eq 'profile'){
                     Set-Drawer $h $true
                     $reset=[Scope]::GetDlgItem($h,34)
                     if([Scope]::Text($reset) -ne 'Reset alerts'){throw 'Reset control unavailable'}
@@ -548,7 +629,7 @@ try {
             }
         }
     }
-    foreach($kind in 'plain','profile'){
+    foreach($kind in 'plain','profile-sync','profile'){
         $a=@($rows|Where-Object {$_.variant -eq "restart-$kind" -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
         if($a.Count -ne 10){throw 'Missing restart timings'}
         Write-Host "PREF restart-$kind n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
