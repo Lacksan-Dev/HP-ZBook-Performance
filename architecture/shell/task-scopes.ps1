@@ -1,0 +1,172 @@
+# Disposable runner only. Two native shell frames and one generated WinForms task.
+# The scope_probe builds replace physical monitor boundaries with a local split.
+$ErrorActionPreference='Stop'
+Set-Location $PSScriptRoot
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @'
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class Scope {
+ delegate bool Visitor(IntPtr h,IntPtr data);
+ [DllImport("user32.dll")] static extern bool EnumWindows(Visitor f,IntPtr data);
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+ [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr h,string name);
+ [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",CharSet=CharSet.Unicode,ExactSpelling=true)]
+ static extern IntPtr Read(IntPtr h,int msg,IntPtr w,StringBuilder text,uint flags,uint ms,out IntPtr result);
+ [DllImport("user32.dll",EntryPoint="SendMessageW")] public static extern IntPtr List(IntPtr h,int msg,IntPtr w,IntPtr l);
+ [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
+ [StructLayout(LayoutKind.Sequential)] struct Rect {public int x,y,right,bottom;}
+ static int Left(IntPtr h){Rect r; if(!GetWindowRect(h,out r))throw new Exception("Missing frame"); return r.x;}
+ public static IntPtr[] Frames(uint pid){
+  var found=new List<IntPtr>();
+  EnumWindows(delegate(IntPtr h,IntPtr unused){
+    uint p; GetWindowThreadProcessId(h,out p);
+    if(p==pid && IsWindowVisible(h) && GetDlgItem(h,24)!=IntPtr.Zero) found.Add(h);
+    return true;
+  },IntPtr.Zero);
+  found.Sort((a,b)=>Left(a).CompareTo(Left(b)));
+  return found.ToArray();
+ }
+ static string Text(IntPtr h){
+  var buf=new StringBuilder(256);
+  IntPtr n;
+  if(Read(h,13,(IntPtr)buf.Capacity,buf,2,2000,out n)==IntPtr.Zero)throw new Exception("Task button timeout");
+  return buf.ToString();
+ }
+ public static bool Matched(IntPtr[] frames,int side){
+  for(int i=0;i<2;i++){
+    IntPtr button=GetDlgItem(frames[i],20);
+    if(IsWindowEnabled(button)!=(i==side) || Text(button)!=(i==side?"1  ScopeLab-Move":""))return false;
+    if(IsWindowEnabled(GetDlgItem(frames[i],21)) || Text(GetDlgItem(frames[i],24))!="All (1)")return false;
+  }
+  return true;
+ }
+}
+'@
+function Await-State($name,[scriptblock]$check){
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        [Windows.Forms.Application]::DoEvents()
+        if(& $check){return}
+        [Threading.Thread]::Sleep(5)
+    }while($timer.ElapsedMilliseconds -lt 6000)
+    throw "Scope timeout during $name"
+}
+function Send-To($h,$msg,$key){
+    if(![Scope]::PostMessage($h,$msg,[intptr]$key,[intptr]1)){throw 'Scope message failed'}
+}
+function Close-Frames($app){
+    if(!$app.HasExited){
+        foreach($h in [Scope]::Frames($app.Id)){Send-To $h 16 0}
+        if(!$app.WaitForExit(4000)){$app.Kill();throw 'Scope process failed to exit'}
+    }
+}
+$root=Join-Path $env:TEMP ('Scope-'+[guid]::NewGuid())
+$argument='--per-monitor "'+$root+'"'
+$rows=[Collections.Generic.List[object]]::new()
+$apps=@{}
+$frames=@{}
+$form=New-Object Windows.Forms.Form
+$variants='local-events','local-poll'
+try {
+    $null=[IO.Directory]::CreateDirectory((Join-Path $root 'Child'))
+    $native=Start-Process "$PSScriptRoot\desktop.exe" -ArgumentList $argument -PassThru
+    $apps.native=$native
+    $count=[Windows.Forms.Screen]::AllScreens.Length
+    Await-State 'native display count' {
+        $views=[Scope]::Frames($native.Id)
+        if($views.Length -ne $count){return $false}
+        foreach($h in $views){if(![Scope]::IsWindowVisible([Scope]::GetDlgItem($h,14))){return $false}}
+        return $true
+    }
+    Close-Frames $native
+    Write-Host "SCOPE native preview frames=$count"
+    foreach($v in $variants){
+        $app=Start-Process "$PSScriptRoot\$v.exe" -ArgumentList $argument -PassThru
+        $apps[$v]=$app
+        Await-State 'two desktop grids' {
+            $views=[Scope]::Frames($app.Id)
+            if($views.Length -ne 2){return $false}
+            foreach($h in $views){if(![Scope]::IsWindowVisible([Scope]::GetDlgItem($h,14))){return $false}}
+            return $true
+        }
+        $frames[$v]=[Scope]::Frames($app.Id)
+        foreach($h in $frames[$v]){
+            $expected=if($v -eq 'local-events'){2}else{1}
+            if([Scope]::GetProp($h,'Lacksan.Test.Mode').ToInt32() -ne $expected){throw 'Scope update mode mismatch'}
+        }
+    }
+    $form.Text='ScopeLab-Move'
+    $form.StartPosition='Manual'
+    $form.Left=45
+    $form.Top=90
+    $form.Show()
+    foreach($v in $variants){Await-State 'initial local task' { [Scope]::Matched($frames[$v],0) }}
+    # One frame opens the global list while its sibling remains on the grid.
+    $lists=@{}
+    foreach($v in $variants){
+        $pair=$frames[$v]
+        Send-To ([Scope]::GetDlgItem($pair[1],24)) 256 13
+        $list=[Scope]::GetDlgItem($pair[1],9)
+        Await-State 'global list' {
+            [Scope]::IsWindowVisible($list) -and [Scope]::List($list,0x18b,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 1
+        }
+        $null=[Scope]::List($list,0x186,[intptr]::Zero,[intptr]::Zero)
+        $lists[$v]=$list
+    }
+    $pair=$frames['local-events']
+    foreach($trial in 0..20){
+        $side=1-($trial%2)
+        $left=if($side){410}else{45}
+        $order=if($trial%2){'local-events','local-poll'}else{'local-poll','local-events'}
+        $seen=@{}
+        [Threading.Thread]::Sleep(15+(($trial*71)%370))
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        $form.Left=$left
+        do {
+            [Windows.Forms.Application]::DoEvents()
+            foreach($v in $order){
+                if(!$seen.ContainsKey($v) -and [Scope]::Matched($frames[$v],$side)){$seen[$v]=$timer.Elapsed.TotalMilliseconds}
+            }
+            if($seen.Count -eq 2){break}
+            [Threading.Thread]::Sleep(3)
+        }while($timer.ElapsedMilliseconds -lt 3000)
+        foreach($v in $variants){
+            $rows.Add([pscustomobject]@{variant=$v;trial=$trial;side=$side;ms=$seen[$v];status=$(if($seen.ContainsKey($v)){'ok'}else{'timeout'})})
+        }
+        if($seen.Count -ne 2){throw "Scope move timeout trial=$trial variants=$($seen.Keys -join ',')"}
+        foreach($list in $lists.Values){
+            if([Scope]::List($list,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0){throw 'Global selection lost'}
+        }
+    }
+    foreach($v in $variants){
+        $a=@($rows|Where-Object {$_.variant -eq $v -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 20){throw 'Missing paired movement samples'}
+        Write-Host "SCOPE simulated $v n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+    }
+    if(![Scope]::IsWindowVisible([Scope]::GetDlgItem($pair[0],14))){throw 'Sibling view changed'}
+    $form.WindowState='Minimized'
+    Await-State 'minimized task' {[Scope]::IsIconic($form.Handle) -and [Scope]::Matched($pair,0)}
+    Send-To ([Scope]::GetDlgItem($pair[0],20)) 256 13
+    Await-State 'local task restore' {![Scope]::IsIconic($form.Handle)}
+    Send-To $pair[0] 16 0
+    Await-State 'independent close' {[Scope]::Frames($apps['local-events'].Id).Length -eq 1}
+    Send-To ([Scope]::GetDlgItem($pair[1],1)) 256 13
+    Await-State 'surviving desktop' {[Scope]::IsWindowVisible([Scope]::GetDlgItem($pair[1],14))}
+    Write-Host 'SCOPE PASS local slots, independent views, global selection, restore and sibling close'
+} catch {
+    $rows.Add([pscustomobject]@{variant='pair';trial=-1;side=$null;ms=$null;status='failed'})
+    throw
+} finally {
+    $rows|Export-Csv "$PSScriptRoot/task-scopes.csv" -NoTypeInformation
+    $form.Dispose()
+    foreach($app in $apps.Values){Close-Frames $app}
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}

@@ -108,22 +108,39 @@ fn shortcuts(p: &Path, v: &mut Vec<PathBuf>, depth: u8) {
 extern "system" fn collect(h: H, data: H) -> i32 {
     // EnumWindows calls synchronously with our live local vector.
     unsafe {
-        if IsWindowVisible(h) != 0 {
+        // Skip every sibling frame before GetWindowTextW, which could
+        // otherwise send synchronous cross-thread messages within this process.
+        let mut pid = 0;
+        if IsWindowVisible(h) != 0
+            && GetWindowThreadProcessId(h, &mut pid) != 0
+            && pid != std::process::id()
+        {
             let mut buf = [0u16; 512];
             let n = GetWindowTextW(h, buf.as_mut_ptr(), 512);
             if n > 0 {
-                let mut pid = 0;
-                if GetWindowThreadProcessId(h, &mut pid) != 0 {
-                    (*(data as *mut Vec<Task>)).push(Task {
-                        hwnd: h,
-                        pid,
-                        title: String::from_utf16_lossy(&buf[..n as usize]),
-                    });
+                let title = String::from_utf16_lossy(&buf[..n as usize]);
+                #[cfg(scope_probe)]
+                if !title.starts_with("ScopeLab-") {
+                    return 1;
                 }
+                (*(data as *mut Vec<Task>)).push(Task {
+                    hwnd: h,
+                    pid,
+                    title,
+                });
             }
         }
     }
     1
+}
+fn activate_slot(frame: H, scoped: bool, bar: &[Task], index: usize) {
+    if let Some(task) = bar.get(index) {
+        // A location event can still be queued when the button is pressed.
+        let here = if scoped { display::monitor(frame) } else { 0 };
+        if here == 0 || display::monitor(task.hwnd) == here {
+            activate(task);
+        }
+    }
 }
 fn activate(t: &Task) {
     // A window can disappear or its handle can be recycled between refreshes.
@@ -191,27 +208,58 @@ fn folder_status(
 }
 
 fn main() {
-    unsafe {
-        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
-        let start = std::env::args_os()
-            .nth(1)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.clone());
-        let mut history = History::new(std::path::absolute(&start).unwrap_or(start));
-        // Explicit preview root for a disposable fixture. Never redirect the OS desktop.
-        if std::env::args_os()
-            .nth(2)
-            .is_some_and(|arg| arg == "--desktop")
-        {
-            let public = std::env::args_os()
-                .nth(3)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute());
+    let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+    let mut args = std::env::args_os().skip(1).peekable();
+    let per_monitor = args.peek().is_some_and(|s| s == "--per-monitor");
+    if per_monitor {
+        args.next();
+    }
+    let path = args.next().map(PathBuf::from);
+    let start = if per_monitor && path.is_none() {
+        folder_items::DESKTOP
+            .get_or_init(|| icon_grid::roots(&home))
+            .personal
+            .clone()
+    } else {
+        let path = path.unwrap_or_else(|| home.clone());
+        let start = std::path::absolute(&path).unwrap_or(path);
+        if per_monitor || args.next().is_some_and(|s| s == "--desktop") {
+            // Preview roots stay process-local and are shared read-only.
+            let public = args.next().map(PathBuf::from).filter(|p| p.is_absolute());
             let _ = folder_items::DESKTOP.set(folder_items::Desktop {
-                personal: history.current().to_owned(),
+                personal: start.clone(),
                 public,
             });
         }
+        start
+    };
+    if per_monitor {
+        unsafe {
+            display::enable();
+        }
+        let areas = unsafe { display::areas() };
+        if let Some((&first, others)) = areas.split_first() {
+            // Each window owns its message pump, WinEvent hooks and navigation
+            // state. Closing one frame leaves all remaining previews usable.
+            std::thread::scope(|scope| {
+                let (home, start) = (&home, &start);
+                for &area in others {
+                    let _ = std::thread::Builder::new()
+                        .name("shell-preview".into())
+                        .spawn_scoped(scope, move || run_frame(home, start, Some(area)));
+                }
+                run_frame(home, start, Some(first));
+            });
+            return;
+        }
+    }
+    run_frame(&home, &start, None);
+}
+
+fn run_frame(home: &Path, start: &Path, area: Option<geometry::BoxPx>) {
+    unsafe {
+        let scoped = area.is_some();
+        let mut history = History::new(start.to_owned());
         let mut pending = None;
         let create = |class: &str, label: &str, style: u32, x, y, w, h, parent, id| {
             CreateWindowExW(
@@ -234,10 +282,10 @@ fn main() {
             "STATIC",
             "Lacksan Shell",
             0x12cf0000,
-            60,
-            60,
-            860,
-            580,
+            area.map_or(60, |a| a.x + 10),
+            area.map_or(60, |a| a.y + 10),
+            area.map_or(860, |a| a.w.min(860)),
+            area.map_or(580, |a| a.h.min(580)),
             0,
             0,
         );
@@ -314,7 +362,7 @@ fn main() {
         });
         let more = create("BUTTON", "All", 0x50010000, 680, 490, 152, 38, frame, 24);
         assert_ne!(more, 0);
-        let mut display = display::Display::init(frame);
+        let mut display = display::Display::init(frame, area);
         view.scale_icons(geometry::px(32, display.dpi));
         let mut mode = 1;
         let mut dirty = true;
@@ -340,9 +388,11 @@ fn main() {
         let mut public_unavailable = false;
         let mut destination_failed = false;
         let mut windows: Vec<Task> = vec![];
+        let mut bar: Vec<Task> = Vec::new();
+        let mut refresh_bar = true;
         let mut refresh_tasks = true;
         let mut msg = [0usize; 8];
-        let watch = task_events::Watch::new(frame);
+        let watch = task_events::Watch::new(frame, scoped);
         #[cfg(task_metrics)]
         let mut scans = 0isize;
         while IsWindow(frame) != 0 {
@@ -484,7 +534,7 @@ fn main() {
                         scans += 1;
                         SetPropW(frame, wide("Lacksan.Test.Scans").as_ptr(), scans);
                     }
-                    snapshot.retain(|t| t.hwnd != frame);
+                    refresh_bar = true;
                     let next = tasks::reconcile(&windows, snapshot);
                     if next != windows {
                         if mode == 3 && !dirty {
@@ -495,21 +545,27 @@ fn main() {
                             );
                             dirty = true;
                         }
-                        for (i, button) in slots.iter().enumerate() {
-                            if next.get(i) == windows.get(i) {
-                                continue;
-                            }
-                            let label = next
-                                .get(i)
-                                .map(|t| t.label(i).replace("&", "&&"))
-                                .unwrap_or_default();
-                            SetWindowTextW(*button, wide(label).as_ptr());
-                            EnableWindow(*button, i32::from(i < next.len()));
-                        }
                         SetWindowTextW(more, wide(format!("All ({})", next.len())).as_ptr());
                         windows = next;
                     }
                 }
+            }
+            if refresh_bar && GetCapture() == 0 {
+                refresh_bar = false;
+                let here = if scoped { display::monitor(frame) } else { 0 };
+                let next = tasks::bar(&windows, |h| here == 0 || display::monitor(h) == here);
+                for (i, button) in slots.iter().enumerate() {
+                    if next.get(i) == bar.get(i) {
+                        continue;
+                    }
+                    let label = next
+                        .get(i)
+                        .map(|t| t.label(i).replace("&", "&&"))
+                        .unwrap_or_default();
+                    SetWindowTextW(*button, wide(label).as_ptr());
+                    EnableWindow(*button, i32::from(i < next.len()));
+                }
+                bar = next;
             }
             if dirty {
                 if !live {
@@ -816,8 +872,11 @@ fn main() {
             if event == search_ui::CHANGED {
                 continue;
             }
-            if watch.refresh(h, event, msg[2]) {
-                refresh_tasks = true;
+            if let Some(update) = watch.refresh(h, event, msg[2]) {
+                match update {
+                    task_events::Refresh::All => refresh_tasks = true,
+                    task_events::Refresh::Slots => refresh_bar = true,
+                }
                 continue;
             }
             if event == 0x100 && GetKeyState(0x11) < 0 {
@@ -839,9 +898,7 @@ fn main() {
                         continue;
                     }
                     0x31..=0x34 => {
-                        if let Some(task) = windows.get(msg[2] - 0x31) {
-                            activate(task);
-                        }
+                        activate_slot(frame, scoped, &bar, msg[2] - 0x31);
                         continue;
                     }
                     _ => {}
@@ -884,7 +941,7 @@ fn main() {
             if (event == 0x202 || enter) && h != list && h != edit {
                 match GetDlgCtrlID(h) {
                     1 => {
-                        let roots = folder_items::DESKTOP.get_or_init(|| icon_grid::roots(&home));
+                        let roots = folder_items::DESKTOP.get_or_init(|| icon_grid::roots(home));
                         pending = Some(Action::Open(roots.personal.clone()));
                     }
                     2 => {
@@ -892,9 +949,7 @@ fn main() {
                         dirty = true
                     }
                     20..=23 => {
-                        if let Some(t) = windows.get((GetDlgCtrlID(h) - 20) as usize) {
-                            activate(t);
-                        }
+                        activate_slot(frame, scoped, &bar, (GetDlgCtrlID(h) - 20) as usize);
                     }
                     3 | 24 => {
                         refresh_tasks = true;

@@ -24,6 +24,16 @@ pub fn reconcile(old: &[Task], mut fresh: Vec<Task>) -> Vec<Task> {
     fresh.sort_by_key(|t| old.iter().position(|s| s.same(t)).unwrap_or(old.len()));
     fresh
 }
+// Keep the global switcher intact. Filtering before the slot limit lets local
+// windows beyond the first four global entries reach the taskbar.
+pub fn bar(all: &[Task], mut local: impl FnMut(isize) -> bool) -> Vec<Task> {
+    all.iter()
+        .filter(|t| local(t.hwnd))
+        .take(SLOTS)
+        .cloned()
+        .collect()
+}
+
 pub fn selection(old: &[Task], index: usize, next: &[Task]) -> Option<usize> {
     let selected = old.get(index)?;
     next.iter().position(|t| t.same(selected))
@@ -67,5 +77,26 @@ mod tests {
         assert_eq!(reconcile(&all, all.iter().rev().cloned().collect()), all);
         assert!(all[0].label(0).ends_with('…'));
         assert_eq!(all[0].title.chars().count(), 21);
+    }
+
+    #[test]
+    fn monitor_filter_precedes_overflow_and_keeps_global_order() {
+        let all: Vec<_> = (1..=10).map(|h| task(h, 42, "same")).collect();
+        let left = bar(&all, |h| h <= 5);
+        let right = bar(&all, |h| h > 5);
+        assert_eq!(left, all[..4]);
+        assert_eq!(right, all[5..9]);
+        assert_eq!(bar(&all, |_| true), left);
+        assert!(bar(&all, |_| false).is_empty());
+        assert_eq!(all.len(), 10);
+    }
+    #[test]
+    fn crossing_monitors_recomputes_slots_without_reordering_switcher() {
+        let all: Vec<_> = (1..=7).map(|h| task(h, 9, "test")).collect();
+        let next = reconcile(&all, all.iter().rev().cloned().collect());
+        let moved = bar(&next, |h| h != 1);
+        assert_eq!(moved, all[1..5]);
+        assert_eq!(bar(&next, |h| h == 1), all[..1]);
+        assert_eq!(selection(&all, 0, &next), Some(0));
     }
 }

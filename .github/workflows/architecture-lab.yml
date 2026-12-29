@@ -67,6 +67,16 @@ jobs:
           ./task-tests.exe
           if ($LASTEXITCODE) { exit 1 }
           ./task-smoke.ps1
+      - name: Verify independent desktop frames and measure monitor-local task updates
+        if: always()
+        working-directory: architecture/shell
+        shell: powershell
+        run: |
+          rustc --edition 2021 -O --cfg task_metrics --cfg scope_probe desktop.rs -o local-events.exe
+          if ($LASTEXITCODE) { exit 1 }
+          rustc --edition 2021 -O --cfg task_metrics --cfg scope_probe --cfg poll_only desktop.rs -o local-poll.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./task-scopes.ps1
       - name: Measure taskbar update latency and idle CPU
         if: always()
         working-directory: architecture/shell
@@ -95,6 +105,7 @@ jobs:
             architecture/shell/search.csv
             architecture/shell/index-updates.csv
             architecture/shell/task-comparison.csv
+            architecture/shell/task-scopes.csv
             architecture/runs/*/*.csv
             architecture/runs/*/report.json
             architecture/runs/*/launcher.exe

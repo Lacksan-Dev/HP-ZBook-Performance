@@ -6,6 +6,7 @@ const WATCHDOG: usize = 1;
 const BURST: usize = 2;
 const DESTROY: u32 = 0x8001;
 const HIDE: u32 = 0x8003;
+const LOCATION: u32 = 0x800b;
 const NAME: u32 = 0x800c;
 const SKIP_OWN_PROCESS: u32 = 2;
 const WM_TIMER: u32 = 0x113;
@@ -29,9 +30,15 @@ extern "system" {
 
 // Out-of-context events run on the registering UI thread. No references into
 // the mutable UI model cross an FFI call, even during a reentrant callback.
+#[derive(Clone, Copy)]
+pub enum Refresh {
+    Slots,
+    All,
+}
 thread_local! {
     static FRAME: Cell<H> = const {Cell::new(0)};
-    static PENDING: Cell<bool> = const {Cell::new(false)};
+    static PENDING: Cell<Option<Refresh>> = const {Cell::new(None)};
+    static SCOPED: Cell<bool> = const {Cell::new(false)};
 }
 extern "system" fn invalidate(_: H, event: u32, hwnd: H, object: i32, child: i32, _: u32, _: u32) {
     if hwnd == 0 || object != 0 || child != 0 {
@@ -41,13 +48,36 @@ extern "system" fn invalidate(_: H, event: u32, hwnd: H, object: i32, child: i32
     if event != DESTROY && unsafe { GetAncestor(hwnd, 2) } != hwnd {
         return;
     }
+    queue(if event == LOCATION {
+        Refresh::Slots
+    } else {
+        Refresh::All
+    });
+}
+
+// WinEvent skips this process. Follow the shell frame's own moves separately.
+pub fn frame_changed() {
+    if SCOPED.with(Cell::get) {
+        queue(Refresh::Slots);
+    }
+}
+fn queue(kind: Refresh) {
     let frame = FRAME.with(Cell::get);
-    if frame == 0 || PENDING.with(|v| v.replace(true)) {
+    if frame == 0 {
+        return;
+    }
+    if PENDING.with(|v| {
+        let old = v.get();
+        if old.is_none() || matches!(kind, Refresh::All) {
+            v.set(Some(kind));
+        }
+        old.is_some()
+    }) {
         return;
     }
     // Bound the delay from the first event, even under continuous title changes.
     if unsafe { SetTimer(frame, BURST, 20, 0) } == 0 {
-        PENDING.with(|v| v.set(false));
+        PENDING.with(|v| v.set(None));
     }
 }
 
@@ -56,14 +86,16 @@ pub struct Watch {
     hooks: Vec<H>,
 }
 impl Watch {
-    pub fn new(frame: H) -> Self {
+    pub fn new(frame: H, scoped: bool) -> Self {
         let mut watch = Self {
             frame,
             hooks: Vec::new(),
         };
         if !cfg!(poll_only) {
             FRAME.with(|v| v.set(frame));
-            for (first, last) in [(DESTROY, HIDE), (NAME, NAME)] {
+            SCOPED.with(|v| v.set(scoped));
+            let first_change = if scoped { LOCATION } else { NAME };
+            for (first, last) in [(DESTROY, HIDE), (first_change, NAME)] {
                 let hook =
                     unsafe { SetWinEventHook(first, last, 0, invalidate, 0, 0, SKIP_OWN_PROCESS) };
                 if hook == 0 {
@@ -85,24 +117,25 @@ impl Watch {
             1
         }
     }
-    pub fn refresh(&self, hwnd: H, event: u32, id: usize) -> bool {
+    pub fn refresh(&self, hwnd: H, event: u32, id: usize) -> Option<Refresh> {
         if hwnd != self.frame || event != WM_TIMER {
-            return false;
+            return None;
         }
         match id {
-            WATCHDOG => true,
+            WATCHDOG => Some(Refresh::All),
             BURST => {
                 unsafe {
                     KillTimer(self.frame, BURST);
                 }
-                PENDING.with(|v| v.replace(false))
+                PENDING.with(|v| v.take())
             }
-            _ => false,
+            _ => None,
         }
     }
     fn detach(&mut self) {
         FRAME.with(|v| v.set(0));
-        PENDING.with(|v| v.set(false));
+        SCOPED.with(|v| v.set(false));
+        PENDING.with(|v| v.set(None));
         unsafe {
             for hook in self.hooks.drain(..) {
                 UnhookWinEvent(hook);

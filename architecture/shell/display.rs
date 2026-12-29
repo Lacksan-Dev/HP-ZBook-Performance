@@ -104,6 +104,57 @@ extern "system" fn collect(monitor: H, _dc: H, _rect: *const i32, data: H) -> i3
     }
 }
 
+// Enumerate only on a preview request or a cycle command. No monitor names
+// or handles are persisted. Invalid enumeration leaves the single-window path.
+pub unsafe fn areas() -> Vec<BoxPx> {
+    let mut work = Vec::<BoxPx>::new();
+    if EnumDisplayMonitors(0, std::ptr::null(), collect, &mut work as *mut _ as H) == 0 {
+        return Vec::new();
+    }
+    work.sort_unstable_by_key(|a| (a.x, a.y, a.w, a.h));
+    work.dedup();
+    #[cfg(scope_probe)]
+    if !work.is_empty() {
+        // Two overlapping preview frames on the single hosted runner display.
+        work = vec![
+            BoxPx {
+                x: 10,
+                y: 10,
+                w: 700,
+                h: 460,
+            },
+            BoxPx {
+                x: 350,
+                y: 60,
+                w: 700,
+                h: 460,
+            },
+        ];
+    }
+    work
+}
+
+pub fn monitor(hwnd: H) -> H {
+    unsafe {
+        #[cfg(scope_probe)]
+        {
+            let mut rect = [0; 4];
+            if GetWindowRect(hwnd, rect.as_mut_ptr()) == 0 {
+                return 0;
+            }
+            if rect[0] < 300 {
+                1
+            } else {
+                2
+            }
+        }
+        #[cfg(not(scope_probe))]
+        {
+            MonitorFromWindow(hwnd, 2)
+        }
+    }
+}
+
 thread_local! {
     // The preview has a single top-level window on this UI thread.
     static ON_RESTORE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -174,6 +225,9 @@ unsafe fn arrange(frame: H, dpi: u32) {
 }
 extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize) -> H {
     unsafe {
+        if matches!(m, 3 | 5 | 0x007e | 0x02e0) {
+            super::task_events::frame_changed();
+        }
         match m {
             // Only react to display topology and work-area notifications.
             // Never store or dereference WM_SETTINGCHANGE's optional string.
@@ -223,13 +277,26 @@ pub struct Display {
     pub dpi: u32,
 }
 impl Display {
-    pub unsafe fn init(frame: H) -> Self {
+    pub unsafe fn init(frame: H, area: Option<BoxPx>) -> Self {
         let dpi = GetDpiForWindow(frame).max(96);
         let mut r = [0; 4];
         if GetWindowRect(frame, r.as_mut_ptr()) != 0 {
             r[2] = r[0] + px(860, dpi);
             r[3] = r[1] + px(580, dpi);
-            fit(frame, r);
+            if let Some(area) = area {
+                place(
+                    frame,
+                    BoxPx {
+                        x: area.x + px(30, dpi),
+                        y: area.y + px(30, dpi),
+                        w: px(860, dpi),
+                        h: px(580, dpi),
+                    }
+                    .fit(area),
+                );
+            } else {
+                fit(frame, r);
+            }
         }
         assert_ne!(SetWindowSubclass(frame, notify, 4, 0), 0);
         Self {
@@ -252,11 +319,7 @@ impl Display {
         let Some(current) = work_area(MonitorFromRect(rect.as_ptr(), 2)) else {
             return;
         };
-        let mut work = Vec::<BoxPx>::new();
-        if EnumDisplayMonitors(0, std::ptr::null(), collect, &mut work as *mut _ as H) == 0 {
-            return;
-        }
-        if let Some(target) = self.placements.cycle(bounds, current, work, reverse) {
+        if let Some(target) = self.placements.cycle(bounds, current, areas(), reverse) {
             if target != bounds {
                 place(frame, target);
             }

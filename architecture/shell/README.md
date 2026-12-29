@@ -2,7 +2,7 @@
 
 Run desktop.exe as a standard user in a test session. The default folder is the user's profile. A single directory argument selects another initial view. Desktop combines the per-user and Public Desktop known folders. The profile Desktop directory is the personal fallback. Programs lists local Start Menu shortcuts. Windows enumerates visible titled windows. Double-click or press Enter on a selected row to open it or request foreground focus. Up navigates to the parent. Refresh reloads the current view. Close the window to exit. No installation or shell registration.
 
-The first build is a companion window. Future work includes taskbar tracking, packaged apps, desktop hosting, virtual folders, notifications, focus and keyboard access, multi-monitor desktop hosting, Explorer recovery and crash tests. Keep the stock shell running throughout development.
+The first build is a companion window. Future work includes packaged apps, desktop hosting, virtual folders, notifications, keyboard access, Explorer recovery and crash tests. Keep the stock shell running throughout development.
 
 ## Resizing and display scaling
 
@@ -12,15 +12,25 @@ The Windows navigation test resizes a disposable probe and checks control bounds
 
 ## Monitor placement and recovery
 
-With focus on the grid, list or toolbar in a restored window, press F8 to move to the next monitor or Shift+F8 to move back. The shortcut stays local to the preview and leaves address and search input alone. Work areas are ordered by left edge, then top edge. On a single display both commands bring the frame into bounds. When cycling, the preview remembers its last rectangle per work area in memory. A changed set of rectangles resets the saved positions on the next cycle. Each monitor still shares one shell window.
+With focus on the grid, list or toolbar in a restored window, press F8 to move to the next monitor or Shift+F8 to move back. The shortcut stays local to the preview and leaves address and search input alone. Work areas are ordered by left edge, then top edge. On a single display both commands bring the frame into bounds. When cycling, the preview remembers its last rectangle per work area in memory. A changed set of rectangles resets the saved positions on the next cycle. By default the preview uses one shell window.
 
 Windows display-change and work-area notifications fit the restored frame to the nearest usable work area. This can bring a spanning window onto one screen. A minimized or maximized frame waits until restoration. Closing the preview discards the placement state.
 
 On a disposable Windows runner, the test moves only its own probe off screen and sends simulated WM_DISPLAYCHANGE and SPI_SETWORKAREA notifications directly to it. `monitor.csv` records the synchronous message round trip through the window procedure. Verification of bounds and selection follows each sample. Trial zero warms up both cases. Ten trials alternate order and report the median and nearest-rank p95. These timings exclude physical disconnection, OS detection, painting and Explorer. Synthetic multi-monitor geometry tests cover negative coordinates, wraparound, resizing, duplicates and stale snapshots.
 
+## Independent monitor previews
+
+Run `desktop.exe --per-monitor` in a disposable Windows desktop session to open one preview for each distinct work area at startup. Use `desktop.exe --per-monitor "C:\Lab\Personal" "C:\Lab\Public"` for isolated test roots. The second directory is optional. Each frame has its own navigation history, focus, selection, launcher, watchers and message loop. Close frames individually to end the session. An unavailable monitor enumeration falls back to one ordinary preview.
+
+Each bottom row shows up to four tasks on the frame's current monitor in discovery order. Buttons and Ctrl+1 through Ctrl+4 address those same tasks. All and Ctrl+0 still cover every monitor. Moving a window updates local slots from the cached global list. Title and lifecycle events take priority and trigger full enumeration. Frame movement also refreshes local slots. Window identity and display assignment are checked again before slot activation. The shell excludes its own process before reading titles.
+
+This is a windowed experiment. Display changes recover existing frames into usable work areas. Adding or removing monitors during a session can leave overlapping or missing previews until relaunch. Separate frames currently duplicate folder subscriptions and task tracking.
+
+The Windows job checks native frame count against Windows Forms screen enumeration. Two additional probe builds simulate display membership by window position, using two real frames per build and the same moving fixture. `task-scopes.csv` records time from moving the fixture until both local taskbars agree, including polling by the observer. Trial zero warms up both variants. Twenty paired moves alternate observation order, with median and nearest-rank p95. This compares Rust event handling with 500 ms polling. It excludes first paint, physical monitor transitions and Explorer. The simulated split and fixture-only task filter are absent from desktop.exe.
+
 ## Desktop icon preview
 
-Use `desktop.exe "C:\Lab\Fixture" --desktop` to designate a test folder as this window's Desktop for one process. This leaves Windows folder mappings and the running shell untouched. The native list view uses large system images for folders, shortcuts, executables and other files. It avoids loading individual target icons. Arrow keys, Home, End, Enter, double-click, Back and live changes share the folder navigation model. The worker supplies directory hints. At 513 entries or on image/control failure the regular file view takes over. The grid returns at 512 entries. Virtual objects, drag placement and separate desktop surfaces per monitor remain open.
+Use `desktop.exe "C:\Lab\Fixture" --desktop` to designate a test folder as this window's Desktop for one process. This leaves Windows folder mappings and the running shell untouched. The native list view uses large system images for folders, shortcuts, executables and other files. It avoids loading individual target icons. Arrow keys, Home, End, Enter, double-click, Back and live changes share the folder navigation model. The worker supplies directory hints. At 513 entries or on image/control failure the regular file view takes over. The grid returns at 512 entries. Virtual objects and drag placement remain open.
 
 For an isolated two-folder preview, use `desktop.exe "C:\Lab\Personal" --desktop "C:\Lab\Public"`. The one-folder preview stays isolated. The optional second root must be absolute. The worker watches both roots, compares full filenames including extensions with Windows ordinal case-insensitive matching, and gives personal items priority over public matches. This is an experimental collision policy. The view sorts by filename and keeps full paths for activation. When a selected item disappears, a newly revealed namesake requires fresh selection. Back returns from a public subfolder to the combined view. Up and relative address entry still follow physical paths.
 
