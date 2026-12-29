@@ -40,6 +40,11 @@ public static class Scope {
   if(Read(h,13,(IntPtr)buf.Capacity,buf,2,2000,out n)==IntPtr.Zero)throw new Exception("Task button timeout");
   return buf.ToString();
  }
+ public static bool Folder(IntPtr frame,string path,int count){
+  IntPtr list=GetDlgItem(frame,9);
+  return IsWindowVisible(list) && String.Equals(Text(frame),"Lacksan | "+path,StringComparison.OrdinalIgnoreCase)
+   && List(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt32()==count;
+ }
  public static bool Matched(IntPtr[] frames,int side){
   for(int i=0;i<2;i++){
     IntPtr button=GetDlgItem(frames[i],20);
@@ -211,6 +216,79 @@ try {
         if($a.Count -ne 10){throw 'Missing topology samples'}
         Write-Host "TOPOLOGY simulated $op n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
     }
+    # Navigate the right preview into a child, visit a second folder and go
+    # Back so both directions of history must survive a replacement window.
+    $childPath=Join-Path $root 'Child'
+    $nextPath=Join-Path $childPath 'zz-next'
+    $inserted=Join-Path $childPath 'a-inserted'
+    $null=[IO.Directory]::CreateDirectory($nextPath)
+    $null=[IO.Directory]::CreateDirectory((Join-Path $childPath 'b-selected'))
+    $right=([Scope]::Frames($owner))[1]
+    $grid=[Scope]::GetDlgItem($right,14)
+    Send-To $grid 256 36
+    Await-State 'select child' {[Scope]::List($grid,0x100c,[intptr](-1),[intptr]2).ToInt32() -eq 0}
+    Send-To $grid 256 13
+    Await-State 'open child' {[Scope]::Folder($right,$childPath,2)}
+    $items=[Scope]::GetDlgItem($right,9)
+    $null=[Scope]::List($items,0x186,[intptr]1,[intptr]::Zero)
+    Send-To $items 256 13
+    Await-State 'open forward destination' {[Scope]::Folder($right,$nextPath,0)}
+    Send-To ([Scope]::GetDlgItem($right,6)) 256 13
+    Await-State 'before detach' {[Scope]::Folder($right,$childPath,2)}
+    $null=[Scope]::List($items,0x186,[intptr]::Zero,[intptr]::Zero)
+
+    foreach($trial in 0..10){
+        $status='failed'
+        $timer=[Diagnostics.Stopwatch]::new()
+        try {
+            Send-To $stable 0x807d 1
+            Await-State 'detach child' {[Scope]::Frames($owner).Length -eq 1}
+            # Shift the selected directory between rows 0 and 1 while detached.
+            $index=1-($trial%2)
+            if($index){$null=[IO.Directory]::CreateDirectory($inserted)}
+            else{[IO.Directory]::Delete($inserted)}
+            $timer.Start()
+            Send-To $stable 0x807d 2
+            Await-State "resume $trial" {
+                $live=[Scope]::Frames($owner)
+                if($live.Length -ne 2 -or $live[0] -ne $stable){return $false}
+                [Scope]::Folder($live[1],$childPath,(2+$index)) -and
+                    [Scope]::List([Scope]::GetDlgItem($live[1],9),0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq $index -and
+                    [Scope]::IsWindowEnabled([Scope]::GetDlgItem($live[1],6)) -and
+                    [Scope]::IsWindowEnabled([Scope]::GetDlgItem($live[1],7)) -and [Scope]::Matched($live,1)
+            }
+            $timer.Stop()
+            $status='ok'
+        } finally {
+            $rows.Add([pscustomobject]@{variant='resume';trial=$trial;side=1;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+        }
+    }
+    $a=@($rows|Where-Object {$_.variant -eq 'resume' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 10){throw 'Missing resume samples'}
+    Write-Host "RESUME simulated n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    $right=([Scope]::Frames($owner))[1]
+    Send-To ([Scope]::GetDlgItem($right,7)) 256 13
+    Await-State 'restored forward' {[Scope]::Folder($right,$nextPath,0)}
+    Send-To $stable 0x807d 1
+    Await-State 'detach before deletion' {[Scope]::Frames($owner).Length -eq 1}
+    [IO.Directory]::Delete($nextPath)
+    Send-To $stable 0x807d 2
+    Await-State 'missing resumed destination' {
+        $live=[Scope]::Frames($owner)
+        $live.Length -eq 2 -and [Scope]::Folder($live[1],"$nextPath (unavailable)",0)
+    }
+    $right=([Scope]::Frames($owner))[1]
+    Send-To ([Scope]::GetDlgItem($right,6)) 256 13
+    Await-State 'recover via back' {
+        [Scope]::Folder($right,$childPath,2) -and
+            [Scope]::List([Scope]::GetDlgItem($right,9),0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 1
+    }
+    Send-To ([Scope]::GetDlgItem($right,6)) 256 13
+    Await-State 'recover desktop selection' {
+        $grid=[Scope]::GetDlgItem($right,14)
+        [Scope]::IsWindowVisible($grid) -and [Scope]::List($grid,0x100c,[intptr](-1),[intptr]2).ToInt32() -eq 0
+    }
+    Write-Host 'RESUME PASS reordered rows, Forward, missing folder, Back and desktop selection'
     $pair=[Scope]::Frames($owner)
     Send-To ([Scope]::GetDlgItem($pair[1],24)) 256 13
     Await-State 'reconnected global list' {[Scope]::IsWindowVisible([Scope]::GetDlgItem($pair[1],9))}

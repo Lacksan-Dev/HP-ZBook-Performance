@@ -1,7 +1,8 @@
 // The supervisor owns logical slots. Only the UI thread may move or destroy its
 // window. WM_NULL wakes an idle pump, while the private channel carries intent.
 use super::{
-    display, geometry::BoxPx, placement, run_frame, GetWindowThreadProcessId, PostMessageW, H,
+    display, geometry::BoxPx, navigation::History, placement, resume, run_frame,
+    GetWindowThreadProcessId, PostMessageW, H,
 };
 use std::{
     path::Path,
@@ -23,10 +24,14 @@ pub struct Session {
     events: mpsc::Sender<Event>,
     hwnd: Arc<AtomicIsize>,
     updates: mpsc::Receiver<BoxPx>,
+    snapshot: mpsc::Sender<History>,
 }
 impl Session {
     pub fn register(&self, frame: H) {
         self.hwnd.store(frame, Ordering::Release);
+    }
+    pub fn save(&self, history: History) {
+        let _ = self.snapshot.send(history);
     }
     pub fn changed(&self) {
         let _ = self.events.send(Event::Change);
@@ -57,6 +62,7 @@ struct Worker {
     id: ThreadId,
     hwnd: Arc<AtomicIsize>,
     updates: Option<mpsc::Sender<BoxPx>>,
+    snapshot: Option<mpsc::Receiver<History>>,
 }
 impl Worker {
     fn wake(&self) {
@@ -83,7 +89,9 @@ impl Drop for Worker {
 pub fn run(home: &Path, start: &Path, mut areas: Vec<BoxPx>) -> bool {
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
-        let launch = |area| {
+        let mut detached = resume::Detached::default();
+        let launch = |area, pending| {
+            let (snapshot, reply) = mpsc::channel();
             let (ready, wait) = mpsc::channel();
             let (updates, inbox) = mpsc::channel();
             let hwnd = Arc::new(AtomicIsize::new(0));
@@ -91,11 +99,13 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<BoxPx>) -> bool {
                 events: tx.clone(),
                 hwnd: hwnd.clone(),
                 updates: inbox,
+                snapshot,
             };
             let handle = thread::Builder::new()
                 .name("shell-preview".into())
                 .spawn_scoped(scope, move || {
-                    run_frame(home, start, Some(area), Some(ready), Some(session))
+                    let history = resume::restore(start, pending);
+                    run_frame(home, history, Some(area), Some(ready), Some(session))
                 })
                 .ok()?;
             // Stagger common-control and icon initialization with a bounded wait.
@@ -104,10 +114,15 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<BoxPx>) -> bool {
                 id: handle.thread().id(),
                 hwnd,
                 updates: Some(updates),
+                snapshot: Some(reply),
             })
         };
         // Vacant slots preserve manual closes across repeated notifications.
-        let mut slots: Vec<_> = areas.iter().copied().map(launch).collect();
+        let mut slots: Vec<_> = areas
+            .iter()
+            .copied()
+            .map(|area| launch(area, None))
+            .collect();
         if slots.iter().all(Option::is_none) {
             return false;
         }
@@ -138,12 +153,25 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<BoxPx>) -> bool {
                         continue;
                     }
                     let mapping = placement::assign(&areas, &next);
+                    // Reserve the reply before dropping each removed worker.
+                    // A manual close drops its receiver without caching anything.
+                    for (i, slot) in slots.iter_mut().enumerate() {
+                        if !mapping.contains(&Some(i)) {
+                            if let Some(mut worker) = slot.take() {
+                                if let Some(reply) = worker.snapshot.take() {
+                                    detached.save(areas[i], reply);
+                                }
+                            }
+                        }
+                    }
                     slots = next
                         .iter()
                         .zip(mapping)
                         .map(|(&area, previous)| {
+                            // A live slot moving here supersedes any older snapshot.
+                            let pending = detached.take(area);
                             let Some(i) = previous else {
-                                return launch(area);
+                                return launch(area, pending);
                             };
                             let worker = slots[i].take()?;
                             if area != areas[i] {

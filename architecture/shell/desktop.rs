@@ -19,6 +19,7 @@ use navigation::{Action, History};
 mod placement;
 mod program_watch;
 mod programs;
+mod resume;
 mod search_ui;
 mod task_events;
 mod tasks;
@@ -244,19 +245,18 @@ fn main() {
             return;
         }
     }
-    run_frame(&home, &start, None, None, None);
+    run_frame(&home, History::new(start), None, None, None);
 }
 
 fn run_frame(
     home: &Path,
-    start: &Path,
+    mut history: History,
     area: Option<geometry::BoxPx>,
     mut ready: Option<std::sync::mpsc::Sender<()>>,
     session: Option<topology::Session>,
 ) {
     unsafe {
         let scoped = area.is_some();
-        let mut history = History::new(start.to_owned());
         let mut pending = None;
         let create = |class: &str, label: &str, style: u32, x, y, w, h, parent, id| {
             CreateWindowExW(
@@ -396,12 +396,17 @@ fn run_frame(
         #[cfg(task_metrics)]
         let mut scans = 0isize;
         while IsWindow(frame) != 0 {
-            if session
-                .as_ref()
-                .is_some_and(|control| !control.apply(frame))
-            {
-                DestroyWindow(frame);
-                break;
+            if let Some(control) = &session {
+                if !control.apply(frame) {
+                    // Save only committed navigation. Ignore drafts, in-flight
+                    // destinations, temporary empty rows and non-folder views.
+                    if mode == 1 && !dirty && !awaiting_first && !unavailable {
+                        history.remember(paths.get(view.selected(list)));
+                    }
+                    control.save(history);
+                    DestroyWindow(frame);
+                    break;
+                }
             }
             let mut loaded = None;
             let request = address_request.take();
