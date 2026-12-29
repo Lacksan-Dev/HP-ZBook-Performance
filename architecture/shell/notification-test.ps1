@@ -1,0 +1,97 @@
+# Called by navigation.ps1 with its native UI helpers and disposable fixture.
+param($Root,$Rows)
+$ErrorActionPreference='Stop'
+function Wait-AlertState($name,[scriptblock]$condition) {
+    $deadline=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        if($app.HasExited){throw "NOTIFY exited during $name"}
+        if(& $condition){return}
+        [Threading.Thread]::Sleep(2)
+    }while($deadline.ElapsedMilliseconds -lt 8000)
+    throw "NOTIFY timeout during $name"
+}
+function Read-Label($handle){
+    $buf=[Text.StringBuilder]::new(512)
+    $null=[Nav]::ReadText($handle,13,[intptr]512,$buf)
+    $buf.ToString()
+}
+function Read-List($handle,$message){
+    [Nav]::List($handle,$message,[intptr]::Zero,[intptr]::Zero).ToInt32()
+}
+$fixture=Join-Path $Root 'AlertFixture'
+$app=Start-Process "$PSScriptRoot\desktop.exe" -ArgumentList ('"'+$fixture+'"') -PassThru
+try {
+    Wait-AlertState 'unavailable folder' { $app.Refresh(); $app.MainWindowTitle -eq "Lacksan | $fixture (unavailable)" }
+    $frame=$app.MainWindowHandle
+    $toggle=[Nav]::GetDlgItem($frame,25)
+    $heading=[Nav]::GetDlgItem($frame,26)
+    $inbox=[Nav]::GetDlgItem($frame,27)
+    $clear=[Nav]::GetDlgItem($frame,29)
+    $list=[Nav]::GetDlgItem($frame,9)
+    $address=[Nav]::GetDlgItem($frame,12)
+    if((Read-Label $toggle) -ne 'Alerts (1)' -or [Nav]::IsWindowVisible($inbox)){throw 'Initial alert badge'}
+    # BM_CLICK uses the native button command path.
+    $null=[Nav]::List($toggle,0xf5,[intptr]::Zero,[intptr]::Zero)
+    Wait-AlertState 'open via button' {
+        [Nav]::IsWindowVisible($inbox) -and (Read-List $inbox 0x18b) -eq 1 -and (Read-Label $toggle) -eq 'Alerts (0)'
+    }
+    if([Nav]::RowName($inbox,1) -cne 'Folder unavailable. Use Back or Desktop.'){throw 'Alert accessible name'}
+    $null=[IO.Directory]::CreateDirectory($fixture)
+    [IO.File]::WriteAllText((Join-Path $fixture 'sample.txt'),'')
+    Wait-AlertState 'live recovery with retained selection' {
+        [Nav]::Ready($frame,$list,"Lacksan | $fixture",1) -and
+        (Read-List $inbox 0x18b) -eq 2 -and (Read-List $inbox 0x188) -eq 1
+    }
+    if([Nav]::RowName($inbox,1) -cne 'Folder available again.'){throw 'Newest alert missing'}
+    Send-Key $inbox 38
+    Wait-AlertState 'arrow selection' {(Read-List $inbox 0x188) -eq 0}
+    Send-Key $inbox 46
+    Wait-AlertState 'dismiss' {(Read-List $inbox 0x18b) -eq 1}
+    if([Nav]::RowName($inbox,1) -cne 'Folder unavailable. Use Back or Desktop.'){throw 'Wrong alert dismissed'}
+    Send-Key $inbox 27
+    Wait-AlertState 'escape' {![Nav]::IsWindowVisible($inbox)}
+    $null=[Nav]::List($list,0x186,[intptr]::Zero,[intptr]::Zero)
+    $draft=Join-Path $fixture 'absent'
+    foreach($attempt in 1,2){
+        $null=[Nav]::SendMessage($address,12,[intptr]::Zero,$draft)
+        Send-Key $address 13
+        Wait-AlertState 'invalid destination' {
+            [Nav]::Ready($frame,$list,"Lacksan | $fixture (destination unavailable)",1)
+        }
+        if($attempt -eq 1){
+            Send-Key $address 27
+            Wait-AlertState 'reset draft' {[Nav]::Ready($frame,$list,"Lacksan | $fixture",1)}
+        }
+    }
+    if((Read-Label $toggle) -ne 'Alerts (1)'){throw 'Retry badge mismatch'}
+    foreach($round in 0..10){
+        $status='failed'
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        try {
+            Send-Key $list 0x78
+            Wait-AlertState "drawer $round" {
+                [Nav]::IsWindowVisible($inbox) -and (Read-List $inbox 0x18b) -eq 2 -and
+                (Read-Label $heading) -eq 'Notifications (2)' -and (Read-Label $toggle) -eq 'Alerts (0)'
+            }
+            $watch.Stop()
+            if([Nav]::RowName($inbox,1) -cne 'Destination unavailable. Check the address and try again. (x2)'){throw 'Retry history mismatch'}
+            if((Read-Label $address) -ne $draft -or (Read-List $list 0x188) -ne 0){throw 'Folder state changed'}
+            Send-Key $inbox 27
+            Wait-AlertState 'drawer closed' {![Nav]::IsWindowVisible($inbox)}
+            $status='ok'
+        } finally {
+            $Rows.Add([pscustomobject]@{operation='OpenAlerts';variant='Rust';trial=$round;ms=$watch.Elapsed.TotalMilliseconds;status=$status})
+        }
+    }
+    Send-Key $toggle 13
+    Wait-AlertState 'reopen' {[Nav]::IsWindowVisible($inbox)}
+    $null=[Nav]::List($clear,0xf5,[intptr]::Zero,[intptr]::Zero)
+    Wait-AlertState 'clear' {
+        (Read-List $inbox 0x18b) -eq 0 -and (Read-Label $heading) -eq 'No notifications' -and ![Nav]::IsWindowEnabled($clear)
+    }
+    $a=@($Rows | Where-Object {$_.operation -eq 'OpenAlerts' -and $_.trial -gt 0 -and $_.status -eq 'ok'} | ForEach-Object {$_.ms} | Sort-Object)
+    if($a.Count -ne 10){throw 'Missing alert timings'}
+    Write-Host "NOTIFY PASS recovery, accessible names, selection, dismissal, draft, repeated failures, clear. n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+} finally {
+    Close-Host $app
+}

@@ -286,18 +286,26 @@ pub unsafe fn refit(frame: H, assigned: Option<BoxPx>) {
         place(frame, target);
     }
 }
-unsafe fn arrange(frame: H, dpi: u32) {
+pub unsafe fn arrange(frame: H, dpi: u32) {
     let mut r = [0; 4];
     if IsIconic(frame) != 0 || GetClientRect(frame, r.as_mut_ptr()) == 0 || r[2] <= 0 || r[3] <= 0 {
         return;
     }
     let child = |id| GetDlgItem(frame, id);
     let input = IsWindowVisible(child(10)) != 0 || IsWindowVisible(child(12)) != 0;
-    let layout = Layout::new(r[2], r[3], dpi, input);
+    let mut layout = Layout::new(r[2], r[3], dpi, input);
+    if IsWindowVisible(child(27)) != 0 {
+        let (title, list, buttons) = layout.split_notifications(dpi);
+        place(child(26), title);
+        place(child(27), list);
+        for (id, b) in (28..=30).zip(buttons) {
+            place(child(id), b);
+        }
+    }
     for (id, b) in [6, 7, 4, 1, 2, 3, 5].into_iter().zip(layout.tools) {
         place(child(id), b);
     }
-    for (id, b) in (20..=24).zip(layout.tasks) {
+    for (id, b) in [20, 21, 22, 23, 25, 24].into_iter().zip(layout.tasks) {
         place(child(id), b);
     }
     place(child(10), layout.search);
@@ -332,6 +340,11 @@ extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize)
             super::task_events::frame_changed();
         }
         match m {
+            // Forward BN_CLICKED, including Space and accessibility activation.
+            0x111 if l != 0 && matches!(w, 25 | 28..=30) && GetDlgItem(frame, w as i32) == l => {
+                PostMessageW(frame, super::notification_ui::COMMAND, w, 0);
+                return 0;
+            }
             // Only react to display topology and work-area notifications.
             // Never store or dereference WM_SETTINGCHANGE's optional string.
             #[cfg(scope_probe)]
@@ -480,7 +493,7 @@ impl Display {
         self.dpi = dpi;
         view.scale_icons(px(32, dpi));
         if self.font != 0 {
-            for id in (1..=14).chain(20..=24) {
+            for id in (1..=14).chain(20..=30) {
                 let h = GetDlgItem(frame, id);
                 if h != 0 && SendMessageW(h, 0x31, 0, 0) != self.font {
                     SendMessageW(h, 0x30, self.font as usize, 1);

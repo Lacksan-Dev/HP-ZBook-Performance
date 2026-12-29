@@ -25,7 +25,7 @@ pub fn px(value: i32, dpi: u32) -> i32 {
 
 pub struct Layout {
     pub tools: [BoxPx; 7],
-    pub tasks: [BoxPx; 5],
+    pub tasks: [BoxPx; 6],
     pub search: BoxPx,
     pub label: BoxPx,
     pub address: BoxPx,
@@ -34,6 +34,37 @@ pub struct Layout {
 }
 
 impl Layout {
+    // Reserve space from the current content rectangle. The same task row
+    // stays available while reading alerts or interacting with the folder.
+    pub fn split_notifications(&mut self, dpi: u32) -> (BoxPx, BoxPx, [BoxPx; 3]) {
+        let full = self.content;
+        let gap = px(6, dpi);
+        let panel = (full.h / 2).min(px(218, dpi));
+        self.content.h = (full.h - panel - gap).max(1);
+        let y = full.y + full.h - panel;
+        let h = px(30, dpi).min((panel / 2).max(1));
+        let w = ((full.w + gap) / 5 - gap).max(1);
+        let x = full.x + full.w - 3 * (w + gap);
+        let label = BoxPx {
+            x: full.x,
+            y,
+            w: (x - full.x).max(1),
+            h,
+        };
+        let buttons = std::array::from_fn(|i| BoxPx {
+            x: x + gap + i as i32 * (w + gap),
+            y,
+            w,
+            h,
+        });
+        let list = BoxPx {
+            y: y + h + gap,
+            h: (panel - h - gap).max(1),
+            ..full
+        };
+        (label, list, buttons)
+    }
+
     pub fn new(width: i32, height: i32, dpi: u32, input: bool) -> Self {
         let scale = |n| px(n, dpi);
         let x = scale(12);
@@ -77,7 +108,7 @@ impl Layout {
         let columns = (usable / scale(112)).max(1);
         Self {
             tools: std::array::from_fn(|i| row(i, 7, scale(10))),
-            tasks: std::array::from_fn(|i| row(i, 5, tasks_y)),
+            tasks: std::array::from_fn(|i| row(i, 6, tasks_y)),
             search,
             label,
             address,
@@ -124,6 +155,23 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn drawer_avoids_content_and_taskbar_at_each_scale() {
+        for dpi in [96, 120, 144, 192, 288, 384] {
+            for input in [true, false] {
+                for (w, h) in [(592, 310), (844, 540), (1920, 1080)] {
+                    let mut layout = Layout::new(px(w, dpi), px(h, dpi), dpi, input);
+                    let (title, list, buttons) = layout.split_notifications(dpi);
+                    assert!(layout.content.y + layout.content.h < title.y);
+                    assert!(title.x + title.w < buttons[0].x);
+                    assert_eq!(buttons[2].x + buttons[2].w, list.x + list.w);
+                    assert!(title.y + title.h < list.y && list.h >= px(32, dpi));
+                    assert!(list.y + list.h < layout.tasks[0].y);
+                }
+            }
+        }
+    }
+
     #[test]
     fn negative_monitor_and_oversized_suggestion() {
         let work = BoxPx {

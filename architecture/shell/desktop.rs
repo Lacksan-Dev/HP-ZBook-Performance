@@ -15,7 +15,10 @@ use std::{
     ptr::null,
 };
 mod navigation;
+mod notification_ui;
+mod notifications;
 use navigation::{Action, History};
+use notifications::Notice;
 mod placement;
 mod program_watch;
 mod programs;
@@ -362,6 +365,11 @@ fn run_frame(
         });
         let more = create("BUTTON", "All", 0x50010000, 680, 490, 152, 38, frame, 24);
         assert_ne!(more, 0);
+        let mut alerts = notification_ui::Panel::new(frame, |class, label, style, id| {
+            let h = create(class, label, style, 0, 0, 1, 1, frame, id);
+            assert_ne!(h, 0);
+            h
+        });
         let mut display = display::Display::init(frame, area);
         view.scale_icons(geometry::px(32, display.dpi));
         let mut mode = 1;
@@ -466,6 +474,7 @@ fn run_frame(
                         dirty = true;
                     }
                     Err(_) if !changed => {
+                        alerts.push(Notice::Destination);
                         destination_failed = true;
                         if typed.is_some() {
                             address::select(address);
@@ -520,6 +529,20 @@ fn run_frame(
                             // Recheck the selection after a drag completes.
                             history.remember(paths.get(view.selected(list)));
                             anchor = paths.get(view.top(list)).cloned();
+                        }
+                        if failed != unavailable {
+                            alerts.push(if failed {
+                                Notice::FolderLost
+                            } else {
+                                Notice::FolderRecovered
+                            });
+                        }
+                        if !failed && entries.public_unavailable != public_unavailable {
+                            alerts.push(if entries.public_unavailable {
+                                Notice::PublicLost
+                            } else {
+                                Notice::PublicRecovered
+                            });
                         }
                         awaiting_first = false;
                         loaded = Some(entries);
@@ -643,8 +666,14 @@ fn run_frame(
                                 paths = Rc::new(v.paths);
                                 directory_hints = v.folders;
                                 public_unavailable = v.public_unavailable;
+                                if public_unavailable && !live {
+                                    alerts.push(Notice::PublicLost);
+                                }
                             }
-                            Some(Err(_)) => unavailable = true,
+                            Some(Err(_)) => {
+                                unavailable = true;
+                                alerts.push(Notice::FolderLost);
+                            }
                             None => awaiting_first = true,
                         }
                         title += folder_status(
@@ -750,6 +779,13 @@ fn run_frame(
                 if let Some(control) = &session {
                     control.changed();
                 }
+                continue;
+            }
+            // Keep F9 available to native text input and IME conversion.
+            if h != edit
+                && h != address
+                && alerts.handle(h, event, msg[2], msg[3] & (1 << 30) != 0, list, display.dpi)
+            {
                 continue;
             }
             // F8 / Shift+F8 in the preview only. Keep conversion keys in both edits.
@@ -1019,6 +1055,7 @@ fn run_frame(
                     paths.get(i)
                 } {
                     if searching && !p.is_file() {
+                        alerts.push(Notice::Shortcut);
                         SetWindowTextW(
                             frame,
                             wide("Lacksan | Missing shortcut. Use Refresh.").as_ptr(),
@@ -1031,6 +1068,7 @@ fn run_frame(
                     } else if ShellExecuteW(frame, null(), wide(p).as_ptr(), null(), null(), 1)
                         <= 32
                     {
+                        alerts.push(Notice::OpenFailed);
                         SetWindowTextW(frame, wide("Lacksan | Open failed").as_ptr());
                     }
                 }

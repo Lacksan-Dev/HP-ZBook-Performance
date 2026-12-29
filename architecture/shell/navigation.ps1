@@ -987,6 +987,9 @@ try{
     Test-FirstRead
     $operation='desktop icons'
     Test-DesktopGrid
+    $operation='notifications'
+    $trial=-1
+    & "$PSScriptRoot/notification-test.ps1" -Root $root -Rows $rows
     if($startupError){
         $operation='startup'
         throw $startupError

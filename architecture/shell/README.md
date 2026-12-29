@@ -2,7 +2,15 @@
 
 Run desktop.exe as a standard user in a test session. The default folder is the user's profile. A single directory argument selects another initial view. Desktop combines the per-user and Public Desktop known folders. The profile Desktop directory is the personal fallback. Programs lists local Start Menu shortcuts. Windows enumerates visible titled windows. Double-click or press Enter on a selected row to open it or request foreground focus. Up navigates to the parent. Refresh reloads the current view. Close the window to exit. No installation or shell registration.
 
-The first build is a companion window. Future work includes packaged apps, desktop hosting, virtual folders, notifications, keyboard access, Explorer recovery and crash tests. Keep the stock shell running throughout development.
+The first build is a companion window. Future work includes packaged apps, desktop hosting, virtual folders, Windows toast integration, keyboard access, Explorer recovery and crash tests. Keep the stock shell running throughout development.
+
+## Shell notifications
+
+Open **Alerts** on the taskbar or press F9 outside a text field. The panel shares the preview with the current folder, Programs or Windows view. Use Up and Down to select a message, Delete to dismiss it and Tab or Shift+Tab to reach Dismiss, Clear all and Close. Enter activates a button. Escape in the panel returns focus to the previous visible control or current list.
+
+Each frame keeps up to 32 messages in memory. Consecutive repeats share a counter. The badge counts unread groups. Opening the panel marks them read. A new entry keeps the selected message in view, and an evicted selection clears. Messages cover unavailable folders, recovery, missing public desktop content, failed destinations, stale shortcuts and failed launches. They contain fixed text only. Closing the frame discards its history. The preview leaves system and third-party notifications with Windows.
+
+The Windows navigation job runs the release build against a disposable missing folder, creates it during observation and checks live recovery, accessible row names, dismissal, repeated navigation errors, the address draft and selection. In `navigation.csv`, `OpenAlerts` measures F9 delivery through observation of the visible two-row list, heading and cleared badge. One warm-up precedes ten timed opens. This Rust-only UI test includes polling and excludes first paint. Explorer comparisons run separately.
 
 ## Resizing and display scaling
 
