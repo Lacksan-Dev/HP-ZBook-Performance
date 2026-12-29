@@ -57,6 +57,18 @@ function Await-State($name,[scriptblock]$check){
         if(& $check){return}
         [Threading.Thread]::Sleep(5)
     }while($timer.ElapsedMilliseconds -lt 6000)
+    foreach($entry in $apps.GetEnumerator()){
+        if($entry.Value.HasExited){Write-Host "SCOPE $($entry.Key) exit=$($entry.Value.ExitCode)";continue}
+        $live=[Scope]::Frames($entry.Value.Id)
+        Write-Host "SCOPE $($entry.Key) frames=$($live.Length)"
+        foreach($window in $live){
+            $states=foreach($id in 9,14,20,24){
+                $child=[Scope]::GetDlgItem($window,$id)
+                "$id=$([Scope]::IsWindowVisible($child))/$([Scope]::IsWindowEnabled($child))"
+            }
+            Write-Host "SCOPE controls=$states scans=$([Scope]::GetProp($window,'Lacksan.Test.Scans'))"
+        }
+    }
     throw "Scope timeout during $name"
 }
 function Send-To($h,$msg,$key){
@@ -91,7 +103,7 @@ try {
     foreach($v in $variants){
         $app=Start-Process "$PSScriptRoot\$v.exe" -ArgumentList $argument -PassThru
         $apps[$v]=$app
-        Await-State 'two desktop grids' {
+        Await-State "$v two desktop grids" {
             $views=[Scope]::Frames($app.Id)
             if($views.Length -ne 2){return $false}
             foreach($h in $views){if(![Scope]::IsWindowVisible([Scope]::GetDlgItem($h,14))){return $false}}

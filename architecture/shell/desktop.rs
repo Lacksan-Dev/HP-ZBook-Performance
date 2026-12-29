@@ -243,20 +243,33 @@ fn main() {
             // state. Closing one frame leaves all remaining previews usable.
             std::thread::scope(|scope| {
                 let (home, start) = (&home, &start);
+                // Let a sibling finish its initial common-control and shell icon
+                // setup before starting another UI thread. Never wait on its
+                // lifetime or indefinitely on a slow folder.
                 for &area in others {
-                    let _ = std::thread::Builder::new()
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    if std::thread::Builder::new()
                         .name("shell-preview".into())
-                        .spawn_scoped(scope, move || run_frame(home, start, Some(area)));
+                        .spawn_scoped(scope, move || run_frame(home, start, Some(area), Some(tx)))
+                        .is_ok()
+                    {
+                        let _ = rx.recv_timeout(std::time::Duration::from_millis(750));
+                    }
                 }
-                run_frame(home, start, Some(first));
+                run_frame(home, start, Some(first), None);
             });
             return;
         }
     }
-    run_frame(&home, &start, None);
+    run_frame(&home, &start, None, None);
 }
 
-fn run_frame(home: &Path, start: &Path, area: Option<geometry::BoxPx>) {
+fn run_frame(
+    home: &Path,
+    start: &Path,
+    area: Option<geometry::BoxPx>,
+    mut ready: Option<std::sync::mpsc::Sender<()>>,
+) {
     unsafe {
         let scoped = area.is_some();
         let mut history = History::new(start.to_owned());
@@ -722,6 +735,11 @@ fn run_frame(home: &Path, start: &Path, area: Option<geometry::BoxPx>) {
                 }
                 UpdateWindow(list);
                 SetWindowTextW(frame, wide(title).as_ptr());
+                if !awaiting_first {
+                    if let Some(tx) = ready.take() {
+                        let _ = tx.send(());
+                    }
+                }
                 dirty = false;
             }
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {

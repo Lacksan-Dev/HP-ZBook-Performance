@@ -67,16 +67,6 @@ jobs:
           ./task-tests.exe
           if ($LASTEXITCODE) { exit 1 }
           ./task-smoke.ps1
-      - name: Verify independent desktop frames and measure monitor-local task updates
-        if: always()
-        working-directory: architecture/shell
-        shell: powershell
-        run: |
-          rustc --edition 2021 -O --cfg task_metrics --cfg scope_probe desktop.rs -o local-events.exe
-          if ($LASTEXITCODE) { exit 1 }
-          rustc --edition 2021 -O --cfg task_metrics --cfg scope_probe --cfg poll_only desktop.rs -o local-poll.exe
-          if ($LASTEXITCODE) { exit 1 }
-          ./task-scopes.ps1
       - name: Measure taskbar update latency and idle CPU
         if: always()
         working-directory: architecture/shell
@@ -105,7 +95,29 @@ jobs:
             architecture/shell/search.csv
             architecture/shell/index-updates.csv
             architecture/shell/task-comparison.csv
-            architecture/shell/task-scopes.csv
             architecture/runs/*/*.csv
             architecture/runs/*/report.json
             architecture/runs/*/launcher.exe
+  monitor-previews:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify independent desktop frames and measure monitor-local task updates
+        working-directory: architecture/shell
+        shell: powershell
+        run: |
+          rustc --edition 2021 -O desktop.rs
+          if ($LASTEXITCODE) { exit 1 }
+          rustc --edition 2021 -O --cfg task_metrics --cfg scope_probe desktop.rs -o local-events.exe
+          if ($LASTEXITCODE) { exit 1 }
+          rustc --edition 2021 -O --cfg task_metrics --cfg scope_probe --cfg poll_only desktop.rs -o local-poll.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./task-scopes.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Monitor-previews
+          path: architecture/shell/task-scopes.csv
