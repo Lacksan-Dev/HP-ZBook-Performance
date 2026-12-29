@@ -1,6 +1,6 @@
 // A modeless native drawer. Leave the folder watcher, query and history alive.
 use super::{
-    display,
+    appearance, display,
     notifications::{Inbox, Notice},
     settings::{Change, Settings, Status},
     topology::Session,
@@ -16,7 +16,7 @@ extern "system" {
 }
 
 // Control IDs in visual and keyboard traversal order.
-const IDS: [usize; 7] = [27, 31, 28, 29, 30, 33, 34];
+const IDS: [usize; 8] = [27, 31, 28, 29, 30, 35, 33, 34];
 
 fn waker(frame: H, session: Option<&Session>) -> impl FnOnce() + Send + 'static {
     let broadcast = session.map(Session::preference_waker);
@@ -60,6 +60,7 @@ impl<'a> Panel<'a> {
             create("BUTTON", "Dismiss", 0x40010000, 28),
             create("BUTTON", "Clear all", 0x40010000, 29),
             create("BUTTON", "Close", 0x40010000, 30),
+            create("BUTTON", "High contrast", 0x40010002, 35),
         ];
         let status = prefs.has_profile().then(|| {
             prefs.on_loaded(waker(frame, session));
@@ -83,6 +84,12 @@ impl<'a> Panel<'a> {
         }
     }
     pub unsafe fn sync(&mut self) {
+        appearance::sync(
+            self.frame,
+            self.prefs
+                .contrast
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         let mut refresh = false;
         let track = self.open || matches!(self.last_status, None | Some(Status::Loading));
         if let Some(status) = self.status.filter(|_| track) {
@@ -91,7 +98,7 @@ impl<'a> Panel<'a> {
                 refresh = state == Status::Loading || self.last_status == Some(Status::Loading);
                 let busy = state.busy();
                 // Keep Tab and Escape available if the active button goes away.
-                let actions = &self.controls[5..];
+                let actions = &self.controls[6..];
                 if busy && actions.contains(&GetFocus()) {
                     SetFocus(self.controls[1]);
                 }
@@ -246,6 +253,17 @@ impl<'a> Panel<'a> {
                     }
                 }
                 self.sync();
+            }
+            35 if self.open && !repeat => {
+                if let Some(next) = appearance::next_choice() {
+                    self.prefs
+                        .contrast
+                        .store(next, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(session) = self.session {
+                        session.preferences_changed();
+                    }
+                    self.sync();
+                }
             }
             33 | 34 if self.open && !repeat && self.status.is_some() => {
                 let change = if command == 34 {

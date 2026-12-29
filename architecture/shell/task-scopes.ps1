@@ -36,6 +36,17 @@ public static class Scope {
  }
  [DllImport("user32.dll",EntryPoint="SendMessageW",CharSet=CharSet.Unicode,ExactSpelling=true)]
  public static extern IntPtr SetText(IntPtr h,int msg,IntPtr w,string value);
+ [DllImport("user32.dll")] static extern int GetSysColor(int index);
+ public static bool Contrast(IntPtr frame,bool requested,bool forced){
+  var check=GetDlgItem(frame,35);
+  var grid=GetDlgItem(frame,14);
+  int bg=requested&&!forced?0:GetSysColor(5), fg=requested&&!forced?0xffffff:GetSysColor(8);
+  return check!=IntPtr.Zero && grid!=IntPtr.Zero && IsWindowEnabled(check)!=forced &&
+    List(check,0xf0,IntPtr.Zero,IntPtr.Zero).ToInt32()==((requested||forced)?1:0) &&
+    List(grid,0x1000,IntPtr.Zero,IntPtr.Zero).ToInt32()==bg &&
+    List(grid,0x1023,IntPtr.Zero,IntPtr.Zero).ToInt32()==fg &&
+    List(grid,0x1025,IntPtr.Zero,IntPtr.Zero).ToInt32()==bg;
+ }
  public static bool Quiet(IntPtr[] frames,bool enabled){
   foreach(var frame in frames){
    var check=GetDlgItem(frame,31);
@@ -177,6 +188,61 @@ try {
     $a=@($rows|Where-Object {$_.variant -eq 'quiet-sync' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
     if($a.Count -ne 20){throw 'Missing quiet samples'}
     Write-Host "SETTINGS simulated quiet-sync n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+    # Only scope_probe understands 0x807e. No machine-wide changes or broadcasts.
+    foreach($h in ($pair+$other)){Send-To $h 0x807e 2}
+    Await-State 'native palette' {
+        foreach($h in ($pair+$other)){if(![Scope]::Contrast($h,$false,$false)){return $false}}
+        return $true
+    }
+    foreach($trial in 0..20){
+        $side=if($trial%4 -in 0,1){1}else{0}
+        $enabled=($trial%2 -eq 0)
+        $check=[Scope]::GetDlgItem($pair[$side],35)
+        $status='failed'
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        try {
+            Send-To $check 256 13
+            Await-State "contrast $trial" {
+                [Scope]::Contrast($pair[0],$enabled,$false) -and [Scope]::Contrast($pair[1],$enabled,$false)
+            }
+            $timer.Stop()
+            if(![Scope]::Contrast($other[0],$false,$false) -or ![Scope]::Contrast($other[1],$false,$false) -or
+               ![Scope]::Quiet($pair,$true) -or [Scope]::Text($address) -ne $draft -or
+               [Scope]::List($leftInbox,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0){
+                throw 'Contrast changed another session, quiet state, draft or selection'
+            }
+            $status='ok'
+        } finally {
+            $timer.Stop()
+            $rows.Add([pscustomobject]@{variant='contrast';trial=$trial;side=$side;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+        }
+    }
+    $a=@($rows|Where-Object {$_.variant -eq 'contrast' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 20){throw 'Missing contrast samples'}
+    Write-Host "CONTRAST simulated n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+    $check=[Scope]::GetDlgItem($pair[0],35)
+    Send-To $pair[0] 0x807e 1
+    Await-State 'system contrast override' {
+        [Scope]::Contrast($pair[0],$true,$true) -and [Scope]::Contrast($pair[1],$true,$false)
+    }
+    Send-To $check 256 13
+    Send-To $pair[0] 0x807e 2
+    Await-State 'session contrast restored' {
+        [Scope]::Contrast($pair[0],$true,$false) -and [Scope]::Contrast($pair[1],$true,$false)
+    }
+    $grid=[Scope]::GetDlgItem($pair[0],14)
+    foreach($signal in 0x15,0x31a){
+        $null=[Scope]::List($grid,0x1024,[intptr]::Zero,[intptr]0x123456)
+        if([Scope]::Contrast($pair[0],$true,$false)){throw 'Color fixture failed'}
+        if(![Scope]::PostMessage($pair[0],$signal,[intptr]::Zero,[intptr]::Zero)){throw 'Theme message failed'}
+        Await-State "refresh $signal" {[Scope]::Contrast($pair[0],$true,$false)}
+    }
+    $null=[Scope]::List($check,0xf5,[intptr]::Zero,[intptr]::Zero)
+    Await-State 'contrast off by click' {
+        [Scope]::Contrast($pair[0],$false,$false) -and [Scope]::Contrast($pair[1],$false,$false)
+    }
+    foreach($h in ($pair+$other)){Send-To $h 0x807e 0}
+    Write-Host 'CONTRAST PASS simulated override, restoration, theme and color refresh, session isolation'
     foreach($h in $pair){Set-Drawer $h $false}
     Send-To $address 256 27
     Await-State 'restore address' {[Scope]::Text($address) -eq $root}

@@ -6,7 +6,7 @@ The first build is a companion window. Future work includes packaged apps, deskt
 
 ## Shell notifications
 
-Open **Alerts** on the taskbar or press F9 outside a text field. The panel shares the preview with the current folder, Programs or Windows view. Use Up and Down to select a message, Delete to dismiss it and Tab or Shift+Tab to reach Do Not Disturb, Dismiss, Clear all and Close. Enter activates a button. Escape in the panel returns focus to the previous visible control or current list.
+Open **Alerts** on the taskbar or press F9 outside a text field. The panel shares the preview with the current folder, Programs or Windows view. Use Up and Down to select a message, Delete to dismiss it and Tab or Shift+Tab to reach Do Not Disturb, Dismiss, Clear all, Close and High contrast. Enter activates a button. Escape in the panel returns focus to the previous visible control or current list.
 
 Choose **Do Not Disturb** with a click, Space or Enter. The taskbar button reads **Quiet (F9)**. New groups and repeated messages still enter the history while the badge stays quiet. Inline errors and recovery remain visible. Clear all preserves the checkbox. Turning it off starts the badge at zero. In `--per-monitor` mode the switch applies to every preview in the same process, including new and reconnected displays. Each preview keeps its own messages, selection and draft. By default, separate processes start with alerts enabled. Toggle the switch again to resume alerts or close all previews to discard the setting. Windows preferences stay unchanged.
 
@@ -15,6 +15,14 @@ A shared revision lets a delayed frame clear an old badge even if it missed a co
 Each frame keeps up to 32 messages in memory. Consecutive repeats share a counter. The badge counts unread groups. Opening the panel marks them read. A new entry keeps the selected message in view, and an evicted selection clears. Messages cover unavailable folders, recovery, missing public desktop content, failed destinations, stale shortcuts and failed launches. They contain fixed text only. Closing the frame discards its history. The preview leaves system and third-party notifications with Windows.
 
 The Windows navigation job runs the release build against a disposable missing folder, creates it during observation and checks live recovery, accessible row names, dismissal, repeated navigation errors, the address draft and selection. Separate checks exercise the checkbox through native click and Enter, silent retries, history clearing and a subsequent unmuted failure. In `navigation.csv`, `OpenAlerts` measures F9 delivery through observation of the visible two-row list, heading and cleared badge. One warm-up precedes ten timed opens. This Rust-only UI test includes polling and excludes first paint. Explorer comparisons run separately.
+
+## High contrast for preview content
+
+Open Alerts with F9 and choose **High contrast** with Enter, Space or a click. This sets white text on black for the desktop grid, folder and task lists, search and address fields and alert history. Windows continues to draw selection, icons, buttons and headers. The preference applies across frames within the process. Toggle again to return to system colors. Closing all frames discards the choice, including when using an alert profile.
+
+Windows contrast themes always take priority. The checkbox becomes unavailable while a theme is active or the read-only accessibility query fails. The last session choice resumes when Windows reports normal contrast. Each frame rereads system colors on settings, theme and color changes without modifying Windows.
+
+The release navigation test reads the checkbox's accessible name and checks the virtual folder palette when available. In `task-scopes.csv`, `contrast` measures posted Enter through observation of checkbox states and grid colors on two simulated displays. One warm-up precedes 20 trials, balanced by direction and source, with 5 ms polling. The probe simulates a contrast override inside one frame and checks recovery, color refresh and process isolation. These are control-state checks. Pixel contrast, screen reader speech and physical display transitions remain unverified.
 
 ## Startup settings for alerts
 

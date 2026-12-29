@@ -185,6 +185,7 @@ unsafe fn create(frame: H) -> H {
     if h == 0 {
         return 0;
     }
+    super::appearance::apply_list(h);
     SendMessageW(h, 0x2005, 1, 0); // CCM_SETUNICODEFORMAT
     SendMessageW(h, 0x1036, 0x20, 0x20); // full-row selection
     let name = wide("Name");
@@ -231,6 +232,7 @@ unsafe fn create_grid(frame: H, icons: &Icons) -> H {
         null(),
     );
     if h != 0 {
+        super::appearance::apply_list(h);
         SendMessageW(h, 0x1003, 0, icons.list);
     }
     h

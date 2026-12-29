@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod address;
+mod appearance;
 mod directory_events;
 mod display;
 mod folder_items;

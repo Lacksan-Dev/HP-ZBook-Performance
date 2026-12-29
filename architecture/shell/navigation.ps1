@@ -228,6 +228,27 @@ function Assert-Address([string]$text){
     if($buffer.ToString() -cne $text){throw 'Address mismatch'}
 }
 function Test-VirtualList {
+    function Switch-Contrast([int]$expected){
+        Send-Key ([Nav]::GetDlgItem($frames.Rust,25)) 13
+        $check=Await-Control $frames.Rust 35
+        if([Nav]::RowName($check,0) -cne 'High contrast'){throw 'Contrast accessible name'}
+        $available=[Nav]::IsWindowEnabled($check)
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        if($available){
+            $null=[Nav]::List($check,0xf5,[intptr]::Zero,[intptr]::Zero)
+            while([Nav]::List($check,0xf0,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne $expected){
+                if($clock.ElapsedMilliseconds -gt 3000){throw 'Contrast activation timeout'}
+                [Threading.Thread]::Sleep(2)
+            }
+        }
+        Send-Key ([Nav]::GetDlgItem($frames.Rust,27)) 27
+        while([Nav]::IsWindowVisible($check)){
+            if($clock.ElapsedMilliseconds -gt 5000){throw 'Contrast close timeout'}
+            [Threading.Thread]::Sleep(2)
+        }
+        return $available
+    }
+    $contrast=Switch-Contrast 1
     # Only folders are present at the activation target.
     $last=Join-Path $large 'zzz'
     $null=[IO.Directory]::CreateDirectory($last)
@@ -235,6 +256,8 @@ function Test-VirtualList {
     Send-Key $address 13
     Await-View Rust $large 2049
     $grid=Await-Control $frames.Rust 13
+    if($contrast -and ([Nav]::List($grid,0x1023,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0xffffff -or
+       [Nav]::List($grid,0x1000,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0)){throw 'Virtual list palette'}
     Send-Key $grid 0x23
     Wait-Selection $grid 2048
     if([Nav]::List($grid,0x1027,[intptr]::Zero,[intptr]::Zero).ToInt32() -le 0){throw 'End failed to scroll'}
@@ -253,6 +276,8 @@ function Test-VirtualList {
     Send-Key $grid 37 $true
     Await-View Rust $child 64
     if([Nav]::IsWindowVisible($grid)){throw 'Virtual list remained visible'}
+    if($contrast){$null=Switch-Contrast 0}
+    Write-Host "CONTRAST accessible checkbox, virtual list custom palette tested=$contrast"
     Write-Host 'VIRTUAL PASS accessible names, End, live insertion, activation, Back, Home and small view'
 }
 function Wait-Selection($grid,[int]$expected){

@@ -105,6 +105,7 @@ struct State {
 
 pub struct Settings {
     pub quiet: QuietMode,
+    pub contrast: std::sync::atomic::AtomicBool,
     root: Option<PathBuf>,
     state: Arc<Mutex<State>>,
 }
@@ -124,6 +125,7 @@ impl Settings {
     ) -> Self {
         let prefs = Self {
             quiet: QuietMode::default(),
+            contrast: Default::default(),
             root,
             state: Arc::new(Mutex::new(State {
                 status: Status::Unavailable,

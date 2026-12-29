@@ -34,11 +34,11 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn settings_row(&mut self, dpi: u32) -> [BoxPx; 3] {
+    pub fn settings_row(&mut self, dpi: u32) -> [BoxPx; 4] {
         let full = self.content;
         let gap = px(6, dpi);
         let h = px(30, dpi);
-        let w = px(120, dpi);
+        let w = ((full.w - px(370, dpi)) / 2).clamp(px(98, dpi), px(120, dpi));
         self.content.h = (full.h - h - gap).max(1);
         let reset = BoxPx {
             x: full.x + full.w - w,
@@ -50,12 +50,18 @@ impl Layout {
             x: reset.x - w - gap,
             ..reset
         };
-        let status = BoxPx {
+        let contrast = BoxPx {
             x: full.x,
-            w: (save.x - gap - full.x).max(1),
+            w: px(132, dpi),
             ..reset
         };
-        [status, save, reset]
+        let start = contrast.x + contrast.w + gap;
+        let status = BoxPx {
+            x: start,
+            w: (save.x - gap - start).max(1),
+            ..reset
+        };
+        [contrast, status, save, reset]
     }
 
     // Reserve space from the current content rectangle. The same task row
@@ -219,10 +225,12 @@ mod tests {
             assert!(layout.content.h >= px(44, dpi));
             assert!(layout.content.y + layout.content.h < heading.y);
             assert!(list.h >= px(31, dpi) && list.y + list.h < row[0].y);
-            assert!(row[0].w >= px(300, dpi));
+            assert!(row[0].w >= px(132, dpi));
+            assert!(row[1].w >= px(216, dpi));
+            assert!(row[2].w >= px(98, dpi));
             assert!(row.windows(2).all(|a| a[0].x + a[0].w < a[1].x));
-            assert_eq!(row[2].x + row[2].w, list.x + list.w);
-            assert!(row[2].y + row[2].h < layout.tasks[0].y);
+            assert_eq!(row[3].x + row[3].w, list.x + list.w);
+            assert!(row[3].y + row[3].h < layout.tasks[0].y);
         }
     }
 
