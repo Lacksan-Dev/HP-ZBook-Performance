@@ -44,7 +44,7 @@ public static class Scope {
   }
   return true;
  }
- static string Text(IntPtr h){
+ public static string Text(IntPtr h){
   var buf=new StringBuilder(256);
   IntPtr n;
   if(Read(h,13,(IntPtr)buf.Capacity,buf,2,2000,out n)==IntPtr.Zero)throw new Exception("Task button timeout");
