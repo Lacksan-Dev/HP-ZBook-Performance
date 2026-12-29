@@ -13,12 +13,14 @@ extern "system" {
     fn IsWindowEnabled(h: H) -> i32;
 }
 
+// Control IDs in visual and keyboard traversal order.
+const IDS: [usize; 5] = [27, 31, 28, 29, 30];
+
 pub struct Panel {
     frame: H,
     toggle: H,
     heading: H,
-    // Tab order: list, dismiss, clear, close.
-    controls: [H; 4],
+    controls: [H; IDS.len()],
     previous: H,
     open: bool,
     inbox: Inbox,
@@ -30,6 +32,9 @@ impl Panel {
         let heading = create("STATIC", "Notifications", 0x40000200, 26);
         let controls = [
             create("LISTBOX", "", 0x40a10101, 27),
+            // BS_CHECKBOX. The model supplies the checked state for both
+            // the native click path (including Space) and Enter.
+            create("BUTTON", "Do Not Disturb", 0x40010002, 31),
             create("BUTTON", "Dismiss", 0x40010000, 28),
             create("BUTTON", "Clear all", 0x40010000, 29),
             create("BUTTON", "Close", 0x40010000, 30),
@@ -47,18 +52,23 @@ impl Panel {
     unsafe fn selection(&self) -> Option<usize> {
         usize::try_from(SendMessageW(self.controls[0], 0x188, 0, 0)).ok()
     }
+    unsafe fn update_badge(&self) {
+        let label = if self.inbox.quiet() {
+            "Quiet (F9)".to_owned()
+        } else {
+            format!("Alerts ({})", self.inbox.unread())
+        };
+        SetWindowTextW(self.toggle, wide(label).as_ptr());
+    }
     unsafe fn draw(&mut self, selected: Option<usize>) {
         if self.open {
             self.inbox.read();
         }
-        SetWindowTextW(
-            self.toggle,
-            wide(format!("Alerts ({})", self.inbox.unread())).as_ptr(),
-        );
+        self.update_badge();
         if !self.open {
             return;
         }
-        let [list, dismiss, clear, _] = self.controls;
+        let [list, _, dismiss, clear, _] = self.controls;
         SendMessageW(list, 0x184, 0, 0);
         for label in self.inbox.labels() {
             if SendMessageW(list, 0x180, 0, wide(label).as_ptr() as H) < 0 {
@@ -82,7 +92,9 @@ impl Panel {
         let empty = self.inbox.is_empty();
         let current = if self.open { self.selection() } else { None };
         let selected = self.inbox.push(event, current);
-        self.draw(if empty { Some(0) } else { selected });
+        if self.open || !self.inbox.quiet() {
+            self.draw(if empty { Some(0) } else { selected });
+        }
     }
     unsafe fn toggle(&mut self, fallback: H, dpi: u32) {
         self.open = !self.open;
@@ -133,9 +145,13 @@ impl Panel {
             match key {
                 27 => 30,
                 9 => {
-                    let step = if GetKeyState(0x10) < 0 { 3 } else { 1 };
-                    for n in 1..=4 {
-                        let next = self.controls[(i + n * step) % 4];
+                    let step = if GetKeyState(0x10) < 0 {
+                        IDS.len() - 1
+                    } else {
+                        1
+                    };
+                    for n in 1..=IDS.len() {
+                        let next = self.controls[(i + n * step) % IDS.len()];
                         if IsWindowEnabled(next) != 0 {
                             SetFocus(next);
                             break;
@@ -144,7 +160,7 @@ impl Panel {
                     return true;
                 }
                 46 if i == 0 => 28,
-                13 if i > 0 => 27 + i,
+                13 if i > 0 => IDS[i],
                 _ => return false,
             }
         } else {
@@ -153,12 +169,18 @@ impl Panel {
         match command {
             25 => self.toggle(fallback, dpi),
             30 if self.open => self.toggle(fallback, dpi),
+            31 if self.open && !repeat => {
+                let quiet = !self.inbox.quiet();
+                self.inbox.set_quiet(quiet);
+                SendMessageW(self.controls[1], 0xf1, usize::from(quiet), 0); // BM_SETCHECK
+                self.update_badge();
+            }
             28 | 29 if self.open => {
                 if repeat {
                     return true;
                 }
                 let selected = if command == 29 {
-                    self.inbox = Inbox::default();
+                    self.inbox.clear();
                     None
                 } else if let Some(i) = self.selection() {
                     self.inbox.dismiss(i)

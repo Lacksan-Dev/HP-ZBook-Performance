@@ -298,7 +298,7 @@ pub unsafe fn arrange(frame: H, dpi: u32) {
         let (title, list, buttons) = layout.split_notifications(dpi);
         place(child(26), title);
         place(child(27), list);
-        for (id, b) in (28..=30).zip(buttons) {
+        for (id, b) in [31, 28, 29, 30].into_iter().zip(buttons) {
             place(child(id), b);
         }
     }
@@ -341,7 +341,7 @@ extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize)
         }
         match m {
             // Forward BN_CLICKED, including Space and accessibility activation.
-            0x111 if l != 0 && matches!(w, 25 | 28..=30) && GetDlgItem(frame, w as i32) == l => {
+            0x111 if l != 0 && matches!(w, 25 | 28..=31) && GetDlgItem(frame, w as i32) == l => {
                 PostMessageW(frame, super::notification_ui::COMMAND, w, 0);
                 return 0;
             }
@@ -493,7 +493,7 @@ impl Display {
         self.dpi = dpi;
         view.scale_icons(px(32, dpi));
         if self.font != 0 {
-            for id in (1..=14).chain(20..=30) {
+            for id in (1..=14).chain(20..=31) {
                 let h = GetDlgItem(frame, id);
                 if h != 0 && SendMessageW(h, 0x31, 0, 0) != self.font {
                     SendMessageW(h, 0x30, self.font as usize, 1);

@@ -36,26 +36,38 @@ pub struct Layout {
 impl Layout {
     // Reserve space from the current content rectangle. The same task row
     // stays available while reading alerts or interacting with the folder.
-    pub fn split_notifications(&mut self, dpi: u32) -> (BoxPx, BoxPx, [BoxPx; 3]) {
+    pub fn split_notifications(&mut self, dpi: u32) -> (BoxPx, BoxPx, [BoxPx; 4]) {
         let full = self.content;
         let gap = px(6, dpi);
         let panel = (full.h / 2).min(px(218, dpi));
         self.content.h = (full.h - panel - gap).max(1);
         let y = full.y + full.h - panel;
         let h = px(30, dpi).min((panel / 2).max(1));
-        let w = ((full.w + gap) / 5 - gap).max(1);
-        let x = full.x + full.w - 3 * (w + gap);
+        // Reserve room for the checkbox glyph and label at minimum width.
+        let action = ((full.w - 4 * gap) / 7).max(1);
+        let quiet = BoxPx {
+            x: full.x + full.w - 5 * action - 3 * gap,
+            y,
+            w: 2 * action,
+            h,
+        };
         let label = BoxPx {
             x: full.x,
             y,
-            w: (x - full.x).max(1),
+            w: (quiet.x - gap - full.x).max(1),
             h,
         };
-        let buttons = std::array::from_fn(|i| BoxPx {
-            x: x + gap + i as i32 * (w + gap),
-            y,
-            w,
-            h,
+        let buttons = std::array::from_fn(|i| {
+            if i == 0 {
+                quiet
+            } else {
+                BoxPx {
+                    x: quiet.x + quiet.w + gap + (i as i32 - 1) * (action + gap),
+                    y,
+                    w: action,
+                    h,
+                }
+            }
         });
         let list = BoxPx {
             y: y + h + gap,
@@ -164,7 +176,9 @@ mod tests {
                     let (title, list, buttons) = layout.split_notifications(dpi);
                     assert!(layout.content.y + layout.content.h < title.y);
                     assert!(title.x + title.w < buttons[0].x);
-                    assert_eq!(buttons[2].x + buttons[2].w, list.x + list.w);
+                    assert!(buttons.windows(2).all(|b| b[0].x + b[0].w < b[1].x));
+                    assert!(buttons[0].w >= px(148, dpi));
+                    assert_eq!(buttons[3].x + buttons[3].w, list.x + list.w);
                     assert!(title.y + title.h < list.y && list.h >= px(32, dpi));
                     assert!(list.y + list.h < layout.tasks[0].y);
                 }

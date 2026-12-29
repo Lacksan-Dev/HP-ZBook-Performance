@@ -16,8 +16,11 @@ $root=Join-Path $env:TEMP ('ShellLab-'+[guid]::NewGuid())
 $null=New-Item -ItemType Directory $root
 $sh=New-Object -ComObject Shell.Application
 $rows=@()
-function Record($kind,$trial,$ms,$status="ok"){
- $script:rows+=[pscustomobject]@{method=$kind;trial=$trial;ms=$ms;status=$status}
+function Record($kind,$trial,$ms,$status="ok",$first=$null,$second=$null,$position=$null){
+ $script:rows+=[pscustomobject]@{
+    method=$kind;trial=$trial;ms=$ms;status=$status
+    first_ms=$first;second_ms=$second;position=$position
+ }
 }
 function Fixture($name){
  $dir=Join-Path $root $name
@@ -25,20 +28,39 @@ function Fixture($name){
  foreach($i in 1..128){[IO.File]::WriteAllText((Join-Path $dir ('item{0:D3}.txt' -f $i)),'')}
  return $dir
 }
-function Measure-Api($dir,$kind,$trial){
+function Measure-Api($dir,$kind,$trial,$position){
  $buf=New-Object char[] 32768
+ $first=$null
+ $status='failed'
  $clock=[Diagnostics.Stopwatch]::StartNew()
- if($kind -eq 'RustCatalog'){
- $n=[Probe]::catalog($dir,[uint64]$dir.Length,$buf,[uint64]$buf.Length)
- if($n -lt 0){throw "Rust read failed $n"}
- $names=(-join $buf[0..($n-1)]).TrimEnd().Split([char]10)
- }else{
- $folder=$sh.NameSpace($dir)
- $names=@(foreach($item in $folder.Items()){[IO.Path]::GetFileName($item.Path)})
+ try {
+    if($kind -eq 'WindowsShellCOM'){
+        $folder=$sh.NameSpace($dir)
+        $first=$clock.Elapsed.TotalMilliseconds
+        $names=@(foreach($item in $folder.Items()){[IO.Path]::GetFileName($item.Path)})
+    }else{
+        $n=[Probe]::catalog($dir,[uint64]$dir.Length,$buf,[uint64]$buf.Length)
+        $first=$clock.Elapsed.TotalMilliseconds
+        if($n -le 0 -or $n -gt $buf.Length -or $buf[$n-1] -ne [char]10){throw 'Invalid Rust catalog buffer'}
+        if($kind -eq 'RustCatalogBuffer'){
+            # Copy the populated UTF-16 slice directly, excluding its final LF.
+            $names=[string]::new($buf,0,($n-1)).Split([char]10)
+        }else{
+            $names=(-join $buf[0..($n-1)]).TrimEnd().Split([char]10)
+        }
+    }
+    $clock.Stop()
+    if(($names.Count -ne 128) -or (($names|Sort-Object) -join ',') -cne $expected){
+        $status='parity-failed'
+        throw "Parity failed $kind"
+    }
+    $status='ok'
+ }finally{
+    $clock.Stop()
+    $total=$clock.Elapsed.TotalMilliseconds
+    $second=if($null -ne $first){$total-$first}else{$null}
+    Record $kind $trial $total $status $first $second $position
  }
- $clock.Stop()
- if(($names.Count -ne 128) -or (($names|Sort-Object) -join ',') -ne $expected){throw "Parity failed $kind"}
- Record $kind $trial $clock.Elapsed.TotalMilliseconds
 }
 function Measure-Ui($dir,$kind,$trial){
  $p=$null
@@ -93,10 +115,15 @@ function Measure-Ui($dir,$kind,$trial){
 try{
  $expected=(1..128|ForEach-Object {'item{0:D3}.txt' -f $_}) -join ','
  $dir=Fixture 'catalog'
- foreach($trial in 0..10){
- $pair=@('WindowsShellCOM','RustCatalog')
- if($trial%2){[array]::Reverse($pair)}
- foreach($kind in $pair){Measure-Api $dir $kind $trial}
+ # Warm up once, then run every ordering seven times. The two Rust methods
+ # call the same DLL. Only conversion to a PowerShell array differs.
+ $methods=@('WindowsShellCOM','RustCatalog','RustCatalogBuffer')
+ foreach($trial in 0..42){
+    $order=@($methods)
+    if($trial%2){[array]::Reverse($order)}
+    foreach($position in 0..2){
+        Measure-Api $dir $order[($position+$trial)%3] $trial $position
+    }
  }
  foreach($trial in 0..10){
  $pair=@('RustWindow','ExplorerControl')
@@ -114,18 +141,31 @@ try{
  }
 }finally{
  $rows|Export-Csv "$PSScriptRoot/comparison.csv" -NoTypeInformation
- # Retain all raw observations but report only completed pairs, excluding warm-up.
- $paired=foreach($methods in @('WindowsShellCOM,RustCatalog','ExplorerControl,RustWindow','ExplorerWindow,RustStandalone')){
- $names=$methods.Split(',')
- $subset=@($rows|Where-Object { $_.trial -gt 0 -and $_.status -eq 'ok' -and $_.method -in $names })
- foreach($group in ($subset|Group-Object trial)){
- if($group.Count -eq 2 -and $group.Group[0].method -ne $group.Group[1].method){$group.Group}
- }
+ # Retain failed rows and warm-up. Report only complete, distinct rounds.
+ $paired=foreach($methods in @('WindowsShellCOM,RustCatalog,RustCatalogBuffer','ExplorerControl,RustWindow','ExplorerWindow,RustStandalone')){
+    $names=$methods.Split(',')
+    $subset=@($rows|Where-Object { $_.trial -gt 0 -and $_.status -eq 'ok' -and $_.method -in $names })
+    foreach($group in ($subset|Group-Object trial)){
+        if($group.Count -eq $names.Count -and @($group.Group.method | Sort-Object -Unique).Count -eq $names.Count){$group.Group}
+    }
  }
  foreach($g in ($paired|Group-Object method)){
- $a=@($g.Group.ms|Sort-Object)
- $m=($a[[math]::Floor(($a.Count-1)/2)]+$a[[math]::Floor($a.Count/2)])/2
- Write-Host "RESULT $($g.Name) n=$($a.Count) median_ms=$m p95_ms=$($a[[int][math]::Ceiling(0.95*$a.Count)-1])"
+    $metrics=@('ms')
+    if($null -ne $g.Group[0].first_ms){$metrics+=@('first_ms','second_ms')}
+    foreach($metric in $metrics){
+        $a=@($g.Group|ForEach-Object {$_.$metric}|Sort-Object)
+        $m=($a[[math]::Floor(($a.Count-1)/2)]+$a[[math]::Floor($a.Count/2)])/2
+        $p95=$a[[int][math]::Ceiling(0.95*$a.Count)-1]
+        if($metric -eq 'ms'){
+            Write-Host "RESULT $($g.Name) n=$($a.Count) median_ms=$m p95_ms=$p95"
+        }else{
+            Write-Host "API_STAGE $($g.Name) $metric median_ms=$m p95_ms=$p95"
+        }
+    }
+    if($metrics.Count -gt 1){
+        $slow=$g.Group | Sort-Object ms -Descending | Select-Object -First 1
+        Write-Host "API_STAGE $($g.Name) max_ms=$($slow.ms) trial=$($slow.trial) first_ms=$($slow.first_ms) second_ms=$($slow.second_ms)"
+    }
  }
  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

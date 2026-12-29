@@ -30,10 +30,24 @@ const LIMIT: usize = 32;
 pub struct Inbox {
     rows: VecDeque<(Notice, u32)>,
     unread: usize,
+    quiet: bool,
 }
 impl Inbox {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+    pub fn quiet(&self) -> bool {
+        self.quiet
+    }
+    pub fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+        if quiet {
+            self.read();
+        }
+    }
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.read();
     }
     pub fn unread(&self) -> usize {
         self.unread
@@ -56,13 +70,17 @@ impl Inbox {
         if let Some((last, count)) = self.rows.front_mut() {
             if *last == kind {
                 *count = count.saturating_add(1);
-                self.unread = self.unread.max(1);
+                if !self.quiet {
+                    self.unread = self.unread.max(1);
+                }
                 return selected;
             }
         }
         self.rows.push_front((kind, 1));
         self.rows.truncate(LIMIT);
-        self.unread = (self.unread + 1).min(LIMIT);
+        if !self.quiet {
+            self.unread = (self.unread + 1).min(LIMIT);
+        }
         selected
             .and_then(|i| i.checked_add(1))
             .filter(|&i| i < self.rows.len())
@@ -88,6 +106,42 @@ mod tests {
         assert_eq!(right.unread(), 0);
         assert_eq!(left.labels().next().unwrap(), OpenFailed.text());
     }
+    #[test]
+    fn quiet_keeps_history_without_replaying_badges() {
+        let mut n = Inbox::default();
+        n.push(Destination, None);
+        n.set_quiet(true);
+        assert_eq!(n.unread(), 0);
+        assert_eq!(n.push(FolderLost, Some(0)), Some(1));
+        n.push(FolderLost, None);
+        assert_eq!(n.unread(), 0);
+        assert!(n.labels().next().unwrap().ends_with("(x2)"));
+        n.set_quiet(false);
+        assert_eq!(n.unread(), 0);
+        assert_eq!(n.labels().count(), 2);
+        n.push(FolderLost, None);
+        assert_eq!(n.unread(), 1);
+        n.push(FolderRecovered, None);
+        assert_eq!(n.unread(), 2);
+    }
+
+    #[test]
+    fn clearing_or_evicting_messages_preserves_only_this_frames_setting() {
+        let mut n = Inbox::default();
+        n.set_quiet(true);
+        for _ in 0..LIMIT {
+            n.push(Shortcut, None);
+            n.push(OpenFailed, None);
+        }
+        assert_eq!(n.labels().count(), LIMIT);
+        assert_eq!(n.unread(), 0);
+        n.clear();
+        assert!(n.is_empty() && n.quiet());
+        n.push(Destination, None);
+        assert_eq!(n.unread(), 0);
+        assert!(!Inbox::default().quiet());
+    }
+
     #[test]
     fn coalesces_retries_and_marks_a_repeat_unread_after_viewing() {
         let mut n = Inbox::default();
