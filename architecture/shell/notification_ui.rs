@@ -2,7 +2,7 @@
 use super::{
     display,
     notifications::{Inbox, Notice},
-    settings::Settings,
+    settings::{Change, Settings, Status},
     topology::Session,
     wide, EnableWindow, GetFocus, GetKeyState, IsWindowVisible, SendMessageW, SetFocus,
     SetWindowTextW, H,
@@ -22,7 +22,7 @@ pub struct Panel<'a> {
     session: Option<&'a Session>,
     prefs: &'a Settings,
     status: Option<H>,
-    last_label: Option<&'static str>,
+    last_status: Option<Status>,
     frame: H,
     toggle: H,
     heading: H,
@@ -60,7 +60,7 @@ impl<'a> Panel<'a> {
             session,
             prefs,
             status,
-            last_label: None,
+            last_status: None,
             frame,
             toggle,
             heading,
@@ -72,11 +72,19 @@ impl<'a> Panel<'a> {
     }
     pub unsafe fn sync(&mut self) {
         if let Some(status) = self.status.filter(|_| self.open) {
-            if let Some(label) = self.prefs.label() {
-                if self.last_label != Some(label) {
-                    SetWindowTextW(status, wide(label).as_ptr());
-                    self.last_label = Some(label);
+            let state = self.prefs.status();
+            if self.last_status != Some(state) {
+                let busy = state == Status::Saving;
+                // Keep Tab and Escape available if the active button goes away.
+                let actions = &self.controls[5..];
+                if busy && actions.contains(&GetFocus()) {
+                    SetFocus(self.controls[1]);
                 }
+                for &button in actions {
+                    EnableWindow(button, i32::from(!busy));
+                }
+                SetWindowTextW(status, wide(state.label()).as_ptr());
+                self.last_status = Some(state);
             }
         }
         if self.inbox.sync(&self.prefs.quiet) {
@@ -219,10 +227,21 @@ impl<'a> Panel<'a> {
                 self.sync();
             }
             33 | 34 if self.open && !repeat && self.status.is_some() => {
-                let reset = command == 34;
-                if self.prefs.save(!reset && self.inbox.quiet()) && reset {
-                    self.prefs.quiet.set(false);
-                }
+                let change = if command == 34 {
+                    Change::Reset(self.inbox.revision())
+                } else {
+                    Change::Save(self.inbox.quiet())
+                };
+                let frame = self.frame;
+                let broadcast = self.session.map(Session::preference_waker);
+                self.prefs.submit(change, move || {
+                    if let Some(wake) = broadcast {
+                        wake();
+                    } else {
+                        super::topology::wake_frame(frame);
+                    }
+                });
+                // Publish pending state or a worker launch failure too.
                 if let Some(session) = self.session {
                     session.preferences_changed();
                 }

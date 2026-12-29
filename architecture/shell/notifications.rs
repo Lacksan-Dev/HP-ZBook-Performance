@@ -13,6 +13,18 @@ use std::{
 pub struct QuietMode(Arc<AtomicU64>);
 
 impl QuietMode {
+    // A delayed reset may clear only the exact live choice the user saw.
+    pub fn reset_if_unchanged(&self, revision: u64) {
+        if revision & 1 != 0 {
+            let _ = self.0.compare_exchange(
+                revision,
+                revision.wrapping_add(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     pub fn set(&self, enabled: bool) -> bool {
         // Two frames acting on the same displayed state request the same
         // value. Blindly toggling twice would cancel their intent.
@@ -58,6 +70,9 @@ pub struct Inbox {
 impl Inbox {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
     pub fn quiet(&self) -> bool {
         self.revision & 1 != 0

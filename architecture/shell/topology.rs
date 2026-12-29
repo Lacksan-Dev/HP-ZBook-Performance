@@ -37,6 +37,12 @@ impl Session {
     pub fn preferences_changed(&self) {
         let _ = self.events.send(Event::Preferences);
     }
+    pub fn preference_waker(&self) -> impl FnOnce() + Send + 'static {
+        let events = self.events.clone();
+        move || {
+            let _ = events.send(Event::Preferences);
+        }
+    }
     pub fn changed(&self) {
         let _ = self.events.send(Event::Change);
     }
@@ -70,15 +76,16 @@ struct Worker {
 }
 impl Worker {
     fn wake(&self) {
-        let frame = self.hwnd.load(Ordering::Acquire);
-        let mut pid = 0;
-        unsafe {
-            if frame != 0
-                && GetWindowThreadProcessId(frame, &mut pid) != 0
-                && pid == std::process::id()
-            {
-                PostMessageW(frame, 0, 0, 0);
-            }
+        wake_frame(self.hwnd.load(Ordering::Acquire));
+    }
+}
+
+pub fn wake_frame(frame: H) {
+    let mut pid = 0;
+    unsafe {
+        if frame != 0 && GetWindowThreadProcessId(frame, &mut pid) != 0 && pid == std::process::id()
+        {
+            PostMessageW(frame, 0, 0, 0);
         }
     }
 }

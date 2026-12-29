@@ -459,13 +459,59 @@ try {
     if([IO.Directory]::Exists($marker)){throw 'Implicit profile write'}
     $save=[Scope]::GetDlgItem($views[1],33)
     if(![Scope]::IsWindowVisible($save) -or [Scope]::Text($save) -ne 'Save default'){throw 'Save control unavailable'}
+    # Only scope_probe honors this gate. The writer must keep the original
+    # choice while both native window threads continue handling keyboard input.
+    $hold=Join-Path $profileDir 'hold-save'
+    [IO.File]::WriteAllText($hold,'')
     $null=[Scope]::List($save,0xf5,[intptr]::Zero,[intptr]::Zero)
-    Await-State 'saved startup label on both displays' {
-        [Scope]::Text([Scope]::GetDlgItem($views[0],32)) -eq 'Startup: Quiet' -and
-        [Scope]::Text([Scope]::GetDlgItem($views[1],32)) -eq 'Startup: Quiet' -and [IO.Directory]::Exists($marker)
+    try {
+        Await-State 'pending save on both frames' {
+            foreach($h in $views){
+                if([Scope]::Text([Scope]::GetDlgItem($h,32)) -ne 'Saving alert settings...' -or
+                    [Scope]::IsWindowEnabled([Scope]::GetDlgItem($h,33)) -or
+                    [Scope]::IsWindowEnabled([Scope]::GetDlgItem($h,34))){return $false}
+            }
+            return $true
+        }
+        Set-Drawer $views[1] $false
+        Set-Drawer $views[1] $true
+        if([Scope]::IsWindowEnabled($save)){throw 'Reopen allowed concurrent save'}
+        # Try to reset from the sibling even though the native button is disabled.
+        Send-To ([Scope]::GetDlgItem($views[0],34)) 256 13
+        foreach($trial in 0..20){
+            $side=if($trial%4 -in 0,1){1}else{0}
+            $enabled=($trial%2 -eq 1)
+            $check=[Scope]::GetDlgItem($views[$side],31)
+            $status='failed'
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            try {
+                Send-To $check 256 13
+                Await-State "held write $trial" {[Scope]::Quiet($views,$enabled)}
+                $timer.Stop()
+                if([IO.Directory]::Exists($marker) -or [Scope]::Text([Scope]::GetDlgItem($views[1],32)) -ne 'Saving alert settings...'){
+                    throw 'Write finished before gate release'
+                }
+                $status='ok'
+            } finally {
+                $timer.Stop()
+                $rows.Add([pscustomobject]@{variant='quiet-held';trial=$trial;side=$side;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+            }
+        }
+    } finally {
+        [IO.File]::Delete($hold)
     }
-    Send-To ([Scope]::GetDlgItem($views[0],31)) 256 13
-    Await-State 'unsaved change' {[Scope]::Quiet($views,$false)}
+    Await-State 'saved startup label on both displays' {
+        foreach($h in $views){
+            if([Scope]::Text([Scope]::GetDlgItem($h,32)) -ne 'Startup: Quiet' -or
+                ![Scope]::IsWindowEnabled([Scope]::GetDlgItem($h,33)) -or
+                ![Scope]::IsWindowEnabled([Scope]::GetDlgItem($h,34))){return $false}
+        }
+        [IO.Directory]::Exists($marker) -and [Scope]::Quiet($views,$false)
+    }
+    $a=@($rows|Where-Object {$_.variant -eq 'quiet-held' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 20){throw 'Missing pending write samples'}
+    Write-Host "PREF quiet-held n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+    Write-Host 'PREF PASS pending write, sibling exclusion, Escape, reopen, keyboard, captured default and live override'
     Close-Frames $apps.profile
 
     foreach($trial in 0..10){
