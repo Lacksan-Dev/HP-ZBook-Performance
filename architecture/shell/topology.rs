@@ -1,8 +1,8 @@
 // The supervisor owns logical slots. Only the UI thread may move or destroy its
 // window. WM_NULL wakes an idle pump, while the private channel carries intent.
 use super::{
-    display, geometry::BoxPx, navigation::History, placement, resume, run_frame,
-    GetWindowThreadProcessId, PostMessageW, H,
+    display, geometry::BoxPx, navigation::History, notifications::QuietMode, placement, resume,
+    run_frame, GetWindowThreadProcessId, PostMessageW, H,
 };
 use std::{
     path::Path,
@@ -17,10 +17,12 @@ use std::{
 pub const RESCAN: u32 = 0x8000 + 48;
 enum Event {
     Change,
+    Preferences,
     Exit(ThreadId),
 }
 
 pub struct Session {
+    pub quiet: QuietMode,
     events: mpsc::Sender<Event>,
     hwnd: Arc<AtomicIsize>,
     updates: mpsc::Receiver<BoxPx>,
@@ -32,6 +34,9 @@ impl Session {
     }
     pub fn save(&self, history: History) {
         let _ = self.snapshot.send(history);
+    }
+    pub fn preferences_changed(&self) {
+        let _ = self.events.send(Event::Preferences);
     }
     pub fn changed(&self) {
         let _ = self.events.send(Event::Change);
@@ -89,6 +94,7 @@ impl Drop for Worker {
 pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>) -> bool {
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
+        let quiet = QuietMode::default();
         let mut detached = resume::Detached::default();
         let launch = |area, pending| {
             let (snapshot, reply) = mpsc::channel();
@@ -96,6 +102,7 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>) -> bool
             let (updates, inbox) = mpsc::channel();
             let hwnd = Arc::new(AtomicIsize::new(0));
             let session = Session {
+                quiet: quiet.clone(),
                 events: tx.clone(),
                 hwnd: hwnd.clone(),
                 updates: inbox,
@@ -141,6 +148,13 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>) -> bool
                         if slot.as_ref().is_some_and(|worker| worker.id == id) {
                             *slot = None;
                         }
+                    }
+                }
+                Some(Event::Preferences) => {
+                    // Wake only. Each UI thread reads the latest revision,
+                    // even when this event waited behind a monitor rescan.
+                    for worker in slots.iter().flatten() {
+                        worker.wake();
                     }
                 }
                 Some(Event::Change) => {

@@ -1,7 +1,8 @@
 // A modeless native drawer. Leave the folder watcher, query and history alive.
 use super::{
     display,
-    notifications::{Inbox, Notice},
+    notifications::{Inbox, Notice, QuietMode},
+    topology::Session,
     wide, EnableWindow, GetFocus, GetKeyState, IsWindowVisible, SendMessageW, SetFocus,
     SetWindowTextW, H,
 };
@@ -16,7 +17,9 @@ extern "system" {
 // Control IDs in visual and keyboard traversal order.
 const IDS: [usize; 5] = [27, 31, 28, 29, 30];
 
-pub struct Panel {
+pub struct Panel<'a> {
+    session: Option<&'a Session>,
+    mode: QuietMode,
     frame: H,
     toggle: H,
     heading: H,
@@ -26,8 +29,12 @@ pub struct Panel {
     inbox: Inbox,
 }
 
-impl Panel {
-    pub fn new(frame: H, mut create: impl FnMut(&str, &str, u32, H) -> H) -> Self {
+impl<'a> Panel<'a> {
+    pub fn new(
+        frame: H,
+        session: Option<&'a Session>,
+        mut create: impl FnMut(&str, &str, u32, H) -> H,
+    ) -> Self {
         let toggle = create("BUTTON", "Alerts (0)", 0x50010000, 25);
         let heading = create("STATIC", "Notifications", 0x40000200, 26);
         let controls = [
@@ -40,6 +47,8 @@ impl Panel {
             create("BUTTON", "Close", 0x40010000, 30),
         ];
         Self {
+            session,
+            mode: session.map(|s| s.quiet.clone()).unwrap_or_default(),
             frame,
             toggle,
             heading,
@@ -47,6 +56,13 @@ impl Panel {
             previous: 0,
             open: false,
             inbox: Inbox::default(),
+        }
+    }
+    pub unsafe fn sync(&mut self) {
+        if self.inbox.sync(&self.mode) {
+            // Leave list selection, keyboard focus and the drawer alone.
+            SendMessageW(self.controls[1], 0xf1, usize::from(self.inbox.quiet()), 0);
+            self.update_badge();
         }
     }
     unsafe fn selection(&self) -> Option<usize> {
@@ -170,10 +186,12 @@ impl Panel {
             25 => self.toggle(fallback, dpi),
             30 if self.open => self.toggle(fallback, dpi),
             31 if self.open && !repeat => {
-                let quiet = !self.inbox.quiet();
-                self.inbox.set_quiet(quiet);
-                SendMessageW(self.controls[1], 0xf1, usize::from(quiet), 0); // BM_SETCHECK
-                self.update_badge();
+                if self.mode.set(!self.inbox.quiet()) {
+                    if let Some(session) = self.session {
+                        session.preferences_changed();
+                    }
+                }
+                self.sync();
             }
             28 | 29 if self.open => {
                 if repeat {

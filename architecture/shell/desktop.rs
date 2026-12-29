@@ -365,11 +365,13 @@ fn run_frame(
         });
         let more = create("BUTTON", "All", 0x50010000, 680, 490, 152, 38, frame, 24);
         assert_ne!(more, 0);
-        let mut alerts = notification_ui::Panel::new(frame, |class, label, style, id| {
-            let h = create(class, label, style, 0, 0, 1, 1, frame, id);
-            assert_ne!(h, 0);
-            h
-        });
+        let mut alerts =
+            notification_ui::Panel::new(frame, session.as_ref(), |class, label, style, id| {
+                let h = create(class, label, style, 0, 0, 1, 1, frame, id);
+                assert_ne!(h, 0);
+                h
+            });
+        alerts.sync();
         let mut display = display::Display::init(frame, area);
         view.scale_icons(geometry::px(32, display.dpi));
         let mut mode = 1;
@@ -416,6 +418,7 @@ fn run_frame(
                     break;
                 }
             }
+            alerts.sync();
             let mut loaded = None;
             let request = address_request.take();
             let action = match &request {

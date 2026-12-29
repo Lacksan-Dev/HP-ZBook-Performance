@@ -1,5 +1,28 @@
 // Per-frame history. Store only fixed event categories, never path or edit text.
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+// Odd revisions mute alerts. A stalled frame can miss a complete on/off
+// cycle and still needs to retire the badge from before that cycle.
+#[derive(Clone, Default)]
+pub struct QuietMode(Arc<AtomicU64>);
+
+impl QuietMode {
+    pub fn set(&self, enabled: bool) -> bool {
+        // Two frames acting on the same displayed state request the same
+        // value. Blindly toggling twice would cancel their intent.
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |rev| {
+                (rev & 1 != u64::from(enabled)).then(|| rev.wrapping_add(1))
+            })
+            .is_ok()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Notice {
@@ -30,20 +53,23 @@ const LIMIT: usize = 32;
 pub struct Inbox {
     rows: VecDeque<(Notice, u32)>,
     unread: usize,
-    quiet: bool,
+    revision: u64,
 }
 impl Inbox {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
     pub fn quiet(&self) -> bool {
-        self.quiet
+        self.revision & 1 != 0
     }
-    pub fn set_quiet(&mut self, quiet: bool) {
-        self.quiet = quiet;
-        if quiet {
-            self.read();
+    pub fn sync(&mut self, mode: &QuietMode) -> bool {
+        let revision = mode.0.load(Ordering::Relaxed);
+        if self.revision == revision {
+            return false;
         }
+        self.revision = revision;
+        self.read();
+        true
     }
     pub fn clear(&mut self) {
         self.rows.clear();
@@ -70,7 +96,7 @@ impl Inbox {
         if let Some((last, count)) = self.rows.front_mut() {
             if *last == kind {
                 *count = count.saturating_add(1);
-                if !self.quiet {
+                if !self.quiet() {
                     self.unread = self.unread.max(1);
                 }
                 return selected;
@@ -78,7 +104,7 @@ impl Inbox {
         }
         self.rows.push_front((kind, 1));
         self.rows.truncate(LIMIT);
-        if !self.quiet {
+        if !self.quiet() {
             self.unread = (self.unread + 1).min(LIMIT);
         }
         selected
@@ -110,13 +136,16 @@ mod tests {
     fn quiet_keeps_history_without_replaying_badges() {
         let mut n = Inbox::default();
         n.push(Destination, None);
-        n.set_quiet(true);
+        let mode = QuietMode::default();
+        assert!(mode.set(true));
+        assert!(n.sync(&mode));
         assert_eq!(n.unread(), 0);
         assert_eq!(n.push(FolderLost, Some(0)), Some(1));
         n.push(FolderLost, None);
         assert_eq!(n.unread(), 0);
         assert!(n.labels().next().unwrap().ends_with("(x2)"));
-        n.set_quiet(false);
+        assert!(mode.set(false));
+        assert!(n.sync(&mode));
         assert_eq!(n.unread(), 0);
         assert_eq!(n.labels().count(), 2);
         n.push(FolderLost, None);
@@ -126,9 +155,47 @@ mod tests {
     }
 
     #[test]
-    fn clearing_or_evicting_messages_preserves_only_this_frames_setting() {
+    fn concurrent_enable_requests_coalesce_and_reconnected_frames_inherit() {
+        let mode = QuietMode::default();
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| mode.set(true));
+            let b = scope.spawn(|| mode.set(true));
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+        });
+        let mut fresh = Inbox::default();
+        assert!(fresh.sync(&mode));
+        assert!(fresh.quiet() && fresh.is_empty());
+        assert!(!fresh.sync(&mode));
+        assert!(!Inbox::default().sync(&QuietMode::default()));
+    }
+
+    #[test]
+    fn slow_frame_catches_up_without_replaying_or_sharing_history() {
+        let mode = QuietMode::default();
+        let mut slow = Inbox::default();
+        let mut fast = Inbox::default();
+        slow.push(FolderLost, None);
+        assert!(mode.set(true));
+        assert!(fast.sync(&mode));
+        fast.push(Destination, None);
+        assert!(mode.set(false));
+        assert!(slow.sync(&mode));
+        assert!(!slow.quiet());
+        assert_eq!(slow.unread(), 0);
+        assert_eq!(slow.labels().collect::<Vec<_>>(), [FolderLost.text()]);
+        assert_eq!(fast.labels().collect::<Vec<_>>(), [Destination.text()]);
+        slow.push(FolderRecovered, None);
+        assert!(!mode.set(false));
+        assert!(!slow.sync(&mode));
+        assert_eq!(slow.unread(), 1);
+    }
+
+    #[test]
+    fn clearing_or_evicting_messages_preserves_quiet_mode() {
         let mut n = Inbox::default();
-        n.set_quiet(true);
+        let mode = QuietMode::default();
+        mode.set(true);
+        n.sync(&mode);
         for _ in 0..LIMIT {
             n.push(Shortcut, None);
             n.push(OpenFailed, None);

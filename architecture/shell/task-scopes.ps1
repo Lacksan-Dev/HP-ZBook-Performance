@@ -34,6 +34,16 @@ public static class Scope {
   found.Sort((a,b)=>Left(a).CompareTo(Left(b)));
   return found.ToArray();
  }
+ [DllImport("user32.dll",EntryPoint="SendMessageW",CharSet=CharSet.Unicode,ExactSpelling=true)]
+ public static extern IntPtr SetText(IntPtr h,int msg,IntPtr w,string value);
+ public static bool Quiet(IntPtr[] frames,bool enabled){
+  foreach(var frame in frames){
+   var check=GetDlgItem(frame,31);
+   if(check==IntPtr.Zero || List(check,0xf0,IntPtr.Zero,IntPtr.Zero).ToInt32()!=(enabled?1:0)
+     || Text(GetDlgItem(frame,25))!=(enabled?"Quiet (F9)":"Alerts (0)"))return false;
+  }
+  return true;
+ }
  static string Text(IntPtr h){
   var buf=new StringBuilder(256);
   IntPtr n;
@@ -79,6 +89,12 @@ function Await-State($name,[scriptblock]$check){
 function Send-To($h,$msg,$key){
     if(![Scope]::PostMessage($h,$msg,[intptr]$key,[intptr]1)){throw 'Scope message failed'}
 }
+function Set-Drawer($frame,[bool]$open){
+    $list=[Scope]::GetDlgItem($frame,27)
+    if($open){Send-To ([Scope]::GetDlgItem($frame,25)) 256 13}
+    else{Send-To $list 256 27}
+    Await-State 'drawer visibility' {[Scope]::IsWindowVisible($list) -eq $open}
+}
 function Close-Frames($app){
     if(!$app.HasExited){
         foreach($h in [Scope]::Frames($app.Id)){Send-To $h 16 0}
@@ -120,6 +136,50 @@ try {
             if([Scope]::GetProp($h,'Lacksan.Test.Mode').ToInt32() -ne $expected){throw 'Scope update mode mismatch'}
         }
     }
+    # Create one unread group on the left only. The right drawer must be
+    # able to silence the left badge without copying its history or draft.
+    $pair=$frames['local-events']
+    $other=$frames['local-poll']
+    Await-State 'initial alert state' {[Scope]::Quiet($pair,$false) -and [Scope]::Quiet($other,$false)}
+    $address=[Scope]::GetDlgItem($pair[0],12)
+    $draft=Join-Path $root 'Absent'
+    if([Scope]::SetText($address,12,[intptr]::Zero,$draft) -eq [intptr]::Zero){throw 'Address fixture failed'}
+    Send-To $address 256 13
+    Await-State 'one local alert' {[Scope]::Text([Scope]::GetDlgItem($pair[0],25)) -eq 'Alerts (1)'}
+    Set-Drawer $pair[1] $true
+    $leftInbox=[Scope]::GetDlgItem($pair[0],27)
+    $rightInbox=[Scope]::GetDlgItem($pair[1],27)
+    foreach($trial in 0..20){
+        $side=if($trial%4 -in 0,1){1}else{0}
+        $enabled=($trial%2 -eq 0)
+        $check=[Scope]::GetDlgItem($pair[$side],31)
+        $status='failed'
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        try {
+            Send-To $check 256 13
+            Await-State "quiet sync $trial" {[Scope]::Quiet($pair,$enabled)}
+            $timer.Stop()
+            if(![Scope]::Quiet($other,$false)){throw 'Preference crossed processes'}
+            if($trial -eq 0){
+                if([Scope]::IsWindowVisible($leftInbox)){throw 'Remote change opened drawer'}
+                Set-Drawer $pair[0] $true
+            }
+            if([Scope]::List($leftInbox,0x18b,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 1 -or
+               [Scope]::List($leftInbox,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0 -or
+               [Scope]::List($rightInbox,0x18b,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0 -or
+               [Scope]::Text($address) -ne $draft){throw 'Alert history, selection or draft changed'}
+            $status='ok'
+        } finally {
+            $timer.Stop()
+            $rows.Add([pscustomobject]@{variant='quiet-sync';trial=$trial;side=$side;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+        }
+    }
+    $a=@($rows|Where-Object {$_.variant -eq 'quiet-sync' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 20){throw 'Missing quiet samples'}
+    Write-Host "SETTINGS simulated quiet-sync n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+    foreach($h in $pair){Set-Drawer $h $false}
+    Send-To $address 256 27
+    Await-State 'restore address' {[Scope]::Text($address) -eq $root}
     $form.Text='ScopeLab-Move'
     $form.StartPosition='Manual'
     $form.Left=45
@@ -218,6 +278,15 @@ try {
         if($a.Count -ne 10){throw 'Missing topology samples'}
         Write-Host "TOPOLOGY simulated $op n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
     }
+    $pair=[Scope]::Frames($owner)
+    Await-State 'quiet inherited after reconnect' {[Scope]::Quiet($pair,$true)}
+    Set-Drawer $pair[1] $true
+    Send-To ([Scope]::GetDlgItem($pair[1],31)) 256 13
+    Await-State 'resume alerts from replacement' {[Scope]::Quiet($pair,$false)}
+    Set-Drawer $pair[1] $false
+    if(![Scope]::Quiet($other,$false) -or
+        [Scope]::List($saved,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0){throw 'Quiet rollback changed sibling state'}
+    Write-Host 'SETTINGS PASS hidden badge, isolated history, draft, selection, independent process, reconnect and rollback'
     # Navigate the right preview into a child, visit a second folder and go
     # Back so both directions of history must survive a replacement window.
     $childPath=Join-Path $root 'Child'
