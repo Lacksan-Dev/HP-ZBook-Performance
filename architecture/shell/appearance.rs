@@ -82,8 +82,9 @@ mod native {
             2 => Some(false),
             _ => None,
         });
-        // Deliver a settings notification to this disposable frame only.
-        PostMessageW(frame, 0x001a, 0x0043, 0);
+        // WM_SETTINGCHANGE can carry a pointer, so deliver synchronously
+        // on this frame's own UI thread, even with a null string.
+        SendMessageW(frame, 0x001a, 0x0043, 0);
     }
 
     pub unsafe fn changed(frame: H) {

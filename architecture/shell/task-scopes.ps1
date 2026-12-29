@@ -88,9 +88,16 @@ function Await-State($name,[scriptblock]$check){
         $live=[Scope]::Frames($entry.Value.Id)
         Write-Host "SCOPE $($entry.Key) frames=$($live.Length)"
         foreach($window in $live){
-            $states=foreach($id in 9,14,20,24){
+            $states=foreach($id in 9,14,20,24,35){
                 $child=[Scope]::GetDlgItem($window,$id)
                 "$id=$([Scope]::IsWindowVisible($child))/$([Scope]::IsWindowEnabled($child))"
+            }
+            $gridHandle=[Scope]::GetDlgItem($window,14)
+            if($gridHandle -ne [intptr]::Zero){
+                $colors=foreach($message in 0x1000,0x1023,0x1025){
+                    [Scope]::List($gridHandle,$message,[intptr]::Zero,[intptr]::Zero).ToInt32()
+                }
+                Write-Host "SCOPE grid bg/fg/text-bg=$colors"
             }
             Write-Host "SCOPE controls=$states scans=$([Scope]::GetProp($window,'Lacksan.Test.Scans'))"
         }
@@ -234,7 +241,7 @@ try {
     foreach($signal in 0x15,0x31a){
         $null=[Scope]::List($grid,0x1024,[intptr]::Zero,[intptr]0x123456)
         if([Scope]::Contrast($pair[0],$true,$false)){throw 'Color fixture failed'}
-        if(![Scope]::PostMessage($pair[0],$signal,[intptr]::Zero,[intptr]::Zero)){throw 'Theme message failed'}
+        $null=[Scope]::List($pair[0],$signal,[intptr]::Zero,[intptr]::Zero)
         Await-State "refresh $signal" {[Scope]::Contrast($pair[0],$true,$false)}
     }
     $null=[Scope]::List($check,0xf5,[intptr]::Zero,[intptr]::Zero)
