@@ -167,12 +167,12 @@ unsafe fn create(frame: H) -> H {
     if InitCommonControlsEx([8, 1].as_ptr()) == 0 {
         return 0;
     }
-    // LVS_REPORT | LVS_OWNERDATA | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS
+    // LVS_REPORT | LVS_OWNERDATA | LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS
     let h = CreateWindowExW(
         0,
         wide("SysListView32").as_ptr(),
         wide("Files").as_ptr(),
-        0x4081500d,
+        0x40815009,
         12,
         96,
         820,
@@ -215,13 +215,13 @@ unsafe fn create_grid(frame: H, icons: &Icons) -> H {
     if InitCommonControlsEx([8, 1].as_ptr()) == 0 {
         return 0;
     }
-    // LVS_ICON | LVS_AUTOARRANGE | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
+    // LVS_ICON | LVS_AUTOARRANGE | LVS_SHOWSELALWAYS |
     // LVS_SHAREIMAGELISTS. View owns the image list.
     let h = CreateWindowExW(
         0,
         wide("SysListView32").as_ptr(),
         wide("Desktop").as_ptr(),
-        0x4081014c,
+        0x40810148,
         12,
         96,
         820,
@@ -406,9 +406,95 @@ impl View {
         let row = SendMessageW(list, 0x1012, 0, hit.as_mut_ptr() as H);
         row >= 0 && row as usize == index && hit[2] & 6 != 0
     }
-    pub unsafe fn selected(&self, list: H) -> usize {
+    // Folder controls only. Commands and running windows remain single-select.
+    pub unsafe fn count(&self, list: H) -> usize {
+        let message = if self.active { 0x1032 } else { 0x190 }; // LVM_GETSELECTEDCOUNT / LB_GETSELCOUNT
+        SendMessageW(list, message, 0, 0).max(0) as usize
+    }
+
+    pub unsafe fn indices(&self, list: H, len: usize) -> Vec<usize> {
+        let count = self.count(list).min(len);
+        if count == 0 {
+            return vec![];
+        }
+        let mut rows: Vec<usize> = if count == len {
+            (0..len).collect()
+        } else if self.active {
+            let mut rows = Vec::with_capacity(count);
+            let mut last = usize::MAX;
+            for _ in 0..count {
+                let next = SendMessageW(list, 0x100c, last, 2) as usize;
+                if next >= len {
+                    break;
+                }
+                rows.push(next);
+                last = next;
+            }
+            rows
+        } else {
+            let mut indices = vec![0i32; count];
+            let copied = SendMessageW(list, 0x191, count, indices.as_mut_ptr() as H);
+            indices
+                .into_iter()
+                .take(copied.max(0) as usize)
+                .map(|i| i as usize)
+                .collect()
+        };
+        let focus = if self.active {
+            SendMessageW(list, 0x100c, usize::MAX, 1)
+        } else {
+            SendMessageW(list, 0x19f, 0, 0)
+        };
+        if let Ok(i) = rows.binary_search(&(focus as usize)) {
+            rows.swap(0, i);
+        }
+        rows
+    }
+
+    // Both controls accept -1 for all items. Change only the selected bit.
+    unsafe fn mark(&self, list: H, row: usize, on: bool) {
+        if self.active {
+            let item = Item {
+                state_mask: 2,
+                state: if on { 2 } else { 0 },
+                ..std::mem::zeroed()
+            };
+            SendMessageW(list, LVM_SETITEMSTATE, row, &item as *const _ as H);
+        } else {
+            SendMessageW(list, 0x185, on as usize, row as H);
+        }
+    }
+    pub unsafe fn mark_all(&self, list: H, on: bool) {
+        self.mark(list, usize::MAX, on);
+    }
+    pub unsafe fn restore(&self, list: H, rows: &[usize], len: usize) {
+        let Some((&first, rest)) = rows.split_first() else {
+            return;
+        };
+        // The report and grid already set their primary item during population.
+        if self.active {
+            SendMessageW(list, 0x1043, 0, first as H); // LVM_SETSELECTIONMARK
+        } else {
+            self.mark(list, first, true);
+            SendMessageW(list, 0x19e, first, 0); // LB_SETCARETINDEX
+            SendMessageW(list, 0x19c, first, 0); // LB_SETANCHORINDEX
+        }
+        if rows.len() == len && !rest.is_empty() {
+            self.mark_all(list, true);
+        } else {
+            for &i in rest {
+                self.mark(list, i, true);
+            }
+        }
+    }
+
+    pub unsafe fn selected(&self, list: H, folder: bool) -> usize {
         if self.active {
             SendMessageW(list, 0x100c, usize::MAX, 2) as usize
+        } else if folder {
+            let mut row = -1i32;
+            SendMessageW(list, 0x191, 1, &mut row as *mut _ as H);
+            row as usize
         } else {
             SendMessageW(list, 0x188, 0, 0) as usize
         }

@@ -12,6 +12,14 @@ Press **F6** to cycle from the active view to All on the taskbar, the open Alert
 
 The Windows monitor job uses the release preview, checks the focused child through GetGUIThreadInfo, queries native cue visibility and reads the Up button's accessible name and role. In `task-scopes.csv`, `focus` measures a posted F6 from the desktop grid until All owns keyboard focus. Trial zero warms up, followed by 20 trials with 5 ms polling. Each trial checks the return route outside timing. A separate two-frame simulation checks a departing task. These observations exclude physical keyboard latency, pixel rendering and screen reader speech.
 
+## Selecting files
+
+In the folder list, virtual report or desktop grid, use Ctrl+click for individual items, Shift for a range and Ctrl+A for all visible entries in the folder. Escape clears a group. Enter and double-click require a single selected item. Programs and Windows use a separate single-selection list.
+
+The preview remembers full paths per visit and restores surviving items after refresh, reordering and history navigation. A new item at the same path shares that identity. Renamed paths drop out. The focused selected item sets the new range anchor. The live label shows the group count unless a loading or failure message takes priority.
+
+The hosted Windows navigation test records `RangeStatus` in `navigation.csv`. It sends a native range selection for 32 of 128 rows and polls the label, with one warmup and 20 measured trials. This Rust-only measurement includes message delivery and polling. Physical keyboard input, screen painting and assistive technology speech are outside the timing interval.
+
 ## Accessible view status
 
 The label above the active list shows the folder item count, Programs result count or number of windows in the global switcher. Loading, unavailable folders, failed navigation and incomplete Public Desktop access have distinct labels. Counts come from the same snapshots as the lists. Every preview owns its own label and timer. Closing the preview discards both.

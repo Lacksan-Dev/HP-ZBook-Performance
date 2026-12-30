@@ -29,7 +29,7 @@ try {
     $heading=[Nav]::GetDlgItem($frame,26)
     $inbox=[Nav]::GetDlgItem($frame,27)
     $clear=[Nav]::GetDlgItem($frame,29)
-    $list=[Nav]::GetDlgItem($frame,9)
+    $list=[Nav]::GetDlgItem($frame,15)
     $address=[Nav]::GetDlgItem($frame,12)
     if((Read-Label $toggle) -ne 'Alerts (1)' -or [Nav]::IsWindowVisible($inbox)){throw 'Initial alert badge'}
     # BM_CLICK uses the native button command path.
@@ -53,7 +53,7 @@ try {
     if([Nav]::RowName($inbox,1) -cne 'Folder unavailable. Use Back or Desktop.'){throw 'Wrong alert dismissed'}
     Send-Key $inbox 27
     Wait-AlertState 'escape' {![Nav]::IsWindowVisible($inbox)}
-    $null=[Nav]::List($list,0x186,[intptr]::Zero,[intptr]::Zero)
+    [Nav]::SelectFile($list,[intptr]::Zero)
     $draft=Join-Path $fixture 'absent'
     foreach($attempt in 1,2){
         $null=[Nav]::SendMessage($address,12,[intptr]::Zero,$draft)
@@ -80,7 +80,7 @@ try {
             }
             $watch.Stop()
             if([Nav]::RowName($inbox,1) -cne 'Destination unavailable. Check the address and try again. (x2)'){throw 'Retry history mismatch'}
-            if((Read-Label $address) -ne $draft -or (Read-List $list 0x188) -ne 0){throw 'Folder state changed'}
+            if((Read-Label $address) -ne $draft -or (Read-List $list 0x190) -ne 1 -or (Read-List $list 0x187) -ne 1){throw 'Folder state changed'}
             Send-Key $inbox 27
             Wait-AlertState 'drawer closed' {![Nav]::IsWindowVisible($inbox)}
             $status='ok'

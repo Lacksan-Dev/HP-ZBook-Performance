@@ -1,8 +1,10 @@
 // Folder history is per-window and memory-only. Listing a destination must
 // succeed before a visit can move the cursor or truncate the forward branch.
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub enum Action {
@@ -14,7 +16,7 @@ pub enum Action {
 #[derive(Clone)]
 struct Visit {
     folder: PathBuf,
-    selection: Option<PathBuf>,
+    selection: Arc<[PathBuf]>,
 }
 #[derive(Clone)]
 pub struct History {
@@ -27,7 +29,7 @@ impl History {
         Self {
             visits: vec![Visit {
                 folder,
-                selection: None,
+                selection: Arc::default(),
             }],
             cursor: 0,
         }
@@ -42,11 +44,46 @@ impl History {
         self.cursor + 1 < self.visits.len()
     }
     pub fn remember(&mut self, selection: Option<&PathBuf>) {
-        self.visits[self.cursor].selection = selection.cloned();
+        self.visits[self.cursor].selection = selection.into_iter().cloned().collect();
     }
+
+    // Keep the focused path first. Worker requests share immutable selections.
+    pub fn remember_rows(&mut self, entries: &[PathBuf], rows: &[usize]) {
+        self.visits[self.cursor].selection = rows
+            .iter()
+            .filter_map(|&i| entries.get(i))
+            .cloned()
+            .collect();
+    }
+
+    pub fn selected_rows(&self, entries: &[PathBuf]) -> Vec<usize> {
+        let saved = &self.visits[self.cursor].selection;
+        match saved.len() {
+            0 => Vec::new(),
+            1 => entries
+                .iter()
+                .position(|p| p == &saved[0])
+                .into_iter()
+                .collect(),
+            _ => {
+                let wanted: HashSet<_> = saved.iter().collect();
+                let mut rows = Vec::with_capacity(saved.len().min(entries.len()));
+                for (i, path) in entries.iter().enumerate() {
+                    if wanted.contains(path) {
+                        rows.push(i);
+                        if path == &saved[0] {
+                            let last = rows.len() - 1;
+                            rows.swap(0, last);
+                        }
+                    }
+                }
+                rows
+            }
+        }
+    }
+    #[cfg(test)]
     pub fn selection(&self, entries: &[PathBuf]) -> Option<usize> {
-        let path = self.visits[self.cursor].selection.as_ref()?;
-        entries.iter().position(|entry| entry == path)
+        self.selected_rows(entries).first().copied()
     }
     pub fn navigate<T>(
         &mut self,
@@ -92,7 +129,7 @@ impl History {
             self.visits.truncate(self.cursor + 1);
             self.visits.push(Visit {
                 folder: target,
-                selection,
+                selection: selection.into_iter().collect(),
             });
             if self.visits.len() > LIMIT {
                 self.visits.remove(0);
@@ -110,6 +147,25 @@ mod tests {
     }
     fn unavailable(_: &Path) -> io::Result<Vec<PathBuf>> {
         Err(io::ErrorKind::NotFound.into())
+    }
+    #[test]
+    fn selection_tracks_exact_paths_across_history_and_live_reordering() {
+        let mut h = History::new("desk".into());
+        let original = ["user/a".into(), "shared/b".into(), "user/c".into()];
+        h.remember_rows(&original, &[2, 0, 99]);
+        h.navigate(Open("other".into()), ok).unwrap();
+        assert!(h.selected_rows(&original).is_empty());
+        h.remember_rows(&original, &[1]);
+        h.navigate(Back, ok).unwrap();
+        assert_eq!(h.selected_rows(&original), [2, 0]);
+        let next = ["shared/a".into(), "user/c".into(), "user/a".into()];
+        assert_eq!(h.selected_rows(&next), [1, 2]);
+        assert_eq!(h.selected_rows(&next[2..]), [0]);
+        h.remember_rows(&next, &[]);
+        h.navigate(Forward, ok).unwrap();
+        assert_eq!(h.selected_rows(&original), [1]);
+        h.navigate(Back, ok).unwrap();
+        assert!(h.selected_rows(&original).is_empty());
     }
     #[test]
     fn rollback_and_branch() {

@@ -87,7 +87,7 @@ public static class Scope {
   return buf.ToString();
  }
  public static bool Folder(IntPtr frame,string path,int count){
-  IntPtr list=GetDlgItem(frame,9);
+  IntPtr list=GetDlgItem(frame,15);
   return IsWindowVisible(list) && String.Equals(Text(frame),"Lacksan | "+path,StringComparison.OrdinalIgnoreCase)
    && List(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt32()==count;
  }
@@ -465,13 +465,14 @@ try {
     Await-State 'select child' {[Scope]::List($grid,0x100c,[intptr](-1),[intptr]2).ToInt32() -eq 0}
     Send-To $grid 256 13
     Await-State 'open child' {[Scope]::Folder($right,$childPath,2)}
-    $items=[Scope]::GetDlgItem($right,9)
-    $null=[Scope]::List($items,0x186,[intptr]1,[intptr]::Zero)
+    $items=[Scope]::GetDlgItem($right,15)
+    $null=[Scope]::List($items,0x185,[intptr]1,[intptr]1)
     Send-To $items 256 13
     Await-State 'open forward destination' {[Scope]::Folder($right,$nextPath,0)}
     Send-To ([Scope]::GetDlgItem($right,6)) 256 13
     Await-State 'before detach' {[Scope]::Folder($right,$childPath,2)}
-    $null=[Scope]::List($items,0x186,[intptr]::Zero,[intptr]::Zero)
+    $null=[Scope]::List($items,0x185,[intptr]::Zero,[intptr](-1))
+    $null=[Scope]::List($items,0x185,[intptr]1,[intptr]::Zero)
 
     foreach($trial in 0..10){
         $status='failed'
@@ -489,7 +490,7 @@ try {
                 $live=[Scope]::Frames($owner)
                 if($live.Length -ne 2 -or $live[0] -ne $stable){return $false}
                 [Scope]::Folder($live[1],$childPath,(2+$index)) -and
-                    [Scope]::List([Scope]::GetDlgItem($live[1],9),0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq $index -and
+                    [Scope]::List([Scope]::GetDlgItem($live[1],15),0x187,[intptr]$index,[intptr]::Zero).ToInt32() -eq 1 -and
                     [Scope]::IsWindowEnabled([Scope]::GetDlgItem($live[1],6)) -and
                     [Scope]::IsWindowEnabled([Scope]::GetDlgItem($live[1],7)) -and [Scope]::Matched($live,1)
             }
@@ -520,7 +521,7 @@ try {
                 $x=[Scope]::Left($live[1])
                 if(($layout -eq 3 -and $x -le $originalX) -or ($layout -eq 2 -and $x -ne $originalX)){return $false}
                 [Scope]::Folder($live[1],$childPath,3) -and
-                    [Scope]::List([Scope]::GetDlgItem($live[1],9),0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 1 -and
+                    [Scope]::List([Scope]::GetDlgItem($live[1],15),0x187,[intptr]1,[intptr]::Zero).ToInt32() -eq 1 -and
                     [Scope]::IsWindowEnabled([Scope]::GetDlgItem($live[1],6)) -and
                     [Scope]::IsWindowEnabled([Scope]::GetDlgItem($live[1],7)) -and [Scope]::Matched($live,1)
             }
@@ -559,7 +560,7 @@ try {
             $live=[Scope]::Frames($owner)
             $live.Length -eq 2 -and $live[$leftIndex] -eq $stable -and $live[1-$leftIndex] -eq $right -and
                 [Scope]::Folder($right,$childPath,3) -and [Scope]::Matched($live,1) -and
-                [Scope]::List([Scope]::GetDlgItem($right,9),0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 1 -and
+                [Scope]::List([Scope]::GetDlgItem($right,15),0x187,[intptr]1,[intptr]::Zero).ToInt32() -eq 1 -and
                 [Scope]::List($saved,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 0
         }
     }
@@ -578,7 +579,7 @@ try {
     Send-To ([Scope]::GetDlgItem($right,6)) 256 13
     Await-State 'recover via back' {
         [Scope]::Folder($right,$childPath,2) -and
-            [Scope]::List([Scope]::GetDlgItem($right,9),0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 1
+            [Scope]::List([Scope]::GetDlgItem($right,15),0x187,[intptr]1,[intptr]::Zero).ToInt32() -eq 1
     }
     Send-To ([Scope]::GetDlgItem($right,6)) 256 13
     Await-State 'recover desktop selection' {

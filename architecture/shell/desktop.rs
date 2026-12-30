@@ -69,6 +69,7 @@ extern "system" {
     fn GetCapture() -> H;
     fn EnableWindow(h: H, enable: i32) -> i32;
     fn GetDlgCtrlID(h: H) -> i32;
+    fn ShowWindow(h: H, cmd: i32) -> i32;
     fn ShowWindowAsync(h: H, cmd: i32) -> i32;
     fn IsIconic(h: H) -> i32;
     fn SetWindowTextW(h: H, s: *const u16) -> i32;
@@ -334,9 +335,11 @@ fn run_frame(
             );
             assert_ne!(toolbar[*id], 0);
         }
-        let plain = create("LISTBOX", "", 0x50a10101, 12, 58, 820, 424, frame, 9);
-        assert_ne!(plain, 0);
-        let mut list = plain;
+        // LBS_EXTENDEDSEL is fixed at creation. Keep commands single-select.
+        let files = create("LISTBOX", "", 0x50a10901, 12, 58, 820, 424, frame, 15);
+        let commands = create("LISTBOX", "", 0x40a10101, 12, 58, 820, 424, frame, 9);
+        assert!(files != 0 && commands != 0);
+        let mut list = files;
         let mut view = virtual_list::View::new();
         let edit = create(
             "EDIT",
@@ -434,7 +437,7 @@ fn run_frame(
                     // Save only committed navigation. Ignore drafts, in-flight
                     // destinations, temporary empty rows and non-folder views.
                     if mode == 1 && !dirty && !awaiting_first && !unavailable {
-                        history.remember(paths.get(view.selected(list)));
+                        history.remember_rows(&paths, &view.indices(list, paths.len()));
                     }
                     control.save(history);
                     DestroyWindow(frame);
@@ -448,6 +451,15 @@ fn run_frame(
                 Some(input) => Some(address::resolve(history.current(), input).map(Action::Open)),
                 None => pending.take().map(Ok),
             };
+            // Capture before leaving a folder or cloning history into a request.
+            // Avoid enumerating the selection on every UI message.
+            if layout_mode == 1
+                && !awaiting_first
+                && !unavailable
+                && (action.is_some() || (dirty && mode != 1))
+            {
+                history.remember_rows(&paths, &view.indices(list, paths.len()));
+            }
             let mut outcome = None;
             if dirty {
                 // Leaving folder view also invalidates reads already completed in the queue.
@@ -555,7 +567,7 @@ fn run_frame(
                     {
                         if !awaiting_first {
                             // Recheck the selection after a drag completes.
-                            history.remember(paths.get(view.selected(list)));
+                            history.remember_rows(&paths, &view.indices(list, paths.len()));
                             anchor = paths.get(view.top(list)).cloned();
                         }
                         if failed != unavailable {
@@ -660,9 +672,13 @@ fn run_frame(
                 }
                 let old_list = list;
                 let had_focus = GetFocus() == old_list;
+                let plain = if mode == 1 { files } else { commands };
                 list = plain;
                 let changed_mode = layout_mode != mode;
                 if changed_mode {
+                    let hidden = if mode == 1 { commands } else { files };
+                    ShowWindow(hidden, 0);
+                    SendMessageW(hidden, 0x184, 0, 0);
                     layout_mode = mode;
                     search_ui::show_inputs(edit, label, address, mode == 2, mode == 1);
                     if searching && mode != 2 {
@@ -724,11 +740,12 @@ fn run_frame(
                         );
                     }
                 }
-                let selected = if mode == 1 {
-                    history.selection(&paths)
+                let marks = if mode == 1 {
+                    history.selected_rows(&paths)
                 } else {
-                    None
+                    vec![]
                 };
+                let selected = marks.first().copied();
                 let top = anchor.and_then(|p| {
                     if folder_items::shared(history.current()).is_some() {
                         paths.iter().position(|entry| *entry == p)
@@ -776,10 +793,10 @@ fn run_frame(
                     toolbar[4],
                     i32::from(mode == 1 && history.current().parent().is_some()),
                 );
+                if mode == 1 {
+                    view.restore(list, &marks, paths.len());
+                }
                 if mode == 1 && !view.active {
-                    if let Some(i) = selected {
-                        SendMessageW(list, 0x186, i, 0);
-                    }
                     if let Some(i) = top {
                         SendMessageW(list, 0x197, i, 0); // LB_SETTOPINDEX
                     }
@@ -797,6 +814,9 @@ fn run_frame(
                         SendMessageW(list, 0x000b, 1, 0);
                     }
                     InvalidateRect(list, null(), 1);
+                }
+                if changed_mode && !view.active {
+                    ShowWindow(list, 5);
                 }
                 if !live || (had_focus && list != old_list) {
                     SetFocus(if searching { edit } else { list });
@@ -819,7 +839,8 @@ fn run_frame(
                     unavailable,
                     destination_failed,
                     public_unavailable,
-                ),
+                )
+                .with_selection(view.count(list)),
             };
             region.update(frame, status_label, status);
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
@@ -888,8 +909,15 @@ fn run_frame(
                 continue;
             }
             if mode == 1 {
-                if !awaiting_first {
-                    history.remember(paths.get(view.selected(list)));
+                if h == list && event == 0x100 && !loading && !awaiting_first {
+                    if msg[2] == 0x41 && GetKeyState(0x11) < 0 && GetKeyState(0x12) >= 0 {
+                        view.mark_all(list, true);
+                        continue;
+                    }
+                    if msg[2] == 27 && view.count(list) > 1 {
+                        view.mark_all(list, false);
+                        continue;
+                    }
                 }
                 let alt = event == 0x104 && msg[3] & (1 << 29) != 0;
                 if loading && event == 0x100 && (msg[2] == 27 || (h == address && msg[2] == 9)) {
@@ -1113,7 +1141,11 @@ fn run_frame(
                 DispatchMessageW(msg.as_ptr());
             }
             if edit_enter || (h == list && (event == 0x203 || enter)) {
-                let i = view.selected(list);
+                // A range must never launch an arbitrary member or a batch.
+                if mode == 1 && view.count(list) != 1 {
+                    continue;
+                }
+                let i = view.selected(list, mode == 1);
                 if event == 0x203 && !view.hit_selected(list, msg[3], i) {
                     continue;
                 }

@@ -133,7 +133,7 @@ function Test-AddressConversion {
     $folder=Join-Path $root $jp
     $null=[IO.Directory]::CreateDirectory($folder)
     $address=[SearchProbe]::GetDlgItem($frame,12)
-    Key $list 9
+    Key ([SearchProbe]::GetDlgItem($frame,15)) 9
     Wait-EditQueue $address
     if([SearchProbe]::SendMessage($address,12,[intptr]::Zero,$folder) -eq [intptr]::Zero){throw 'IME address delivery'}
     Ime-Message $address 0x282 5 1

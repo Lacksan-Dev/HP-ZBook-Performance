@@ -92,6 +92,13 @@ public static class Nav {
   try { return a.get_accName(child); }
   finally { Marshal.ReleaseComObject(a); }
  }
+ public static void SelectFile(IntPtr list,IntPtr index){
+  if(index.ToInt32()<0)throw new Exception("Missing file row");
+  List(list,0x185,IntPtr.Zero,(IntPtr)(-1));
+  List(list,0x185,(IntPtr)1,index);
+  List(list,0x19e,index,IntPtr.Zero);
+  List(list,0x19c,index,IntPtr.Zero);
+ }
  public static bool Ready(IntPtr frame,IntPtr list,string title,int count) {
   var s=new StringBuilder(1024);
   GetWindowText(frame,s,s.Capacity);
@@ -145,12 +152,61 @@ function Await-View($variant,$path,$count){
 function Choose-Folder($name){
     $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$name)
     if($idx.ToInt32() -lt 0){throw 'Missing folder row'}
-    $null=[Nav]::List($lists.Rust,0x186,$idx,[intptr]::Zero)
+    [Nav]::SelectFile($lists.Rust,$idx)
     Send-Key $lists.Rust 13
 }
 function Assert-Selection($name){
-    $selected=[Nav]::List($lists.Rust,0x188,[intptr]::Zero,[intptr]::Zero)
-    if($selected.ToInt32() -lt 0 -or $selected -ne [Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$name)){throw 'Selection identity lost'}
+    Assert-Marked @($name)
+}
+function Assert-Marked([string[]]$names){
+    if([Nav]::List($lists.Rust,0x190,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne $names.Length){throw 'Wrong selection count'}
+    foreach($name in $names){
+        $index=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$name)
+        if($index.ToInt32() -lt 0 -or [Nav]::List($lists.Rust,0x187,$index,[intptr]::Zero).ToInt32() -ne 1){throw 'Selection identity lost'}
+    }
+}
+function Wait-Status($expected){
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $label=[Nav]::GetDlgItem($frames.Rust,36)
+    $text=[Text.StringBuilder]::new(64)
+    do {
+        $null=[Nav]::ReadText($label,13,[intptr]64,$text)
+        if($text.ToString() -ceq $expected){return}
+        if($clock.ElapsedMilliseconds -gt 3000){throw "Expected status $expected, got $text"}
+        [Threading.Thread]::Sleep(1)
+    }while($true)
+}
+function Test-Multiple {
+    # Use only directories for the Enter guard, even if activation regresses.
+    $list=$lists.Rust
+    [Nav]::SelectFile($list,[Nav]::SendMessage($list,0x1a2,[intptr](-1),'Branch'))
+    $null=[Nav]::List($list,0x185,[intptr]1,[Nav]::SendMessage($list,0x1a2,[intptr](-1),'Child'))
+    Assert-Marked @('Branch','Child')
+    Send-Key $list 13
+    Wait-Status '2 selected'
+    Send-Key $list 27
+    Wait-Status '128 items'
+    Assert-Marked @()
+    foreach($trial in 0..20){
+        $status='failed'
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        try{
+            # LB_SELITEMRANGE, wake the UI loop, then observe the native status label.
+            $null=[Nav]::List($list,0x19b,[intptr]1,[intptr](31 -shl 16))
+            $null=[Nav]::PostMessage($frames.Rust,0,[intptr]::Zero,[intptr]::Zero)
+            Wait-Status '32 selected'
+            $clock.Stop()
+            if([Nav]::List($list,0x190,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 32){throw 'Range count'}
+            Send-Key $list 27
+            Wait-Status '128 items'
+            Assert-Marked @()
+            $status='ok'
+        }finally{
+            $rows.Add([pscustomobject]@{operation='RangeStatus';variant='Rust';trial=$trial;ms=$clock.Elapsed.TotalMilliseconds;status=$status})
+        }
+    }
+    $a=@($rows|Where-Object {$_.operation -eq 'RangeStatus' -and $_.trial -gt 0}|ForEach-Object {$_.ms}|Sort-Object)
+    Write-Host "MULTI range to status 32/128 n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
 }
 function Measure-Updates {
     $probe=Join-Path $child 'AAA.txt'
@@ -212,7 +268,7 @@ function Test-Changes {
         if($timer.ElapsedMilliseconds -gt 6000){throw 'Rename timeout'}
         [Threading.Thread]::Sleep(5)
     }
-    if([Nav]::List($lists.Rust,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne -1){throw 'Selected neighbor on rename'}
+    if([Nav]::List($lists.Rust,0x190,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0){throw 'Selected neighbor on rename'}
     [IO.File]::Move($new,$old)
     foreach($i in 1..32){[IO.File]::WriteAllText((Join-Path $child "burst$i.txt"),'')}
     Await-View Rust $child 96
@@ -258,6 +314,7 @@ function Test-VirtualList {
     Send-Key $address 13
     Await-View Rust $large 2049
     $grid=Await-Control $frames.Rust 13
+    if([Nav]::GetWindowLong($grid,-16) -band 4){throw "Virtual list single-select"}
     if($contrast -and ([Nav]::List($grid,0x1023,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0xffffff -or
        [Nav]::List($grid,0x1000,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0)){throw 'Virtual list palette'}
     if([Nav]::RowName([Nav]::GetDlgItem($frames.Rust,36),0) -cne '2049 items'){throw 'Virtual folder count'}
@@ -428,7 +485,7 @@ function Test-Cancellation {
             if($probe.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Reader probe startup failed'}
         }while($probe.MainWindowHandle -eq [intptr]::Zero)
         $frames=@{Rust=$probe.MainWindowHandle}
-        $lists=@{Rust=(Await-Control $frames.Rust 9)}
+        $lists=@{Rust=(Await-Control $frames.Rust 15)}
         Await-View Rust $fixture 3
         $address=Await-Control $frames.Rust 12
         Assert-Address $fixture
@@ -471,7 +528,7 @@ function Test-FirstRead {
             if($probe.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Initial read probe startup failed'}
         }while($probe.MainWindowHandle -eq [intptr]::Zero)
         $frames=@{Rust=$probe.MainWindowHandle}
-        $lists=@{Rust=(Await-Control $frames.Rust 9)}
+        $lists=@{Rust=(Await-Control $frames.Rust 15)}
         $address=Await-Control $frames.Rust 12
         Wait-Probe 3
         Await-View Rust ($fixture+' (loading)') 0
@@ -481,7 +538,7 @@ function Test-FirstRead {
         Wait-Probe 13
         Await-View Rust $fixture 1
         Assert-Address 'unfinished draft'
-        $null=[Nav]::List($lists.Rust,0x186,[intptr]::Zero,[intptr]::Zero)
+        [Nav]::SelectFile($lists.Rust,[intptr]::Zero)
         Assert-Selection 'Fast'
         foreach($attempt in 1,2){
             Send-Key ([Nav]::GetDlgItem($frames.Rust,2)) 13
@@ -595,7 +652,8 @@ function Test-MergedDesktop($personal,$public,$target) {
             [Threading.Thread]::Sleep(2)
         }while($frames.Rust -eq [intptr]::Zero)
         $grid=Await-Control $frames.Rust 14
-        $lists.Rust=[Nav]::GetDlgItem($frames.Rust,9)
+        if([Nav]::GetWindowLong($grid,-16) -band 4){throw "Desktop grid single-select"}
+        $lists.Rust=[Nav]::GetDlgItem($frames.Rust,15)
         Await-View Rust ($personal+' (Public Desktop unavailable)') 64
         Send-Key $grid 35
         Wait-Selection $grid 63
@@ -713,7 +771,7 @@ function Test-Display($folder) {
         $apps=@{Rust=$app}
         $frames=@{Rust=$frame}
         $grid=Await-Control $frame 14
-        $lists=@{Rust=[Nav]::GetDlgItem($frame,9)}
+        $lists=@{Rust=[Nav]::GetDlgItem($frame,15)}
         Await-View Rust $folder 128
         Send-Key $grid 35
         Wait-Selection $grid 127
@@ -846,7 +904,8 @@ public class GridTarget {
             [Threading.Thread]::Sleep(2)
         }while($frames.Rust -eq [intptr]::Zero)
         $grid=Await-Control $frames.Rust 14
-        $lists.Rust=[Nav]::GetDlgItem($frames.Rust,9)
+        if([Nav]::GetWindowLong($grid,-16) -band 4){throw "Desktop grid single-select"}
+        $lists.Rust=[Nav]::GetDlgItem($frames.Rust,15)
         Await-View Rust $fixture 129
         Send-Key $grid 36
         Wait-Selection $grid 0
@@ -903,9 +962,9 @@ try{
             if($app.HasExited -or $clock.ElapsedMilliseconds -gt 8000){throw "$variant startup failed"}
         }while($app.MainWindowHandle -eq [intptr]::Zero)
         $frames[$variant]=$app.MainWindowHandle
-        $lists[$variant]=if($variant -eq 'Rust'){Await-Control $app.MainWindowHandle 9}else{[intptr]::Zero}
+        $lists[$variant]=if($variant -eq 'Rust'){Await-Control $app.MainWindowHandle 15}else{[intptr]::Zero}
         Await-View $variant $root 128
-        if($variant -eq 'Rust'){Choose-Folder 'Child'}else{Send-Key $frames[$variant] 13}
+        if($variant -eq 'Rust'){Test-Multiple; Choose-Folder 'Child'}else{Send-Key $frames[$variant] 13}
         Await-View $variant $child 64
     }
     foreach($trial in 0..10){
@@ -929,9 +988,27 @@ try{
     $variant='Rust'
     $trial=-1
     $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt')
-    $null=[Nav]::List($lists.Rust,0x186,$idx,[intptr]::Zero)
+    [Nav]::SelectFile($lists.Rust,$idx)
     Assert-Selection 'child1.txt'
     Measure-Updates
+    $operation='multi-selection'
+    $second=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child64.txt')
+    $null=[Nav]::List($lists.Rust,0x185,[intptr]1,$second)
+    Assert-Marked @('child1.txt','child64.txt')
+    $earlier=Join-Path $child 'AAA.txt'
+    [IO.File]::WriteAllText($earlier,'')
+    Await-View Rust $child 65
+    Assert-Marked @('child1.txt','child64.txt')
+    [IO.File]::Delete($earlier)
+    Await-View Rust $child 64
+    Send-Key $lists.Rust 37 $true
+    Await-View Rust $root 128
+    Assert-Selection 'Child'
+    Send-Key $lists.Rust 39 $true
+    Await-View Rust $child 64
+    Assert-Marked @('child1.txt','child64.txt')
+    [Nav]::SelectFile($lists.Rust,$idx)
+    Write-Host 'MULTI PASS Enter guard, Escape, range, live insertion and history'
     $operation='address'
     $address=[Nav]::GetDlgItem($frames.Rust,12)
     if(![Nav]::IsWindowVisible($address)){throw 'Missing address field'}
@@ -950,7 +1027,7 @@ try{
         if($eager.HasExited -or $timer.ElapsedMilliseconds -gt 8000){throw 'Eager startup failed'}
     }while($eager.MainWindowHandle -eq [intptr]::Zero)
     $frames.Eager=$eager.MainWindowHandle
-    $lists.Eager=Await-Control $frames.Eager 9
+    $lists.Eager=Await-Control $frames.Eager 15
     Await-View Eager $child 64
     Measure-Address 2048
     $operation='huge'
@@ -971,7 +1048,7 @@ try{
     [IO.Directory]::Delete($huge,$true)
     [IO.Directory]::Delete($large,$true)
     $idx=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'child1.txt')
-    $null=[Nav]::List($lists.Rust,0x186,$idx,[intptr]::Zero)
+    [Nav]::SelectFile($lists.Rust,$idx)
     Assert-Selection 'child1.txt'
     $operation='folder changes'
     Test-Changes

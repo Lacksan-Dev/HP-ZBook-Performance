@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn region_round_trips_use_only_the_active_view_and_open_drawer() {
-        for view in [9, 13, 14] {
+        for view in [9, 13, 14, 15] {
             for open in [false, true] {
                 let enabled = |id| !matches!(id, 6 | 7) && (id != INBOX || open);
                 let mut stops = vec![4, view, ALL];

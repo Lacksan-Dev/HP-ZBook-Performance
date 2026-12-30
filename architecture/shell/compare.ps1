@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 public static class Probe {
  [DllImport("catalog.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
  public static extern int catalog(string path, ulong n, [Out] char[] output, ulong capacity);
+ [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr parent,int id);
  [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -81,7 +82,7 @@ function Measure-Ui($dir,$kind,$trial){
  $h=$p.MainWindowHandle
  if($h -ne [intptr]::Zero -and $p.MainWindowTitle -eq "Explorer control | $dir" -and [Probe]::IsWindowVisible($h)){break}
  if($h -ne [intptr]::Zero -and $p.MainWindowTitle -eq "Lacksan | $dir" -and [Probe]::IsWindowVisible($h)){
- $lb=[Probe]::FindWindowEx($h,[intptr]::Zero,'ListBox',$null)
+ $lb=[Probe]::GetDlgItem($h,15)
  if($lb -ne [intptr]::Zero -and [Probe]::SendMessage($lb,0x18b,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 128){break}
  }
  }else{

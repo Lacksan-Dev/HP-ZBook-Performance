@@ -143,7 +143,7 @@ mod native {
         EnableWindow(check, i32::from(enabled));
         let checked = matches!(palette, Palette::WhiteOnBlack | Palette::SystemContrast);
         SendMessageW(check, 0xf1, usize::from(checked), 0);
-        for id in [9, 10, 12, 13, 14, 27, 36] {
+        for id in [9, 10, 12, 13, 14, 15, 27, 36] {
             let child = GetDlgItem(frame, id);
             if child != 0 {
                 if matches!(id, 13 | 14) {

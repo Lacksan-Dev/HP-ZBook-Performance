@@ -11,6 +11,7 @@ pub enum Status {
     DestinationFailed,
     PublicUnavailable,
     Items(usize),
+    Selected(usize),
     Results(usize),
     Windows(usize),
 }
@@ -36,12 +37,21 @@ impl Status {
         }
     }
 
+    pub fn with_selection(self, count: usize) -> Self {
+        if matches!(self, Self::Items(_)) && count > 1 {
+            Self::Selected(count)
+        } else {
+            self
+        }
+    }
+
     fn label(self) -> String {
         match self {
             Self::Loading => "Loading folder".into(),
             Self::Unavailable => "Folder unavailable".into(),
             Self::DestinationFailed => "Destination unavailable".into(),
             Self::PublicUnavailable => "Public folder unavailable".into(),
+            Self::Selected(n) => format!("{n} selected"),
             Self::Items(1) => "1 item".into(),
             Self::Items(n) => format!("{n} items"),
             Self::Results(1) => "1 result".into(),
@@ -136,6 +146,16 @@ mod tests {
             assert_eq!(Status::Results(count).label(), results);
             assert_eq!(Status::Windows(count).label(), windows);
         }
+    }
+
+    #[test]
+    fn multiple_selection_preserves_diagnostics() {
+        assert_eq!(Status::Items(4).with_selection(3).label(), "3 selected");
+        assert_eq!(Status::Items(4).with_selection(1), Status::Items(4));
+        assert_eq!(
+            Status::PublicUnavailable.with_selection(3),
+            Status::PublicUnavailable
+        );
     }
 
     #[test]
