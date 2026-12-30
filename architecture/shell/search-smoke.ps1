@@ -60,6 +60,92 @@ function Find-Row($name){
 function List-Value($msg){
     return [SearchProbe]::Read($list,$msg,[intptr]::Zero,[intptr]::Zero).ToInt32()
 }
+# Simulate lifecycle messages on the two fixture controls only. The native
+# edits still receive every message. Leave installed keyboards unchanged.
+function Ime-Message($control,$message,$command=0,$mask=0){
+    $null=[SearchProbe]::Read($control,$message,[intptr]$command,[intptr]$mask)
+}
+function Wait-EditQueue($control){
+    # EM_SETSEL as a FIFO fence after posted keys and EN_CHANGE work.
+    $null=[SearchProbe]::Read($control,0xb1,[intptr]::Zero,[intptr]::Zero)
+    if(![SearchProbe]::PostMessage($control,0xb1,[intptr]::Zero,[intptr]1)){throw 'Edit fence failed'}
+    Wait-State 'edit queue' {
+        [SearchProbe]::Read($control,0xb0,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq 65536
+    }
+}
+function Test-Conversion {
+    Type-Query 'Select Beta'
+    Wait-State 'IME launch sentinel' { (List-Value 0x18b) -eq 1 -and (Find-Row 'Select Beta') -eq 0 }
+    Ime-Message $edit 0x282 5 1
+    Key $edit 13
+    Wait-EditQueue $edit
+    Ime-Message $edit 0x282 4 1
+    Type-Query 'Select'
+    Wait-State 'IME baseline' { (List-Value 0x18b) -eq 2 -and (List-Value 0x188) -eq 0 }
+    foreach($round in 0..20){
+        $outcome='failed'
+        $timer=[Diagnostics.Stopwatch]::new()
+        try {
+            $target=if($round%2){'Select'}else{$jp}
+            $expected=if($round%2){2}else{1}
+            $old=3-$expected
+            Ime-Message $edit 0x10d
+            Ime-Message $edit 0x282 5 3
+            Type-Query 'transient-input'
+            Key $edit 40
+            Wait-EditQueue $edit
+            if((List-Value 0x18b) -ne $old -or (List-Value 0x188) -ne 0){throw 'IME draft leaked to search'}
+            Ime-Message $edit 0x282 4 1
+            Ime-Message $edit 0x10e
+            Type-Query $target
+            Wait-EditQueue $edit
+            if((List-Value 0x18b) -ne $old){throw 'IME remaining candidate lost protection'}
+            $timer.Start()
+            Ime-Message $edit 0x282 4 2
+            Wait-State 'IME final result' { (List-Value 0x18b) -eq $expected }
+            $timer.Stop()
+            $first=if($round%2){'Select Alpha'}else{$jp}
+            if((Find-Row $first) -ne 0 -or (List-Value 0x188) -ne 0){throw 'IME result identity'}
+            $outcome='ok'
+        } finally {
+            $timer.Stop()
+            $updates.Add([pscustomobject]@{trial=$round;metric='ime-close';ms=$timer.Elapsed.TotalMilliseconds;status=$outcome})
+        }
+    }
+    # A cancelled edit restores the previous text and preserves selection.
+    Type-Query 'Select'
+    Wait-State 'IME cancel baseline' { (List-Value 0x18b) -eq 2 }
+    Key $edit 40
+    Wait-State 'IME restored arrows' { (List-Value 0x188) -eq 1 }
+    Ime-Message $edit 0x282 5 1
+    Type-Query $jp
+    Wait-EditQueue $edit
+    Type-Query 'Select'
+    Ime-Message $edit 0x282 4 1
+    Wait-EditQueue $edit
+    if((List-Value 0x188) -ne 1 -or (Find-Row 'Select Beta') -ne 1){throw 'IME cancellation lost selection'}
+    if(Test-Path -LiteralPath $marker){throw 'IME candidate confirmation launched shortcut'}
+    $samples=@($updates|Where-Object {$_.metric -eq 'ime-close' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($samples.Count -ne 20){throw 'Incomplete IME trials'}
+    Write-Host "IME simulated search n=20 median_ms=$(($samples[9]+$samples[10])/2) p95_ms=$($samples[18])"
+}
+function Test-AddressConversion {
+    $folder=Join-Path $root $jp
+    $null=[IO.Directory]::CreateDirectory($folder)
+    $address=[SearchProbe]::GetDlgItem($frame,12)
+    Key $list 9
+    Wait-EditQueue $address
+    if([SearchProbe]::SendMessage($address,12,[intptr]::Zero,$folder) -eq [intptr]::Zero){throw 'IME address delivery'}
+    Ime-Message $address 0x282 5 1
+    Key $address 13
+    Wait-EditQueue $address
+    $app.Refresh()
+    if($app.MainWindowTitle -ne "Lacksan | $root"){throw 'IME candidate navigated early'}
+    Ime-Message $address 0x282 4 1
+    Key $address 13
+    Wait-State 'IME address commit' { $app.Refresh(); $app.MainWindowTitle -eq "Lacksan | $folder" }
+    Write-Host 'IME PASS simulated candidate Enter, cancellation, selection, Japanese search and address commit'
+}
 function Test-LiveStatus {
     # An out-of-context listener for the disposable process only. Keep the
     # hook out of all original query and file watcher measurement loops.
@@ -201,6 +287,8 @@ public class Target {
     if ((List-Value 0x188) -ne -1){throw 'Removed selection changed launch target'}
     [IO.File]::Delete($second)
     Wait-State 'rename cleanup' { (List-Value 0x18b) -eq 0 }
+    $phase='ime'
+    Test-Conversion
     $phase='selection'
     Type-Query 'select'
     Wait-State 'two results' { (List-Value 0x18b) -eq 2 -and (Find-Row 'Select Beta') -eq 1 }
@@ -221,6 +309,8 @@ public class Target {
     Wait-State 'clear after live region' { (List-Value 0x18b) -eq 515 }
     Key $edit 27
     Wait-State 'return to folder' { $app.Refresh(); $app.MainWindowTitle -eq "Lacksan | $root" }
+    $phase='ime-address'
+    Test-AddressConversion
     $phase='hidden'
     foreach($i in 1..32){[IO.File]::Copy($src,(Join-Path $nested ("Bulk $i.lnk")))}
     Key ([SearchProbe]::GetDlgItem($frame,2)) 13

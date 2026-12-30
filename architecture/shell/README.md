@@ -124,9 +124,17 @@ task-comparison.csv measures 20 matching title changes from assignment to list-b
 
 Click Programs or press Ctrl+F in the shell. Type the start of a shortcut name, then use Up or Down and Enter to launch the highlighted entry. Tab moves between the search box and results. Escape clears a query and a second Escape returns to the folder. Refresh rebuilds the index and reapplies the current query. The index lives in memory until exit. A missing link is rejected at launch.
 
-The first request reads the two conventional Programs folders. A sorted array of lowercase stems supports binary prefix bounds without a disk scan per key. Equal names display their folders. Matching uses Unicode lowercase without locale-specific collation, accent folding or transliteration. Packaged apps without shortcuts are outside this catalog. Live IME composition still needs interactive testing.
+The first request reads the two conventional Programs folders. A sorted array of lowercase stems supports binary prefix bounds without a disk scan per key. Equal names display their folders. Matching uses Unicode lowercase without locale-specific collation, accent folding or transliteration. Packaged apps without shortcuts are outside this catalog. The native input method handles conversion in the search field.
 
 Windows CI uses a child process with temporary menu roots. It checks native controls, Unicode, removal, keyboard selection and launching a local marker program through a real shortcut. search.csv records a warm-up and 20 full-query changes on 516 fixture entries from WM_SETTEXT to an observable single matching list item. This includes automation overhead. Treat it separately from synthetic launcher.rs timings, the Shell API, embedded Explorer views and full Explorer tests.
+
+### Input method conversion
+
+During conversion, each native edit keeps its own composition flag and candidate-list mask. The preview passes key messages to Windows before processing shell shortcuts. Programs keeps filtering against the last committed query while the text changes. Closing the final candidate list and ending composition causes a fresh read of the edit, including after cancellation. Enter during candidate selection leaves shortcuts and address navigation alone. Use Enter again after conversion to activate the selected result or visit a folder.
+
+Focus loss, input language changes and context deactivation clear stale flags. If attaching a control subclass fails, the existing IMM composition string check remains available. Closing the preview removes the hooks with the controls. No keyboard settings or candidate text are stored.
+
+Windows CI sends simulated lifecycle messages to the release preview's native controls in a disposable fixture. It checks overlapping lists, draft suppression, cancellation, shortcut activation safety and a Japanese directory name. The `ime-close` rows in `index-updates.csv` measure the final candidate-close message through observation of the new result count, including polling. Trial zero warms up, then 20 trials alternate Japanese and Latin input. Row identity and selection checks follow timing. This measures shell handling only. Actual Microsoft Japanese IME candidate selection and physical keystrokes require interactive verification.
 
 ### Automatic shortcut updates
 

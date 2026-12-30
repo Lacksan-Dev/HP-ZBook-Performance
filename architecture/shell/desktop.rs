@@ -8,6 +8,7 @@ mod folder_load;
 mod folder_watch;
 mod geometry;
 mod icon_grid;
+mod ime;
 mod keyboard;
 mod live_status;
 use live_status::Status;
@@ -354,6 +355,7 @@ fn run_frame(
         let address = create("EDIT", "", 0x40810080, 100, 58, 732, 30, frame, 12);
         assert!(label != 0 && address != 0);
         address::init(address);
+        ime::attach(frame, edit, address);
         // SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX. Optional, never a Tab stop.
         let status_label = create("STATIC", "", 0x50000282, 0, 0, 1, 1, frame, 36);
         let mut region = live_status::Region::default();
@@ -489,7 +491,9 @@ fn run_frame(
             if let Some(result) = outcome {
                 let typed = submitted.take();
                 // A draft edited after Enter takes priority over the old destination.
-                let changed = typed.as_ref().is_some_and(|s| address::read(address) != *s);
+                let changed = typed.as_ref().is_some_and(|s| {
+                    ime::owns_key(address, edit, address) || address::read(address) != *s
+                });
                 match result {
                     Ok(Some((next, entries))) if !changed => {
                         history = next;
@@ -832,6 +836,13 @@ fn run_frame(
                 }
                 continue;
             }
+            // Give both edits first refusal, before global shortcuts, query
+            // synchronization, history navigation or task activation.
+            if matches!(event, 0x100 | 0x104) && ime::owns_key(h, edit, address) {
+                TranslateMessage(msg.as_ptr());
+                DispatchMessageW(msg.as_ptr());
+                continue;
+            }
             if event == 0x100
                 && keyboard::native::navigate(frame, h, list, msg[2], msg[3] & (1 << 30) != 0)
             {
@@ -881,11 +892,6 @@ fn run_frame(
                     history.remember(paths.get(view.selected(list)));
                 }
                 let alt = event == 0x104 && msg[3] & (1 << 29) != 0;
-                if h == address && (event == 0x100 || alt) && search_ui::composing(address) {
-                    TranslateMessage(msg.as_ptr());
-                    DispatchMessageW(msg.as_ptr());
-                    continue;
-                }
                 if loading && event == 0x100 && (msg[2] == 27 || (h == address && msg[2] == 9)) {
                     if let Some(worker) = &mut loader {
                         worker.cancel();
@@ -976,7 +982,10 @@ fn run_frame(
                 }
                 continue;
             }
-            if searching && (event == search_ui::CHANGED || event == 0x100 || event == 0x203) {
+            if searching
+                && !ime::pending_search()
+                && (event == search_ui::CHANGED || event == 0x100 || event == 0x203)
+            {
                 // Check synchronously before activation even if EN_CHANGE is still queued.
                 let current = search_ui::query(edit);
                 if query != current {
@@ -1020,11 +1029,6 @@ fn run_frame(
                 }
             }
             if searching && event == 0x100 && (h == edit || h == list) {
-                if h == edit && search_ui::composing(edit) {
-                    TranslateMessage(msg.as_ptr());
-                    DispatchMessageW(msg.as_ptr());
-                    continue;
-                }
                 match msg[2] {
                     27 => {
                         if query.is_empty() {
