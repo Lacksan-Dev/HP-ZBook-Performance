@@ -116,7 +116,15 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>, prefs: 
                 .name("shell-preview".into())
                 .spawn_scoped(scope, move || {
                     let history = resume::restore(start, pending);
-                    run_frame(home, history, Some(area), Some(ready), Some(session), prefs)
+                    run_frame(
+                        home,
+                        history,
+                        Some(area),
+                        Some(ready),
+                        Some(session),
+                        prefs,
+                        None,
+                    )
                 })
                 .ok()?;
             // Stagger common-control and icon initialization with a bounded wait.

@@ -33,6 +33,8 @@ mod settings;
 mod task_events;
 mod tasks;
 mod topology;
+mod transfer;
+use transfer::native::Shelf;
 mod virtual_list;
 use std::rc::Rc;
 use tasks::{Task, SLOTS};
@@ -174,7 +176,7 @@ fn activate(t: &Task) {
 // Separate CI build only. Simulate a synchronous read which cannot return until
 // the test releases it. No user input hooks, disk markers or process settings.
 #[cfg(load_probe)]
-fn gate(frame: H, path: &Path) {
+fn gate(frame: H, path: &Path, copying: bool) {
     #[link(name = "user32")]
     extern "system" {
         fn SetPropW(h: H, key: *const u16, value: H) -> i32;
@@ -184,6 +186,7 @@ fn gate(frame: H, path: &Path) {
         Some("SlowEscape") => 1,
         Some("SlowReplace") => 2,
         Some("SlowStartup") => 3,
+        Some("HeldCopy") if copying => 5,
         _ => return,
     };
     let flag = wide("Lacksan.Probe.State");
@@ -234,7 +237,15 @@ fn main() {
     if per_monitor {
         args.next();
     }
+    // Writing is opt-in, single-frame and requires an explicit fixture.
+    let copying = !per_monitor && args.peek().is_some_and(|s| s == "--copy-lab");
+    if copying {
+        args.next();
+    }
     let path = args.next().map(PathBuf::from);
+    if copying && (path.as_ref().is_none_or(|p| !p.is_absolute()) || args.peek().is_some()) {
+        return;
+    }
     let start = if per_monitor && path.is_none() {
         folder_items::DESKTOP
             .get_or_init(|| icon_grid::roots(&home))
@@ -262,7 +273,15 @@ fn main() {
             return;
         }
     }
-    run_frame(&home, History::new(start), None, None, None, &prefs);
+    let shelf = if copying {
+        let Some(shelf) = Shelf::new(&start) else {
+            return;
+        };
+        Some(shelf)
+    } else {
+        None
+    };
+    run_frame(&home, History::new(start), None, None, None, &prefs, shelf);
 }
 
 fn run_frame(
@@ -272,6 +291,7 @@ fn run_frame(
     mut ready: Option<std::sync::mpsc::Sender<()>>,
     session: Option<topology::Session>,
     prefs: &settings::Settings,
+    mut shelf: Option<Shelf>,
 ) {
     unsafe {
         let scoped = area.is_some();
@@ -412,7 +432,7 @@ fn run_frame(
         let mut loader = folder_load::Loader::start(notify);
         #[cfg(load_probe)]
         let mut loader = folder_load::Loader::with_reader(notify, move |path, cancel| {
-            gate(frame, path);
+            gate(frame, path, false);
             folder_load::scan(path, cancel)
         });
         let mut submitted: Option<String> = None;
@@ -842,6 +862,11 @@ fn run_frame(
                 )
                 .with_selection(view.count(list)),
             };
+            let transfer = shelf.as_mut().and_then(|s| s.poll(frame));
+            let status = match (status, transfer) {
+                (Status::Items(_) | Status::Selected(_), Some(stage)) => Status::Transfer(stage),
+                _ => status,
+            };
             region.update(frame, status_label, status);
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
                 break;
@@ -856,6 +881,11 @@ fn run_frame(
                     control.changed();
                 }
                 continue;
+            }
+            if matches!(event, 0x100 | 0x104 | 0x201 | 0x203) {
+                if let Some(s) = &mut shelf {
+                    s.dismiss();
+                }
             }
             // Give both edits first refusal, before global shortcuts, query
             // synchronization, history navigation or task activation.
@@ -909,6 +939,39 @@ fn run_frame(
                 continue;
             }
             if mode == 1 {
+                if h == list && !loading && !awaiting_first && !unavailable {
+                    if let Some(s) = &mut shelf {
+                        if event == 0x100 && msg[2] == 27 && s.cancel() {
+                            continue;
+                        }
+                        let ctrl = event == 0x100
+                            && GetKeyState(0x11) < 0
+                            && GetKeyState(0x12) >= 0
+                            && GetKeyState(0x10) >= 0;
+                        let command = match (event, msg[2]) {
+                            (0x100, 0x43) if ctrl => Some(true),
+                            (0x100, 0x56) if ctrl => Some(false),
+                            // CI posts WM_COPY and WM_PASTE without injecting keyboard input.
+                            #[cfg(load_probe)]
+                            (0x301, _) => Some(true),
+                            #[cfg(load_probe)]
+                            (0x302, _) => Some(false),
+                            _ => None,
+                        };
+                        if let Some(copy) = command {
+                            if msg[3] & (1 << 30) == 0 {
+                                if copy {
+                                    s.stage(&paths, view.count(list), || {
+                                        view.indices(list, paths.len())
+                                    });
+                                } else if !destination_failed {
+                                    s.paste(frame, history.current());
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if h == list && event == 0x100 && !loading && !awaiting_first {
                     if msg[2] == 0x41 && GetKeyState(0x11) < 0 && GetKeyState(0x12) >= 0 {
                         view.mark_all(list, true);

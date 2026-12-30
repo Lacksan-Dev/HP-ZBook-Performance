@@ -20,6 +20,14 @@ The preview remembers full paths per visit and restores surviving items after re
 
 The hosted Windows navigation test records `RangeStatus` in `navigation.csv`. It sends a native range selection for 32 of 128 rows and polls the label, with one warmup and 20 measured trials. This Rust-only measurement includes message delivery and polling. Physical keyboard input, screen painting and assistive technology speech are outside the timing interval.
 
+## Experimental file copy
+
+Use `desktop.exe --copy-lab "C:\Lab\Disposable"` only with a dedicated, existing test folder on a fixed local drive. Ordinary launches and per-monitor sessions leave file copying disabled. In the file list select up to 4,096 ordinary files, press Ctrl+C, visit a folder inside the same tree, then press Ctrl+V. The private selection holds paths in that frame only and leaves the Windows clipboard alone. Files are read at paste time. Press Escape in the file list to stop the active batch. Completed copies remain. The next key or click dismisses the result. Delete the disposable fixture after closing the preview to discard the experiment.
+
+The background worker skips existing names, uses CopyFileExW with exclusive creation and checks for cancellation between files and inside the progress callback. It rejects folders as sources, reparse points under the root and paths outside the fixture. The live label counts processed files. A mixed outcome prioritizes failed files over skipped files. Use trusted test data with stable directories. Path validation and the copy call are separate, so this check cannot contain a hostile concurrent directory swap. The destination may be visible while bytes are in flight.
+
+The hosted navigation probe posts copy and paste commands to the file list in a test build. It holds a worker before any write for cancellation, checks conflicts and retries, then compares a prepared paste with Shell.Application CopyHere. Both sides copy the same eight 4 KiB files to fresh directories watched by the preview. `CopyBytes` rows in `navigation.csv` include a warm-up and ten alternating pairs. Time covers dispatch through observation of all eight readable files with exact byte parity, including polling and verification. Target setup, source selection and the later list and status checks fall outside the timing. This compares command paths. Both use Windows file services. Physical keystrokes, disk durability and standalone Explorer UI require separate evidence.
+
 ## Accessible view status
 
 The label above the active list shows the folder item count, Programs result count or number of windows in the global switcher. Loading, unavailable folders, failed navigation and incomplete Public Desktop access have distinct labels. Counts come from the same snapshots as the lists. Every preview owns its own label and timer. Closing the preview discards both.

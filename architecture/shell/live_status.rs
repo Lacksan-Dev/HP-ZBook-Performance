@@ -12,6 +12,7 @@ pub enum Status {
     PublicUnavailable,
     Items(usize),
     Selected(usize),
+    Transfer(crate::transfer::Stage),
     Results(usize),
     Windows(usize),
 }
@@ -51,6 +52,7 @@ impl Status {
             Self::Unavailable => "Folder unavailable".into(),
             Self::DestinationFailed => "Destination unavailable".into(),
             Self::PublicUnavailable => "Public folder unavailable".into(),
+            Self::Transfer(stage) => stage.label(),
             Self::Selected(n) => format!("{n} selected"),
             Self::Items(1) => "1 item".into(),
             Self::Items(n) => format!("{n} items"),
