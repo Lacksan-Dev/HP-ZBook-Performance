@@ -70,7 +70,7 @@ fn staging(dest: &Path, target: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn publish(staged: &Path, target: &Path) -> io::Result<()> {
+pub(super) fn publish(staged: &Path, target: &Path) -> io::Result<()> {
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileW(existing: *const u16, new: *const u16) -> i32;
@@ -87,7 +87,7 @@ fn publish(staged: &Path, target: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn publish(staged: &Path, target: &Path) -> io::Result<()> {
+pub(super) fn publish(staged: &Path, target: &Path) -> io::Result<()> {
     // Portable fixture only. The Windows build uses the exclusive move above.
     if fs::symlink_metadata(target).is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
@@ -115,6 +115,7 @@ pub(super) fn copy_folder(
     remaining: &mut usize,
     progress: &Progress,
     copy: &mut impl FnMut(&Path, &Path, &AtomicBool) -> io::Result<()>,
+    finish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let dest = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
     if dest.starts_with(source) {
@@ -138,7 +139,7 @@ pub(super) fn copy_folder(
             progress.children.store(completed, Ordering::Relaxed);
         }
         checkpoint(progress)?;
-        publish(&staged, target)
+        finish(&staged)
     })();
     progress.children.store(0, Ordering::Relaxed);
     if result.is_err() {

@@ -6,6 +6,9 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+#[path = "transfer_conflict.rs"]
+mod conflict;
+use conflict::{Choice, Conflicts};
 #[path = "transfer_tree.rs"]
 mod tree;
 
@@ -54,6 +57,8 @@ struct Progress {
     stop: AtomicBool,
     processed: AtomicUsize,
     children: AtomicUsize,
+    #[cfg(windows)]
+    waiting: AtomicBool,
 }
 
 fn ordinary(meta: &fs::Metadata) -> bool {
@@ -104,18 +109,31 @@ fn checked(root: &Path, path: &Path, directory: bool) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+#[cfg(test)]
 fn batch(
     root: &Path,
     files: &[PathBuf],
     dest: &Path,
     progress: &Progress,
+    copy: impl FnMut(&Path, &Path, &AtomicBool) -> io::Result<()>,
+) -> io::Result<Report> {
+    paste(root, files, dest, progress, copy, || Choice::Skip)
+}
+
+fn paste(
+    root: &Path,
+    files: &[PathBuf],
+    dest: &Path,
+    progress: &Progress,
     mut copy: impl FnMut(&Path, &Path, &AtomicBool) -> io::Result<()>,
+    ask: impl FnMut() -> Choice,
 ) -> io::Result<Report> {
     let dest = checked(root, dest, true)?;
     let mut remaining = LIMIT
         .checked_sub(files.len())
         .ok_or(io::ErrorKind::InvalidInput)?;
     let mut report = Report::default();
+    let mut conflicts = Conflicts::new(files, ask);
     for (i, file) in files.iter().enumerate() {
         if progress.stop.load(Ordering::Relaxed) {
             report.cancelled = true;
@@ -124,17 +142,27 @@ fn batch(
         let result = inspect(root, file).and_then(|(source, directory)| {
             let name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
             let target = dest.join(name);
-            // Skip even dangling links. The copy primitive independently
-            // enforces exclusive creation if a name appears after this check.
-            match fs::symlink_metadata(&target) {
-                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
-            }
             if directory {
-                tree::copy_folder(&source, &target, &mut remaining, progress, &mut copy)
+                if dest.starts_with(&source) {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                conflicts.before_folder(&target, progress)?;
+                tree::copy_folder(
+                    &source,
+                    &target,
+                    &mut remaining,
+                    progress,
+                    &mut copy,
+                    |staged| {
+                        conflicts.place(&target, true, progress, |candidate| {
+                            tree::publish(staged, candidate)
+                        })
+                    },
+                )
             } else {
-                copy(&source, &target, &progress.stop)
+                conflicts.place(&target, false, progress, |candidate| {
+                    copy(&source, candidate, &progress.stop)
+                })
             }
         });
         match result {
@@ -178,6 +206,7 @@ pub mod native {
     #[link(name = "user32")]
     extern "system" {
         fn KillTimer(hwnd: H, id: usize) -> i32;
+        fn MessageBoxW(owner: H, text: *const u16, caption: *const u16, flags: u32) -> i32;
     }
 
     extern "system" fn progress(
@@ -217,13 +246,40 @@ pub mod native {
         Err(e)
     }
 
+    fn decision(frame: H) -> Choice {
+        let text = wide(concat!(
+            "A name already exists in the destination. Keep both copies?\n\n",
+            "Choose Yes to number new copies, including folders.\n",
+            "Choose No to skip existing names.\n",
+            "Choose Cancel to stop the remaining paste.\n\n",
+            "This choice applies to every conflict in this paste."
+        ));
+        // MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 (Skip).
+        let answer = unsafe {
+            MessageBoxW(
+                frame,
+                text.as_ptr(),
+                wide("Lacksan | Copy conflict").as_ptr(),
+                0x123,
+            )
+        };
+        match answer {
+            6 => Choice::KeepBoth,
+            7 => Choice::Skip,
+            _ => Choice::Cancel,
+        }
+    }
+
     struct Job {
+        reply: std::sync::mpsc::Sender<Choice>,
         progress: Arc<Progress>,
         worker: JoinHandle<io::Result<Report>>,
     }
     impl Job {
         fn stop(&self) {
             self.progress.stop.store(true, Ordering::Relaxed);
+            // Wake even a worker waiting for a dialog during frame teardown.
+            let _ = self.reply.send(Choice::Cancel);
         }
     }
 
@@ -336,6 +392,7 @@ pub mod native {
             if unsafe { SetTimer(frame, TIMER, 50, 0) } == 0 {
                 return;
             }
+            let (reply, answers) = std::sync::mpsc::channel();
             let worker = std::thread::Builder::new().spawn(move || {
                 #[cfg(load_probe)]
                 crate::gate(frame, &dest, true);
@@ -349,10 +406,23 @@ pub mod native {
                 };
                 #[cfg(not(load_probe))]
                 let probe_copy = copy_new;
-                batch(&root, &files, &dest, &shared, probe_copy)
+                paste(&root, &files, &dest, &shared, probe_copy, || {
+                    shared.waiting.store(true, Ordering::Release);
+                    // Wake the frame immediately, with its timer as fallback.
+                    unsafe {
+                        crate::PostMessageW(frame, 0, 0, 0);
+                    }
+                    answers.recv().unwrap_or(Choice::Cancel)
+                })
             });
             match worker {
-                Ok(worker) => self.job = Some(Job { progress, worker }),
+                Ok(worker) => {
+                    self.job = Some(Job {
+                        progress,
+                        worker,
+                        reply,
+                    })
+                }
                 Err(_) => unsafe {
                     KillTimer(frame, TIMER);
                 },
@@ -361,6 +431,16 @@ pub mod native {
 
         pub fn poll(&mut self, frame: H) -> Option<Stage> {
             if let Some(job) = &self.job {
+                if job.progress.waiting.swap(false, Ordering::Acquire)
+                    && !job.progress.stop.load(Ordering::Relaxed)
+                {
+                    let choice = decision(frame);
+                    let _ = job.reply.send(choice);
+                    // The modal loop may have consumed the watcher's wake-up.
+                    unsafe {
+                        crate::PostMessageW(frame, crate::folder_watch::READY, 0, 0);
+                    }
+                }
                 if !job.worker.is_finished() {
                     let children = job.progress.children.load(Ordering::Relaxed);
                     return Some(if job.progress.stop.load(Ordering::Relaxed) {
@@ -678,6 +758,7 @@ mod tests {
             &mut remaining,
             &Progress::default(),
             &mut copy_new,
+            |_| panic!("over-budget tree published"),
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -711,5 +792,158 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(!dest.exists());
         assert_eq!(src.metadata().unwrap().len(), 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn number_files_without_taking_other_selected_names() {
+        let f = Fixture::new();
+        let dest = f.0.join("out");
+        let paths = ["東京.tar.gz", "東京.tar (2).gz", ".env", "plain"].map(|n| f.0.join(n));
+        for (i, p) in paths.iter().enumerate() {
+            fs::write(p, [i as u8]).unwrap();
+        }
+        for name in ["東京.tar.gz", ".env", "plain"] {
+            fs::write(dest.join(name), b"old").unwrap();
+        }
+        let mut asks = 0;
+        let result = paste(&f.0, &paths, &dest, &Progress::default(), copy_new, || {
+            asks += 1;
+            Choice::KeepBoth
+        })
+        .unwrap();
+        assert_eq!(asks, 1);
+        assert_eq!(
+            result,
+            Report {
+                copied: 4,
+                ..Report::default()
+            }
+        );
+        for (i, name) in [
+            "東京.tar (3).gz",
+            "東京.tar (2).gz",
+            ".env (2)",
+            "plain (2)",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(fs::read(dest.join(name)).unwrap(), [i as u8]);
+        }
+        assert_eq!(fs::read(dest.join("東京.tar.gz")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn cancel_at_first_conflict_retains_completed_and_stops_the_batch() {
+        let f = Fixture::new();
+        let dest = f.0.join("out");
+        let paths = ["first", "existing", "last"].map(|n| f.0.join(n));
+        for p in &paths {
+            fs::write(p, b"new").unwrap();
+        }
+        fs::write(dest.join("existing"), b"old").unwrap();
+        let r = paste(&f.0, &paths, &dest, &Progress::default(), copy_new, || {
+            Choice::Cancel
+        })
+        .unwrap();
+        assert_eq!(
+            r,
+            Report {
+                copied: 1,
+                cancelled: true,
+                ..Report::default()
+            }
+        );
+        assert_eq!(fs::read(dest.join("existing")).unwrap(), b"old");
+        assert_eq!(fs::read(dest.join("first")).unwrap(), b"new");
+        assert!(!dest.join("last").exists());
+    }
+
+    #[test]
+    fn race_retries_exclusive_create_without_overwriting_either_winner() {
+        let f = Fixture::new();
+        let dest = f.0.join("out");
+        let from = f.0.join("test.txt");
+        fs::write(&from, b"source").unwrap();
+        let mut attempts = 0;
+        let r = paste(
+            &f.0,
+            &[from],
+            &dest,
+            &Progress::default(),
+            |src, to, stop| {
+                attempts += 1;
+                if attempts < 3 {
+                    fs::write(to, [attempts])?;
+                }
+                copy_new(src, to, stop)
+            },
+            || Choice::KeepBoth,
+        )
+        .unwrap();
+        assert_eq!(r.copied, 1);
+        assert_eq!(fs::read(dest.join("test.txt")).unwrap(), [1]);
+        assert_eq!(fs::read(dest.join("test (2).txt")).unwrap(), [2]);
+        assert_eq!(fs::read(dest.join("test (3).txt")).unwrap(), b"source");
+    }
+
+    #[test]
+    fn late_folder_conflict_reuses_staged_tree_and_preserves_dotted_name() {
+        let f = Fixture::new();
+        let dest = f.0.join("out");
+        let src = f.0.join("data.v1");
+        fs::rename(folder(&f), &src).unwrap();
+        let mut writes = 0;
+        let r = paste(
+            &f.0,
+            &[src],
+            &dest,
+            &Progress::default(),
+            |from, to, stop| {
+                writes += 1;
+                copy_new(from, to, stop)?;
+                fs::create_dir(dest.join("data.v1"))
+            },
+            || Choice::KeepBoth,
+        )
+        .unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(r.copied, 1);
+        assert_eq!(dest.join("data.v1").read_dir().unwrap().count(), 0);
+        assert_eq!(
+            fs::read(dest.join("data.v1 (2)/child/東京.bin")).unwrap(),
+            b"payload"
+        );
+        assert!(dest.join("data.v1 (2)/child/empty").is_dir());
+        assert_eq!(dest.read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn skip_is_per_paste_and_keeps_copying_nonconflicting_items() {
+        let f = Fixture::new();
+        let dest = f.0.join("out");
+        let paths = ["a", "b", "c"].map(|n| f.0.join(n));
+        for p in &paths {
+            fs::write(p, b"new").unwrap();
+        }
+        for name in ["a", "b"] {
+            fs::write(dest.join(name), b"old").unwrap();
+        }
+        let mut asks = 0;
+        let r = paste(&f.0, &paths, &dest, &Progress::default(), copy_new, || {
+            asks += 1;
+            Choice::Skip
+        })
+        .unwrap();
+        assert_eq!(asks, 1);
+        assert_eq!((r.copied, r.skipped), (1, 2));
+        let r = paste(&f.0, &paths, &dest, &Progress::default(), copy_new, || {
+            asks += 1;
+            Choice::KeepBoth
+        })
+        .unwrap();
+        assert_eq!(asks, 2);
+        assert_eq!(r.copied, 3);
+        assert_eq!(fs::read(dest.join("a")).unwrap(), b"old");
     }
 }

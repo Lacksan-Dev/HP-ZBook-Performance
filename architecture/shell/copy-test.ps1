@@ -15,6 +15,52 @@ foreach($i in 1..8){
     [IO.File]::WriteAllBytes((Join-Path $source $name),$data)
     $expected[$name]=[Convert]::ToBase64String($data)
 }
+# Only the owned dialog of this disposable preview qualifies. No global input.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CopyDialog {
+ [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window,uint command);
+}
+'@
+function Answer-Conflict([int]$choice){
+    $limit=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        $box=[CopyDialog]::GetWindow($frames.Rust,6)
+        if($box -ne [intptr]::Zero -and $box -ne $frames.Rust -and
+           [CopyDialog]::GetWindow($box,4) -eq $frames.Rust -and [Nav]::IsWindowVisible($box)){
+            $caption=[Text.StringBuilder]::new(96)
+            $null=[Nav]::GetWindowText($box,$caption,96)
+            $button=[Nav]::GetDlgItem($box,$choice)
+            if($caption.ToString() -ceq 'Lacksan | Copy conflict' -and [Nav]::IsWindowEnabled($button)){
+                if(![Nav]::PostMessage($box,0x111,[intptr]$choice,$button)){throw 'Conflict response failed'}
+                return
+            }
+        }
+        [Threading.Thread]::Sleep(1)
+    }while($limit.ElapsedMilliseconds -lt 5000)
+    throw 'Owned conflict dialog unavailable'
+}
+function Test-Keep($dir){
+    $files=[IO.Directory]::GetFiles($dir)
+    if($files.Length -ne 16){return $false}
+    $seen=@{}
+    foreach($path in $files){
+        $name=[IO.Path]::GetFileName($path)
+        try{
+            if($expected.ContainsKey($name)){
+                if([IO.File]::ReadAllText($path) -cne "keep-$name"){throw 'Original changed'}
+                continue
+            }
+            $bytes=[IO.File]::ReadAllBytes($path)
+        }catch [IO.IOException]{return $false}
+        if($bytes.Length -ne 4096){return $false}
+        $key="item$($bytes[0]).bin"
+        if($seen.ContainsKey($key) -or [Convert]::ToBase64String($bytes) -cne $expected[$key]){return $false}
+        $seen[$key]=$true
+    }
+    return $seen.Count -eq 8
+}
 function Send-Transfer([int]$message){
     if(![Nav]::PostMessage($lists.Rust,$message,[intptr]::Zero,[intptr]::Zero)){throw 'Transfer delivery failed'}
 }
@@ -84,15 +130,25 @@ function Measure-Copy($kind,$prepared,$count){
             $dest=Join-Path $fixture "$kind-$side-$trial"
             $null=[IO.Directory]::CreateDirectory($dest)
             # Keep a live preview watching the destination on both sides.
-            Visit-Transfer $dest 0
+            $keepBoth=$kind -eq 'CopyKeep'
+            if($keepBoth){
+                foreach($name in $expected.Keys){[IO.File]::WriteAllText((Join-Path $dest $name),"keep-$name")}
+                Visit-Transfer $dest 8
+            }else{Visit-Transfer $dest 0}
             $folder=$shell.NameSpace($dest)
             $status='failed'
             $timer=[Diagnostics.Stopwatch]::StartNew()
             try{
-                if($side -eq 'Rust'){Send-Transfer 0x302}
-                else{$folder.CopyHere($items,0x414)}
+                if($side -eq 'Rust'){
+                    Send-Transfer 0x302
+                    if($keepBoth){Answer-Conflict 6}
+                }elseif($keepBoth){
+                    $folder.CopyHere($items,0x41c) # FOF_RENAMEONCOLLISION plus existing flags
+                }else{$folder.CopyHere($items,0x414)}
                 while($true){
-                    if($kind -eq 'CopyTree'){
+                    if($keepBoth){
+                        if(Test-Keep $dest){break}
+                    }elseif($kind -eq 'CopyTree'){
                         if(Test-Tree $dest){break}
                     }elseif(Test-Bytes $dest){break}
                     if($timer.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Copy parity timeout $side"}
@@ -100,7 +156,8 @@ function Measure-Copy($kind,$prepared,$count){
                 }
                 $timer.Stop()
                 if($side -eq 'Rust'){Wait-Status "$count copied"}
-                Await-View Rust $dest $count
+                if($keepBoth){Await-View Rust $dest 16}
+                else{Await-View Rust $dest $count}
                 $status='ok'
             }finally{
                 $Rows.Add([pscustomobject]@{operation=$kind;variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
@@ -145,14 +202,33 @@ try{
     [IO.File]::WriteAllText($keep,'retain')
     Visit-Transfer $conflict 1
     Send-Transfer 0x302
+    Answer-Conflict 7
     Wait-Status '7 copied, 1 skipped'
     Await-View Rust $conflict 8
     if([IO.File]::ReadAllText($keep) -cne 'retain'){throw 'Conflict changed target'}
     Send-Transfer 0x302
+    Answer-Conflict 7
     Wait-Status '0 copied, 8 skipped'
     Write-Host 'COPY PASS cancel before write, retain conflict, refresh listing and retry'
 
+    Send-Transfer 0x302
+    Answer-Conflict 2
+    Wait-Status 'Stopped, 0 copied'
+    if([IO.Directory]::GetFiles($conflict).Length -ne 8){throw 'Cancel changed files'}
+    [IO.File]::WriteAllText((Join-Path $conflict 'item1 (2).bin'),'reserved')
+    Await-View Rust $conflict 9
+    Send-Transfer 0x302
+    Answer-Conflict 6
+    Wait-Status '8 copied'
+    Await-View Rust $conflict 17
+    if([IO.File]::ReadAllText($keep) -cne 'retain' -or
+       [IO.File]::ReadAllText((Join-Path $conflict 'item1 (2).bin')) -cne 'reserved' -or
+       [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $conflict 'item1 (3).bin'))) -cne $expected['item1.bin']){
+        throw 'Keep Both numbered incorrectly'
+    }
+    Write-Host 'KEEP PASS native prompt, cancel, skip, apply to batch, numbered sibling'
     Measure-Copy 'CopyBytes' $source 8
+    Measure-Copy 'CopyKeep' $source 8
     Test-PartialTree
 
     $treeInput=Join-Path $fixture 'TreeInput'
@@ -176,7 +252,22 @@ try{
     Measure-Copy 'CopyTree' $treeInput 1
     # Last pair ends with a populated target. Retrying must skip the whole tree.
     Send-Transfer 0x302
+    Answer-Conflict 7
     Wait-Status '0 copied, 1 skipped'
+    $last=Join-Path $fixture 'CopyTree-Rust-10'
+    Send-Transfer 0x302
+    Answer-Conflict 6
+    Wait-Status '1 copied'
+    Await-View Rust $last 2
+    foreach($name in 'Bundle','Bundle (2)'){
+        $dir=Join-Path $last $name
+        if(![IO.Directory]::Exists((Join-Path $dir 'Second\Empty'))){throw 'Missing empty folder'}
+        foreach($file in $treeData.Keys){
+            $path=[IO.Path]::Combine($dir,$file.Substring(7))
+            if([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne $treeData[$file]){throw 'Folder content changed'}
+        }
+    }
+    Write-Host 'KEEP PASS original and numbered folder with nested byte parity'
     if(!(Test-Tree $treeInput)){throw 'Source tree changed'}
     Write-Host 'TREE PASS descendant refusal, nested byte parity, empty folder, conflict skip'
 }finally{Close-Host $app}
