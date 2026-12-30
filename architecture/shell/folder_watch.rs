@@ -109,7 +109,7 @@ fn run(frame: H, shared: Arc<Shared>) {
         let armed = local_watch.is_some() && (public.is_none() || public_watch.is_some());
         #[cfg(load_probe)]
         if path.file_name().is_some_and(|name| name == "SlowStartup") {
-            super::gate(frame, &path);
+            super::gate(frame, &path, false);
         }
         let entries = folder_items::read(&path, || Ok(()));
         let delay = if armed && entries.as_ref().is_ok_and(|rows| !rows.public_unavailable) {
