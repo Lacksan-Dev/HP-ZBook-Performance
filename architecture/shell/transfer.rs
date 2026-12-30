@@ -6,6 +6,9 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+#[path = "transfer_tree.rs"]
+mod tree;
+
 const LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -22,6 +25,7 @@ pub enum Stage {
     SelectFiles,
     TooMany,
     Running(usize, usize),
+    Folder(usize),
     Stopping,
     Done(Report),
     Failed,
@@ -31,9 +35,10 @@ impl Stage {
     pub fn label(self) -> String {
         match self {
             Self::Ready(n) => format!("{n} ready to paste"),
-            Self::SelectFiles => "Select files first".into(),
-            Self::TooMany => format!("Limit: {LIMIT} files"),
+            Self::SelectFiles => "Select items first".into(),
+            Self::TooMany => format!("Limit: {LIMIT} items"),
             Self::Running(i, n) => format!("Copying {i}/{n}"),
+            Self::Folder(n) => format!("Folder, {n} staged"),
             Self::Stopping => "Stopping copy".into(),
             Self::Done(r) if r.cancelled => format!("Stopped, {} copied", r.copied),
             Self::Done(r) if r.failed > 0 => format!("{} copied, {} failed", r.copied, r.failed),
@@ -48,6 +53,7 @@ impl Stage {
 struct Progress {
     stop: AtomicBool,
     processed: AtomicUsize,
+    children: AtomicUsize,
 }
 
 fn ordinary(meta: &fs::Metadata) -> bool {
@@ -63,7 +69,7 @@ fn ordinary(meta: &fs::Metadata) -> bool {
 
 // Validate each component on the worker, including after a folder was renamed.
 // Resolve the root once at startup. Never rebase the shelf on the current visit.
-fn checked(root: &Path, path: &Path, directory: bool) -> io::Result<PathBuf> {
+fn inspect(root: &Path, path: &Path) -> io::Result<(PathBuf, bool)> {
     let reject = || io::Error::from(io::ErrorKind::InvalidInput);
     let relative = path.strip_prefix(root).map_err(|_| reject())?;
     let mut current = root.to_owned();
@@ -80,17 +86,20 @@ fn checked(root: &Path, path: &Path, directory: bool) -> io::Result<PathBuf> {
         }
     }
     let meta = fs::symlink_metadata(&current)?;
-    let expected = if directory {
-        meta.is_dir()
-    } else {
-        meta.is_file()
-    };
-    if !expected || !ordinary(&meta) {
+    if !(meta.is_dir() || meta.is_file()) || !ordinary(&meta) {
         return Err(reject());
     }
     let resolved = current.canonicalize()?;
     if !resolved.starts_with(root) {
         return Err(reject());
+    }
+    Ok((resolved, meta.is_dir()))
+}
+
+fn checked(root: &Path, path: &Path, directory: bool) -> io::Result<PathBuf> {
+    let (resolved, is_dir) = inspect(root, path)?;
+    if is_dir != directory {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(resolved)
 }
@@ -103,13 +112,16 @@ fn batch(
     mut copy: impl FnMut(&Path, &Path, &AtomicBool) -> io::Result<()>,
 ) -> io::Result<Report> {
     let dest = checked(root, dest, true)?;
+    let mut remaining = LIMIT
+        .checked_sub(files.len())
+        .ok_or(io::ErrorKind::InvalidInput)?;
     let mut report = Report::default();
     for (i, file) in files.iter().enumerate() {
         if progress.stop.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;
         }
-        let result = checked(root, file, false).and_then(|source| {
+        let result = inspect(root, file).and_then(|(source, directory)| {
             let name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
             let target = dest.join(name);
             // Skip even dangling links. The copy primitive independently
@@ -119,7 +131,11 @@ fn batch(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e),
             }
-            copy(&source, &target, &progress.stop)
+            if directory {
+                tree::copy_folder(&source, &target, &mut remaining, progress, &mut copy)
+            } else {
+                copy(&source, &target, &progress.stop)
+            }
         });
         match result {
             Ok(()) => report.copied += 1,
@@ -323,7 +339,17 @@ pub mod native {
             let worker = std::thread::Builder::new().spawn(move || {
                 #[cfg(load_probe)]
                 crate::gate(frame, &dest, true);
-                batch(&root, &files, &dest, &shared, copy_new)
+                #[cfg(load_probe)]
+                let probe_copy = |from: &Path, to: &Path, stop: &AtomicBool| {
+                    copy_new(from, to, stop)?;
+                    if from.file_name().is_some_and(|name| name == "HeldLeaf.bin") {
+                        crate::gate(frame, from, true);
+                    }
+                    Ok(())
+                };
+                #[cfg(not(load_probe))]
+                let probe_copy = copy_new;
+                batch(&root, &files, &dest, &shared, probe_copy)
             });
             match worker {
                 Ok(worker) => self.job = Some(Job { progress, worker }),
@@ -336,8 +362,11 @@ pub mod native {
         pub fn poll(&mut self, frame: H) -> Option<Stage> {
             if let Some(job) = &self.job {
                 if !job.worker.is_finished() {
+                    let children = job.progress.children.load(Ordering::Relaxed);
                     return Some(if job.progress.stop.load(Ordering::Relaxed) {
                         Stage::Stopping
+                    } else if children > 0 {
+                        Stage::Folder(children)
                     } else {
                         Stage::Running(
                             job.progress.processed.load(Ordering::Relaxed),
@@ -493,5 +522,194 @@ mod tests {
         let link = f.0.join("redirect");
         std::os::unix::fs::symlink(f.0.join("out"), &link).unwrap();
         assert!(checked(&f.0, &link, true).is_err());
+    }
+
+    fn folder(f: &Fixture) -> PathBuf {
+        let dir = f.0.join("Bundle");
+        fs::create_dir_all(dir.join("child/empty")).unwrap();
+        fs::write(dir.join("child/東京.bin"), b"payload").unwrap();
+        dir
+    }
+
+    #[test]
+    fn tree_keeps_empty_directories_and_skips_an_existing_tree_as_a_unit() {
+        let f = Fixture::new();
+        let source = folder(&f);
+        let dest = f.0.join("out");
+        let inputs = [source.clone()];
+        let run = || batch(&f.0, &inputs, &dest, &Progress::default(), copy_new).unwrap();
+        assert_eq!(
+            run(),
+            Report {
+                copied: 1,
+                ..Report::default()
+            }
+        );
+        assert!(dest.join("Bundle/child/empty").is_dir());
+        assert_eq!(
+            fs::read(dest.join("Bundle/child/東京.bin")).unwrap(),
+            b"payload"
+        );
+        fs::write(source.join("later"), b"new").unwrap();
+        assert_eq!(
+            run(),
+            Report {
+                skipped: 1,
+                ..Report::default()
+            }
+        );
+        assert!(!dest.join("Bundle/later").exists());
+        assert_eq!(dest.read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn tree_cannot_be_copied_into_itself_or_a_child() {
+        let f = Fixture::new();
+        let source = folder(&f);
+        for dest in [&source, &source.join("child")] {
+            let r = batch(
+                &f.0,
+                std::slice::from_ref(&source),
+                dest,
+                &Progress::default(),
+                copy_new,
+            )
+            .unwrap();
+            assert_eq!(r.failed, 1);
+            assert!(!dest.join("Bundle").exists());
+        }
+    }
+
+    #[test]
+    fn late_tree_conflict_preserves_the_winner() {
+        let f = Fixture::new();
+        let dest = f.0.join("out");
+        let winner = dest.join("Bundle");
+        let r = batch(
+            &f.0,
+            &[folder(&f)],
+            &dest,
+            &Progress::default(),
+            |from, to, stop| {
+                copy_new(from, to, stop)?;
+                fs::create_dir(&winner)?;
+                fs::write(winner.join("keep"), b"winner")
+            },
+        )
+        .unwrap();
+        assert_eq!(r.skipped, 1);
+        assert_eq!(dest.read_dir().unwrap().count(), 1);
+        assert_eq!(fs::read(winner.join("keep")).unwrap(), b"winner");
+        assert!(!winner.join("child").exists());
+    }
+
+    #[test]
+    fn cancel_after_a_child_rolls_back_only_the_incomplete_tree() {
+        let f = Fixture::new();
+        let dest = f.0.join("out");
+        let first = f.0.join("first");
+        fs::write(&first, b"complete").unwrap();
+        let r = batch(
+            &f.0,
+            &[first.clone(), folder(&f)],
+            &dest,
+            &Progress::default(),
+            |from, to, stop| {
+                copy_new(from, to, stop)?;
+                if from != first {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            Report {
+                copied: 1,
+                cancelled: true,
+                ..Report::default()
+            }
+        );
+        assert_eq!(dest.read_dir().unwrap().count(), 1);
+        assert_eq!(fs::read(dest.join("first")).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn nested_read_failure_rolls_back_and_the_next_item_runs() {
+        let f = Fixture::new();
+        let dest = f.0.join("out");
+        let last = f.0.join("last");
+        fs::write(&last, b"ok").unwrap();
+        let r = batch(
+            &f.0,
+            &[folder(&f), last.clone()],
+            &dest,
+            &Progress::default(),
+            |from, to, stop| {
+                if from == last {
+                    copy_new(from, to, stop)
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            Report {
+                copied: 1,
+                failed: 1,
+                ..Report::default()
+            }
+        );
+        assert_eq!(dest.read_dir().unwrap().count(), 1);
+        assert_eq!(fs::read(dest.join("last")).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn traversal_budget_exhaustion_leaves_no_staging_folder() {
+        let f = Fixture::new();
+        let dest = f.0.join("out");
+        let mut remaining = 2;
+        let err = tree::copy_folder(
+            &folder(&f),
+            &dest.join("Bundle"),
+            &mut remaining,
+            &Progress::default(),
+            &mut copy_new,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(remaining, 0);
+        assert_eq!(dest.read_dir().unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_link_within_a_source_tree_before_copy() {
+        let f = Fixture::new();
+        let source = folder(&f);
+        std::os::unix::fs::symlink(&f.0, source.join("child/link")).unwrap();
+        let dest = f.0.join("out");
+        let r = batch(&f.0, &[source], &dest, &Progress::default(), |_, _, _| {
+            panic!("unexpected write")
+        })
+        .unwrap();
+        assert_eq!(r.failed, 1);
+        assert_eq!(dest.read_dir().unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_cancel_callback_discards_partial_file() {
+        let f = Fixture::new();
+        let src = f.0.join("large.bin");
+        let dest = f.0.join("out/large.bin");
+        fs::write(&src, vec![37u8; 8 * 1024 * 1024]).unwrap();
+        let err = copy_new(&src, &dest, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!dest.exists());
+        assert_eq!(src.metadata().unwrap().len(), 8 * 1024 * 1024);
     }
 }

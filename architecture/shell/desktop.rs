@@ -187,6 +187,7 @@ fn gate(frame: H, path: &Path, copying: bool) {
         Some("SlowReplace") => 2,
         Some("SlowStartup") => 3,
         Some("HeldCopy") if copying => 5,
+        Some("HeldLeaf.bin") if copying => 6,
         _ => return,
     };
     let flag = wide("Lacksan.Probe.State");
