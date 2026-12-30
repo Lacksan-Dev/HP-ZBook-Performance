@@ -12,6 +12,14 @@ Press **F6** to cycle from the active view to All on the taskbar, the open Alert
 
 The Windows monitor job uses the release preview, checks the focused child through GetGUIThreadInfo, queries native cue visibility and reads the Up button's accessible name and role. In `task-scopes.csv`, `focus` measures a posted F6 from the desktop grid until All owns keyboard focus. Trial zero warms up, followed by 20 trials with 5 ms polling. Each trial checks the return route outside timing. A separate two-frame simulation checks a departing task. These observations exclude physical keyboard latency, pixel rendering and screen reader speech.
 
+## Accessible view status
+
+The label above the active list shows the folder item count, Programs result count or number of windows in the global switcher. Loading, unavailable folders, failed navigation and incomplete Public Desktop access have distinct labels. Counts come from the same snapshots as the lists. Every preview owns its own label and timer. Closing the preview discards both.
+
+The label changes immediately and stays outside the Tab order. After 150 ms without a status change, the preview sends EVENT_OBJECT_LIVEREGIONCHANGED for the label's accessible client. Only counts and fixed phrases enter this control. Moving between rows, renaming a window and changing a query with the same result count leave the summary alone. A transient change that returns to the last advertised state cancels the pending event. Timer allocation failure falls back to immediate delivery. The underlying lists work independently of the label.
+
+On the disposable Windows runner, a listener scoped to the search fixture receives the WinEvent and reads the label through Microsoft Active Accessibility. The `live-region` rows in `index-updates.csv` measure query submission through the event and matching accessible name, including the settling period and polling. Trial zero warms up and the next 20 alternate one and two results. Extra checks cover zero results, duplicate suppression, folder recovery, failed destinations, virtual folders, desktop scaling and live window counts. Event delivery and accessible text are distinct from audible feedback. Narrator speech and physical IME operation still need interactive verification.
+
 ## Shell notifications
 
 Open **Alerts** on the taskbar or press F9 outside a text field. The panel shares the preview with the current folder, Programs or Windows view. Use Up and Down to select a message, Delete to dismiss it and Tab or Shift+Tab to reach Do Not Disturb, Dismiss, Clear all, Close and High contrast. Enter activates a button. Escape in the panel returns focus to the previous visible control or current list.

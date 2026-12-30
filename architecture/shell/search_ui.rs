@@ -69,10 +69,10 @@ pub fn query(edit: H) -> String {
     let len = unsafe { GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32) };
     String::from_utf16_lossy(&text[..len as usize])
 }
-pub fn render(list: H, catalog: &Programs, query: &str) {
-    render_selected(list, catalog, query, Some(0));
+pub fn render(list: H, catalog: &Programs, query: &str) -> usize {
+    render_selected(list, catalog, query, Some(0))
 }
-pub fn render_selected(list: H, catalog: &Programs, query: &str, selected: Option<usize>) {
+pub fn render_selected(list: H, catalog: &Programs, query: &str, selected: Option<usize>) -> usize {
     let rows = catalog.matches(query);
     unsafe {
         SendMessageW(list, 0xb, 0, 0);
@@ -90,4 +90,5 @@ pub fn render_selected(list: H, catalog: &Programs, query: &str, selected: Optio
         }
         InvalidateRect(list, std::ptr::null(), 1);
     }
+    rows.len()
 }

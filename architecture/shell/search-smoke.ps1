@@ -1,10 +1,38 @@
 # Disposable runner. Only the child receives the fixture Start Menu roots.
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
-Add-Type @'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -ReferencedAssemblies 'Accessibility.dll' -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class SearchProbe {
+ delegate void Callback(IntPtr hook,uint evt,IntPtr h,int obj,int child,uint thread,uint time);
+ [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint first,uint last,IntPtr module,Callback cb,uint pid,uint tid,uint flags);
+ [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
+ [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible a);
+ static readonly Callback receive=OnChange;
+ static IntPtr hook,label;
+ public static int Events {get; private set;}
+ static void OnChange(IntPtr unused,uint evt,IntPtr h,int obj,int child,uint thread,uint time){
+    if(h==label && obj==-4 && child==0)Events++;
+ }
+ public static void Observe(uint pid,IntPtr frame){
+    label=GetDlgItem(frame,36);
+    if(pid==0 || label==IntPtr.Zero)throw new Exception("Missing status fixture");
+    hook=SetWinEventHook(0x8019,0x8019,IntPtr.Zero,receive,pid,0,0);
+    if(hook==IntPtr.Zero)throw new Exception("Live region listener unavailable");
+ }
+ public static void Stop(){
+    if(hook!=IntPtr.Zero)UnhookWinEvent(hook);
+    hook=IntPtr.Zero;
+ }
+ public static string Status(){
+    Guid iid=typeof(Accessibility.IAccessible).GUID;
+    Accessibility.IAccessible a;
+    Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(label,0xfffffffc,ref iid,out a));
+    try{return a.get_accName(0);}
+    finally{Marshal.ReleaseComObject(a);}
+ }
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr parent,int id);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,string str);
@@ -31,6 +59,54 @@ function Find-Row($name){
 }
 function List-Value($msg){
     return [SearchProbe]::Read($list,$msg,[intptr]::Zero,[intptr]::Zero).ToInt32()
+}
+function Test-LiveStatus {
+    # An out-of-context listener for the disposable process only. Keep the
+    # hook out of all original query and file watcher measurement loops.
+    [SearchProbe]::Observe($app.Id,$frame)
+    try {
+        Type-Query 'Suite'
+        Wait-State 'live region baseline' {
+            [Windows.Forms.Application]::DoEvents()
+            [SearchProbe]::Events -gt 0 -and [SearchProbe]::Status() -ceq '512 results'
+        }
+        foreach($round in 0..20){
+            $before=[SearchProbe]::Events
+            $target=if($round%2){'Select'}else{'Suite 001'}
+            $expected=if($round%2){'2 results'}else{'1 result'}
+            $outcome='failed'
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            try {
+                Type-Query $target
+                Wait-State 'live region event' {
+                    [Windows.Forms.Application]::DoEvents()
+                    [SearchProbe]::Events -gt $before -and [SearchProbe]::Status() -ceq $expected
+                }
+                $timer.Stop()
+                if([SearchProbe]::Events -ne ($before+1)){throw 'Duplicate status event'}
+                $outcome='ok'
+            } finally {
+                $timer.Stop()
+                $updates.Add([pscustomobject]@{trial=$round;metric='live-region';ms=$timer.Elapsed.TotalMilliseconds;status=$outcome})
+            }
+        }
+        $before=[SearchProbe]::Events
+        Type-Query 'Suite 002'
+        Wait-State 'unchanged count' { (Find-Row 'Suite 002') -eq 0 }
+        [Threading.Thread]::Sleep(350)
+        [Windows.Forms.Application]::DoEvents()
+        if([SearchProbe]::Events -ne $before){throw 'Identical count announced twice'}
+        Type-Query 'missing'
+        Wait-State 'zero results' {
+            [Windows.Forms.Application]::DoEvents()
+            [SearchProbe]::Events -gt $before -and [SearchProbe]::Status() -ceq '0 results'
+        }
+        $samples=@($updates|Where-Object {$_.metric -eq 'live-region' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($samples.Count -ne 20){throw 'Incomplete live region trials'}
+        Write-Host "STATUS PASS search WinEvent and MSAA name, unchanged count and zero results n=20 median_ms=$(($samples[9]+$samples[10])/2) p95_ms=$($samples[18])"
+    } finally {
+        [SearchProbe]::Stop()
+    }
 }
 $root=Join-Path $env:TEMP ('SearchLab-'+[guid]::NewGuid())
 $rows=[Collections.Generic.List[object]]::new()
@@ -139,6 +215,10 @@ public class Target {
     Wait-State 'shortcut activation' { Test-Path -LiteralPath $marker }
     Key $edit 27
     Wait-State 'clear' { (List-Value 0x18b) -eq 515 }
+    $phase='accessibility'
+    Test-LiveStatus
+    Key $edit 27
+    Wait-State 'clear after live region' { (List-Value 0x18b) -eq 515 }
     Key $edit 27
     Wait-State 'return to folder' { $app.Refresh(); $app.MainWindowTitle -eq "Lacksan | $root" }
     $phase='hidden'

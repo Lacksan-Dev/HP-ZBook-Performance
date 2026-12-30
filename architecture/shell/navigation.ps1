@@ -74,8 +74,10 @@ public static class Nav {
  }
  public static int CheckGrid(IntPtr frame) {
   Rect grid=Bounds(frame,14), address=Bounds(frame,12), first=Bounds(frame,6), last=Bounds(frame,5), tasks=Bounds(frame,24);
-  if(first.bottom>=address.top || address.bottom>=grid.top || grid.bottom>=tasks.top ||
-     first.left!=grid.left || grid.right!=last.right || grid.right!=tasks.right || grid.right!=address.right)
+  Rect status=Bounds(frame,36);
+  if(status.top!=address.top || status.bottom!=address.bottom || status.left<=address.right ||
+     first.bottom>=address.top || address.bottom>=grid.top || grid.bottom>=tasks.top ||
+     first.left!=grid.left || grid.right!=last.right || grid.right!=tasks.right || grid.right!=status.right)
     throw new Exception("Control overlap or edge mismatch");
   return grid.right-grid.left;
  }
@@ -258,6 +260,7 @@ function Test-VirtualList {
     $grid=Await-Control $frames.Rust 13
     if($contrast -and ([Nav]::List($grid,0x1023,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0xffffff -or
        [Nav]::List($grid,0x1000,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0)){throw 'Virtual list palette'}
+    if([Nav]::RowName([Nav]::GetDlgItem($frames.Rust,36),0) -cne '2049 items'){throw 'Virtual folder count'}
     Send-Key $grid 0x23
     Wait-Selection $grid 2048
     if([Nav]::List($grid,0x1027,[intptr]::Zero,[intptr]::Zero).ToInt32() -le 0){throw 'End failed to scroll'}
@@ -714,6 +717,7 @@ function Test-Display($folder) {
         Await-View Rust $folder 128
         Send-Key $grid 35
         Wait-Selection $grid 127
+        if([Nav]::RowName([Nav]::GetDlgItem($frame,36),0) -cne '128 items'){throw 'Grid status accessibility'}
         $small=[Nav]::ResizeGrid($frame,710,440)
         $large=[Nav]::ResizeGrid($frame,1010,680)
         if($large -le $small){throw 'Grid width failed to grow with the frame'}

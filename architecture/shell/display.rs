@@ -314,6 +314,7 @@ pub unsafe fn arrange(frame: H, dpi: u32) {
     place(child(10), layout.search);
     place(child(11), layout.label);
     place(child(12), layout.address);
+    place(child(36), layout.status);
     for id in [9, 13, 14] {
         place(child(id), layout.content);
     }
@@ -348,7 +349,7 @@ extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize)
             super::appearance::changed(frame);
         }
         match m {
-            0x0133 | 0x0134 => {
+            0x0133 | 0x0134 | 0x0138 if m != 0x0138 || l == GetDlgItem(frame, 36) => {
                 if let Some(brush) = super::appearance::brush(w as H) {
                     return brush;
                 }
@@ -516,7 +517,7 @@ impl Display {
         self.dpi = dpi;
         view.scale_icons(px(32, dpi));
         if self.font != 0 {
-            for id in (1..=14).chain(20..=35) {
+            for id in (1..=14).chain(20..=36) {
                 let h = GetDlgItem(frame, id);
                 if h != 0 && SendMessageW(h, 0x31, 0, 0) != self.font {
                     SendMessageW(h, 0x30, self.font as usize, 1);

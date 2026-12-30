@@ -6,6 +6,14 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class Tasks {
+ [DllImport("user32.dll",EntryPoint="SendMessageW",CharSet=CharSet.Unicode,ExactSpelling=true)]
+ static extern IntPtr Read(IntPtr h,int msg,IntPtr size,System.Text.StringBuilder text);
+ public static bool CountMatches(IntPtr frame,IntPtr list){
+    var label=new System.Text.StringBuilder(64);
+    Read(GetDlgItem(frame,36),13,(IntPtr)64,label);
+    int count=SelectItem(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt32();
+    return label.ToString()==count+(count==1?" window":" windows");
+ }
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr parent,int id);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,string str);
@@ -44,6 +52,7 @@ try {
     $fixture.Text=$initial
     $fixture.Show()
     Wait-Condition 'new window' { (Find-Task $initial) -ge 0 }
+    Wait-Condition 'window count after open' { [Tasks]::CountMatches($frame,$list) }
     $index=Find-Task $initial
     $null=[Tasks]::SelectItem($list,0x186,[intptr]$index,[intptr]::Zero)
     $fixture.Text=$renamed
@@ -56,6 +65,8 @@ try {
     Wait-Condition 'restore' { ![Tasks]::IsIconic($fixture.Handle) }
     $fixture.Close()
     Wait-Condition 'closed window' { (Find-Task $renamed) -lt 0 }
+    Wait-Condition 'window count after close' { [Tasks]::CountMatches($frame,$list) }
+    Write-Host 'STATUS PASS task count after open and close'
     Write-Host 'TASKS PASS live create, rename, retained selection, minimized restore, close'
 } finally {
     $fixture.Dispose()

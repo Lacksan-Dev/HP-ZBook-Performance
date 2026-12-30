@@ -9,6 +9,8 @@ mod folder_watch;
 mod geometry;
 mod icon_grid;
 mod keyboard;
+mod live_status;
+use live_status::Status;
 const LOAD_READY: u32 = 0x8000 + 45;
 use std::{
     ffi::OsStr,
@@ -352,6 +354,10 @@ fn run_frame(
         let address = create("EDIT", "", 0x40810080, 100, 58, 732, 30, frame, 12);
         assert!(label != 0 && address != 0);
         address::init(address);
+        // SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX. Optional, never a Tab stop.
+        let status_label = create("STATIC", "", 0x50000282, 0, 0, 1, 1, frame, 36);
+        let mut region = live_status::Region::default();
+        let mut results = 0;
         let mut address_request: Option<String> = None;
         let mut layout_mode = 0;
         let mut catalog = programs::Programs::default();
@@ -680,7 +686,7 @@ fn run_frame(
                                 catalog = program_watch::scan();
                             }
                         }
-                        search_ui::render(list, &catalog, &query);
+                        results = search_ui::render(list, &catalog, &query);
                     }
                     3 => {
                         title += "Windows";
@@ -800,11 +806,26 @@ fn run_frame(
                 }
                 dirty = false;
             }
+            let status = match mode {
+                2 => Status::Results(results),
+                3 => Status::Windows(windows.len()),
+                _ => Status::folder(
+                    paths.len(),
+                    loading || awaiting_first,
+                    unavailable,
+                    destination_failed,
+                    public_unavailable,
+                ),
+            };
+            region.update(frame, status_label, status);
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
                 break;
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            if h == frame && event == 0x113 && region.timer(frame, status_label, msg[2]) {
+                continue;
+            }
             if h == frame && event == topology::RESCAN {
                 if let Some(control) = &session {
                     control.changed();
@@ -948,7 +969,7 @@ fn run_frame(
                     if searching && catalog != next {
                         let selected = SendMessageW(list, 0x188, 0, 0) as usize;
                         let keep = catalog.selection_after(&query, selected, &next);
-                        search_ui::render_selected(list, &next, &query, keep);
+                        results = search_ui::render_selected(list, &next, &query, keep);
                         SetWindowTextW(frame, wide("Lacksan | Programs").as_ptr());
                     }
                     catalog = next;
@@ -960,7 +981,7 @@ fn run_frame(
                 let current = search_ui::query(edit);
                 if query != current {
                     query = current;
-                    search_ui::render(list, &catalog, &query);
+                    results = search_ui::render(list, &catalog, &query);
                 }
             }
             if event == search_ui::CHANGED {

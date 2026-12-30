@@ -29,6 +29,7 @@ pub struct Layout {
     pub search: BoxPx,
     pub label: BoxPx,
     pub address: BoxPx,
+    pub status: BoxPx,
     pub content: BoxPx,
     pub spacing: (i32, i32),
 }
@@ -123,11 +124,25 @@ impl Layout {
             }
         };
         let tasks_y = height - scale(50);
-        let search = BoxPx {
+        let field = BoxPx {
             x,
             y: scale(58),
             w,
             h: scale(30),
+        };
+        let status_width = scale(184).min(w / 2);
+        let status = if input {
+            BoxPx {
+                x: x + w - status_width,
+                w: status_width,
+                ..field
+            }
+        } else {
+            field
+        };
+        let search = BoxPx {
+            w: (w - status_width - gap).max(1),
+            ..field
         };
         let label = BoxPx {
             w: scale(88),
@@ -135,10 +150,10 @@ impl Layout {
         };
         let address = BoxPx {
             x: x + label.w,
-            w: (w - label.w).max(1),
+            w: (search.w - label.w).max(1),
             ..search
         };
-        let top = if input { scale(96) } else { search.y };
+        let top = scale(96);
         let content = BoxPx {
             x,
             y: top,
@@ -154,6 +169,7 @@ impl Layout {
             search,
             label,
             address,
+            status,
             content,
             spacing: (usable / columns, scale(84)),
         }
@@ -181,7 +197,15 @@ mod tests {
                     }
                     assert!(l.tools[0].y + l.tools[0].h <= l.search.y);
                     assert_eq!(l.label.x + l.label.w, l.address.x);
-                    assert_eq!(l.address.x + l.address.w, w - px(12, dpi));
+                    assert_eq!(l.status.x + l.status.w, w - px(12, dpi));
+                    assert!(l.status.y + l.status.h < l.content.y);
+                    if input {
+                        assert!(l.address.w >= px(280, dpi));
+                        assert_eq!(l.address.x + l.address.w + px(6, dpi), l.status.x);
+                        assert_eq!(l.search.x + l.search.w + px(6, dpi), l.status.x);
+                    } else {
+                        assert_eq!(l.status.w, l.content.w);
+                    }
                     assert!(
                         l.content.y
                             >= if input {

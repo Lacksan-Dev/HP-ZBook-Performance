@@ -23,6 +23,8 @@ $app=Start-Process "$PSScriptRoot\desktop.exe" -ArgumentList ('"'+$fixture+'"') 
 try {
     Wait-AlertState 'unavailable folder' { $app.Refresh(); $app.MainWindowTitle -eq "Lacksan | $fixture (unavailable)" }
     $frame=$app.MainWindowHandle
+    $summary=[Nav]::GetDlgItem($frame,36)
+    Wait-AlertState 'folder unavailable status' {[Nav]::RowName($summary,0) -ceq 'Folder unavailable'}
     $toggle=[Nav]::GetDlgItem($frame,25)
     $heading=[Nav]::GetDlgItem($frame,26)
     $inbox=[Nav]::GetDlgItem($frame,27)
@@ -42,6 +44,7 @@ try {
         [Nav]::Ready($frame,$list,"Lacksan | $fixture",1) -and
         (Read-List $inbox 0x18b) -eq 2 -and (Read-List $inbox 0x188) -eq 1
     }
+    Wait-AlertState 'recovered item count' {[Nav]::RowName($summary,0) -ceq '1 item'}
     if([Nav]::RowName($inbox,1) -cne 'Folder available again.'){throw 'Newest alert missing'}
     Send-Key $inbox 38
     Wait-AlertState 'arrow selection' {(Read-List $inbox 0x188) -eq 0}
@@ -58,11 +61,13 @@ try {
         Wait-AlertState 'invalid destination' {
             [Nav]::Ready($frame,$list,"Lacksan | $fixture (destination unavailable)",1)
         }
+        Wait-AlertState 'failed destination status' {[Nav]::RowName($summary,0) -ceq 'Destination unavailable'}
         if($attempt -eq 1){
             Send-Key $address 27
             Wait-AlertState 'reset draft' {[Nav]::Ready($frame,$list,"Lacksan | $fixture",1)}
         }
     }
+    Write-Host 'STATUS PASS folder unavailable, recovered count and failed destination via MSAA'
     if((Read-Label $toggle) -ne 'Alerts (1)'){throw 'Retry badge mismatch'}
     foreach($round in 0..10){
         $status='failed'
