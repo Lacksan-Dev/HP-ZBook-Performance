@@ -8,6 +8,7 @@ mod folder_load;
 mod folder_watch;
 mod geometry;
 mod icon_grid;
+mod keyboard;
 const LOAD_READY: u32 = 0x8000 + 45;
 use std::{
     ffi::OsStr,
@@ -590,6 +591,8 @@ fn run_frame(
                     let next = tasks::reconcile(&windows, snapshot);
                     if next != windows {
                         if mode == 3 && !dirty {
+                            // A task update must preserve keyboard focus on other controls.
+                            live = true;
                             restore = tasks::selection(
                                 &windows,
                                 SendMessageW(list, 0x188, 0, 0) as usize,
@@ -606,6 +609,16 @@ fn run_frame(
                 refresh_bar = false;
                 let here = if scoped { display::monitor(frame) } else { 0 };
                 let next = tasks::bar(&windows, |h| here == 0 || display::monitor(h) == here);
+                keyboard::native::set_targets(&next);
+                let focused = GetFocus();
+                if let Some(i) = slots.iter().position(|&h| h == focused) {
+                    // Follow the same window through compaction. Avoid transferring
+                    // keyboard activation to the new occupant of a vacated slot.
+                    let target = tasks::selection(&bar, i, &next).map_or(more, |j| slots[j]);
+                    if target != focused {
+                        SetFocus(target);
+                    }
+                }
                 for (i, button) in slots.iter().enumerate() {
                     if next.get(i) == bar.get(i) {
                         continue;
@@ -796,6 +809,11 @@ fn run_frame(
                 if let Some(control) = &session {
                     control.changed();
                 }
+                continue;
+            }
+            if event == 0x100
+                && keyboard::native::navigate(frame, h, list, msg[2], msg[3] & (1 << 30) != 0)
+            {
                 continue;
             }
             // Keep F9 available to native text input and IME conversion.
@@ -1014,8 +1032,16 @@ fn run_frame(
                 }
             }
             let enter = event == 0x100 && msg[2] == 13;
-            if (event == 0x202 || enter) && h != list && h != edit {
-                match GetDlgCtrlID(h) {
+            // Clicks include native Space and accessibility activation. A raw
+            // mouse release outside a button must never invoke it.
+            let clicked = h == frame && event == keyboard::native::CLICK;
+            if clicked || (enter && h != list && h != edit) {
+                let id = if clicked {
+                    msg[2] as i32
+                } else {
+                    GetDlgCtrlID(h)
+                };
+                match id {
                     1 => {
                         let roots = folder_items::DESKTOP.get_or_init(|| icon_grid::roots(home));
                         pending = Some(Action::Open(roots.personal.clone()));
@@ -1025,7 +1051,10 @@ fn run_frame(
                         dirty = true
                     }
                     20..=23 => {
-                        activate_slot(frame, scoped, &bar, (GetDlgCtrlID(h) - 20) as usize);
+                        let index = (id - 20) as usize;
+                        if !clicked || bar.get(index).is_some_and(|task| task.hwnd == msg[3] as H) {
+                            activate_slot(frame, scoped, &bar, index);
+                        }
                     }
                     3 | 24 => {
                         refresh_tasks = true;
@@ -1051,6 +1080,7 @@ fn run_frame(
                     }
                     _ => {}
                 }
+                continue;
             }
             let edit_enter = searching && h == edit && enter;
             if !edit_enter {

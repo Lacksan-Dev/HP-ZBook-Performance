@@ -4,6 +4,14 @@ Run desktop.exe as a standard user in a test session. The default folder is the 
 
 The first build is a companion window. Future work includes packaged apps, desktop hosting, virtual folders, Windows toast integration, keyboard access, Explorer recovery and crash tests. Keep the stock shell running throughout development.
 
+## Keyboard navigation
+
+Press **F6** to cycle from the active view to All on the taskbar, the open Alerts panel, the first enabled toolbar button and back to the view. **Shift+F6** reverses the order. In the address or search field, use Tab to return to the view first. This reserves F6 for IME conversion in text fields.
+
+**Tab** and **Shift+Tab** cycle through enabled buttons within each bar. Enter, Space and native button activation use the same commands. Keyboard traversal requests visible Windows focus cues inside the preview. When a task moves between slots, keyboard focus follows its window identity. If it leaves the bar, focus moves to All. Close the preview to discard the focus state.
+
+The Windows monitor job uses the release preview, checks the focused child through GetGUIThreadInfo, queries native cue visibility and reads the Up button's accessible name and role. In `task-scopes.csv`, `focus` measures a posted F6 from the desktop grid until All owns keyboard focus. Trial zero warms up, followed by 20 trials with 5 ms polling. Each trial checks the return route outside timing. A separate two-frame simulation checks a departing task. These observations exclude physical keyboard latency, pixel rendering and screen reader speech.
+
 ## Shell notifications
 
 Open **Alerts** on the taskbar or press F9 outside a text field. The panel shares the preview with the current folder, Programs or Windows view. Use Up and Down to select a message, Delete to dismiss it and Tab or Shift+Tab to reach Do Not Disturb, Dismiss, Clear all, Close and High contrast. Enter activates a button. Escape in the panel returns focus to the previous visible control or current list.

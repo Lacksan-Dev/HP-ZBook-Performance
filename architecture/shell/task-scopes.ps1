@@ -3,7 +3,7 @@
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type @'
+Add-Type -ReferencedAssemblies 'Accessibility.dll' -TypeDefinition @'
 using System;
 using System.Text;
 using System.Collections.Generic;
@@ -23,6 +23,31 @@ public static class Scope {
  [DllImport("user32.dll",EntryPoint="SendMessageW")] public static extern IntPtr List(IntPtr h,int msg,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
  [StructLayout(LayoutKind.Sequential)] struct Rect {public int x,y,right,bottom;}
+ [StructLayout(LayoutKind.Sequential)] struct GuiInfo {
+  public int size,flags;
+  public IntPtr active,focus,capture,menu,move,caret;
+  public Rect bounds;
+ }
+ [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread,ref GuiInfo info);
+ [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+ public static int Focus(IntPtr frame){
+  uint pid;
+  uint thread=GetWindowThreadProcessId(frame,out pid);
+  GuiInfo info=new GuiInfo();
+  info.size=Marshal.SizeOf(typeof(GuiInfo));
+  if(thread==0 || !GetGUIThreadInfo(thread,ref info))return -1;
+  if(info.focus==IntPtr.Zero)return 0;
+  int id=GetDlgCtrlID(info.focus);
+  return GetDlgItem(frame,id)==info.focus?id:-2;
+ }
+ [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible a);
+ public static bool AccessibleButton(IntPtr button,string name){
+  Guid iid=typeof(Accessibility.IAccessible).GUID;
+  Accessibility.IAccessible a;
+  Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(button,0xfffffffc,ref iid,out a));
+  try {return (int)a.get_accRole(0)==0x2b && a.get_accName(0)==name;}
+  finally {Marshal.ReleaseComObject(a);}
+ }
  public static int Left(IntPtr h){Rect r; if(!GetWindowRect(h,out r))throw new Exception("Missing frame"); return r.x;}
  public static IntPtr[] Frames(uint pid){
   var found=new List<IntPtr>();
@@ -99,7 +124,7 @@ function Await-State($name,[scriptblock]$check){
                 }
                 Write-Host "SCOPE grid bg/fg/text-bg=$colors"
             }
-            Write-Host "SCOPE controls=$states scans=$([Scope]::GetProp($window,'Lacksan.Test.Scans'))"
+            Write-Host "SCOPE controls=$states focus=$([Scope]::Focus($window)) scans=$([Scope]::GetProp($window,'Lacksan.Test.Scans'))"
         }
     }
     throw "Scope timeout during $name"
@@ -112,6 +137,61 @@ function Set-Drawer($frame,[bool]$open){
     if($open){Send-To ([Scope]::GetDlgItem($frame,25)) 256 13}
     else{Send-To $list 256 27}
     Await-State 'drawer visibility' {[Scope]::IsWindowVisible($list) -eq $open}
+}
+function Move-Focus($frame,$from,$key,$to){
+    if([Scope]::Focus($frame) -ne $from){throw "Unexpected focus before $from to $to"}
+    Send-To ([Scope]::GetDlgItem($frame,$from)) 256 $key
+    Await-State "focus $from to $to" {[Scope]::Focus($frame) -eq $to}
+}
+function Test-Focus($frame){
+    $grid=[Scope]::GetDlgItem($frame,14)
+    $all=[Scope]::GetDlgItem($frame,24)
+    # Hide keyboard cues in this frame only. F6 must reveal them again.
+    $null=[Scope]::List($frame,0x127,[intptr]0x10001,[intptr]::Zero)
+    Await-State 'initial grid focus' {[Scope]::Focus($frame) -eq 14}
+    foreach($trial in 0..20){
+        $status='failed'
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        try {
+            Send-To $grid 256 0x75
+            Await-State 'grid to All' {[Scope]::Focus($frame) -eq 24}
+            $timer.Stop()
+            if([Scope]::List($all,0x129,[intptr]::Zero,[intptr]::Zero).ToInt32() -band 1){throw 'Hidden keyboard cues'}
+            Move-Focus $frame 24 0x75 4
+            Move-Focus $frame 4 0x75 14
+            $status='ok'
+        } finally {
+            $timer.Stop()
+            $rows.Add([pscustomobject]@{variant='focus';trial=$trial;side=0;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+        }
+    }
+    $a=@($rows|Where-Object {$_.variant -eq 'focus' -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 20){throw 'Missing focus samples'}
+    Write-Host "FOCUS grid to All n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+    Move-Focus $frame 14 0x75 24
+    Move-Focus $frame 24 9 25
+    Move-Focus $frame 25 13 27
+    Move-Focus $frame 27 0x75 4
+    if(![Scope]::AccessibleButton([Scope]::GetDlgItem($frame,4),'Up')){throw 'Up accessibility'}
+    Move-Focus $frame 4 9 1
+    Move-Focus $frame 1 9 2
+    Move-Focus $frame 2 9 3
+    Move-Focus $frame 3 9 5
+    Move-Focus $frame 5 9 4
+    Move-Focus $frame 4 0x75 14
+    Move-Focus $frame 14 0x75 24
+    Move-Focus $frame 24 0x75 27
+    Move-Focus $frame 27 27 14
+    Move-Focus $frame 14 9 12
+    # F6 inside the edit stays available for conversion. Follow with Tab
+    # to return to the grid without changing the current destination.
+    Send-To ([Scope]::GetDlgItem($frame,12)) 256 0x75
+    Move-Focus $frame 12 9 14
+    $null=[Scope]::List($all,0xf5,[intptr]::Zero,[intptr]::Zero)
+    Await-State 'native All click' {[Scope]::Text($frame) -eq 'Lacksan | Windows' -and [Scope]::Focus($frame) -eq 9}
+    Move-Focus $frame 9 0x75 24
+    Move-Focus $frame 24 0x75 1
+    Write-Host 'FOCUS PASS native cues, toolbar role and name, disabled skips, open drawer, grid, task list and native click'
 }
 function Close-Frames($app){
     if(!$app.HasExited){
@@ -137,6 +217,8 @@ try {
         foreach($h in $views){if(![Scope]::IsWindowVisible([Scope]::GetDlgItem($h,14))){return $false}}
         return $true
     }
+    $primary=([Scope]::Frames($native.Id))[0]
+    Test-Focus $primary
     Close-Frames $native
     Write-Host "SCOPE native preview frames=$count"
     foreach($v in $variants){
@@ -259,6 +341,12 @@ try {
     $form.Top=90
     $form.Show()
     foreach($v in $variants){Await-State 'initial local task' { [Scope]::Matched($frames[$v],0) }}
+    # Move keyboard focus onto the only local task before it leaves the display.
+    $leftFrame=$pair[0]
+    Await-State 'restored grid focus' {[Scope]::Focus($leftFrame) -eq 14}
+    Move-Focus $leftFrame 14 0x75 24
+    Move-Focus $leftFrame 24 9 25
+    Move-Focus $leftFrame 25 9 20
     # One frame opens the global list while its sibling remains on the grid.
     $lists=@{}
     foreach($v in $variants){
@@ -292,6 +380,10 @@ try {
             $rows.Add([pscustomobject]@{variant=$v;trial=$trial;side=$side;ms=$seen[$v];status=$(if($seen.ContainsKey($v)){'ok'}else{'timeout'})})
         }
         if($seen.Count -ne 2){throw "Scope move timeout trial=$trial variants=$($seen.Keys -join ',')"}
+        if($trial -eq 0){
+            Await-State 'vacated task returns focus to All' {[Scope]::Focus($leftFrame) -eq 24}
+            Write-Host 'FOCUS PASS vacated slot fallback on simulated displays'
+        }
         foreach($list in $lists.Values){
             if([Scope]::List($list,0x188,[intptr]::Zero,[intptr]::Zero).ToInt32() -ne 0){throw 'Global selection lost'}
         }

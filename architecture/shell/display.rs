@@ -358,6 +358,7 @@ extern "system" fn notify(frame: H, m: u32, w: usize, l: H, id: usize, _: usize)
                 super::appearance::simulate(frame, w);
                 return 0;
             }
+            0x111 if l != 0 && super::keyboard::native::clicked(frame, w, l) => return 0,
             // Forward BN_CLICKED, including Space and accessibility activation.
             0x111
                 if l != 0
