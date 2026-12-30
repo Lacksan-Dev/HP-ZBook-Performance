@@ -382,14 +382,14 @@ pub mod native {
             &mut self,
             folder: &Path,
             direction: Direction,
-        ) -> Option<Result<PathBuf, &'static str>> {
+        ) -> Option<Result<Vec<PathBuf>, &'static str>> {
             let receipt = self.receipt.as_mut()?;
             let relative = folder.strip_prefix(&self.base).ok()?;
             let dest = self.root.join(relative);
             Some(
                 receipt
                     .replay(&self.root, &dest, direction)
-                    .map(|name| folder.join(name)),
+                    .map(|names| names.into_iter().map(|name| folder.join(name)).collect()),
             )
         }
 
@@ -468,14 +468,14 @@ pub mod native {
             let worker = std::thread::Builder::new().spawn(move || {
                 #[cfg(load_probe)]
                 crate::gate(frame, &dest, true);
-                let mut receipt = None;
+                let mut receipt = undo::Receipt::new(files.len());
                 let probe_copy = |from: &Path, to: &Path, stop: &AtomicBool| {
-                    if files.len() == 1 && to.parent() == Some(dest.as_path()) {
+                    if receipt.is_some() && to.parent() == Some(dest.as_path()) {
                         let id = OnceLock::new();
                         copy_tracking(from, to, stop, Some(&id))?;
-                        receipt = id
-                            .get()
-                            .and_then(|id| undo::Receipt::capture(&root, from, to, *id));
+                        receipt = receipt
+                            .take()
+                            .and_then(|batch| batch.capture(&root, from, to, *id.get()?));
                     } else {
                         copy_new(from, to, stop)?;
                     }
@@ -493,7 +493,10 @@ pub mod native {
                     }
                     answers.recv().unwrap_or(Choice::Cancel)
                 })?;
-                Ok((report, receipt))
+                Ok((
+                    report,
+                    receipt.filter(|batch| batch.complete(files.len(), report)),
+                ))
             });
             match worker {
                 Ok(worker) => {
@@ -542,7 +545,7 @@ pub mod native {
                 let result = job.worker.join();
                 self.stage = Some(match result {
                     Ok(Ok((report, receipt))) => {
-                        if job.track && report.copied == 1 && !report.cancelled {
+                        if job.track {
                             self.receipt = receipt;
                         }
                         Stage::Done(report)
@@ -598,6 +601,40 @@ mod tests {
         let mut output = fs::File::create_new(dst)?;
         io::copy(&mut input, &mut output).map(|_| ())
     }
+    #[cfg(windows)]
+    #[test]
+    fn real_handles_roll_back_when_last_target_appears_after_preflight() {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        let f = Fixture::new();
+        let mut moves = Vec::new();
+        for name in ["a", "b", "c"] {
+            let src = f.0.join(name);
+            fs::write(&src, name).unwrap();
+            let handle = fs::OpenOptions::new()
+                .access_mode(0x80010000)
+                .share_mode(1)
+                .open(&src)
+                .unwrap();
+            moves.push((handle, src, f.0.join("out").join(name)));
+        }
+        let mut completed = 0;
+        let result = undo::relocate(&moves, |file, target| {
+            if completed == 2 {
+                fs::write(target, b"competing").unwrap();
+            }
+            completed += 1;
+            crate::rename::native::move_exclusive(file.as_raw_handle() as isize, target)
+        });
+        assert_eq!(result, Err(undo::Failure::Reverted("Name exists")));
+        assert_eq!(completed, 5);
+        drop(moves);
+        for name in ["a", "b", "c"] {
+            assert_eq!(fs::read_to_string(f.0.join(name)).unwrap(), name);
+        }
+        assert_eq!(fs::read_dir(f.0.join("out")).unwrap().count(), 1);
+        assert_eq!(fs::read(f.0.join("out/c")).unwrap(), b"competing");
+    }
+
     #[test]
     fn mixed_batch_retains_conflicts_and_continues_after_missing_source() {
         let f = Fixture::new();

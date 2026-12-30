@@ -63,6 +63,9 @@ impl History {
             }
         }
     }
+    pub fn remember_paths(&mut self, selection: Vec<PathBuf>) {
+        self.visits[self.cursor].selection = selection.into();
+    }
     pub fn remember(&mut self, selection: Option<&PathBuf>) {
         self.visits[self.cursor].selection = selection.into_iter().cloned().collect();
     }

@@ -299,7 +299,7 @@ fn run_frame(
         let scoped = area.is_some();
         let mut pending = None;
         let mut renaming = rename::native::Editor::default();
-        let mut renamed: Option<PathBuf> = None;
+        let mut restored_selection: Option<Vec<PathBuf>> = None;
         let create = |class: &str, label: &str, style: u32, x, y, w, h, parent, id| {
             CreateWindowExW(
                 0,
@@ -482,9 +482,9 @@ fn run_frame(
                 && !unavailable
                 && (action.is_some() || (dirty && mode != 1))
             {
-                // After F2 the old rows still carry the previous name until the read completes.
-                if let Some(new) = renamed.take() {
-                    history.remember(Some(&new));
+                // Rename and redo select new paths that the previous rows cannot express.
+                if let Some(selection) = restored_selection.take() {
+                    history.remember_paths(selection);
                 } else {
                     history.remember_rows(&paths, &view.indices(list, paths.len()));
                 }
@@ -928,7 +928,7 @@ fn run_frame(
                                         if old != new {
                                             s.forget_copy();
                                             history.renamed(&old, &new);
-                                            renamed = Some(new);
+                                            restored_selection = Some(vec![new]);
                                             pending =
                                                 Some(Action::Open(history.current().to_owned()));
                                         }
@@ -1041,11 +1041,11 @@ fn run_frame(
                             {
                                 if let Some(result) = s.replay_copy(history.current(), direction) {
                                     renaming.notice = Some(match result {
-                                        Ok(path) => {
+                                        Ok(restored) => {
                                             pending =
                                                 Some(Action::Open(history.current().to_owned()));
                                             if direction == rename::Direction::Redo {
-                                                renamed = Some(path);
+                                                restored_selection = Some(restored);
                                                 "Copy restored"
                                             } else {
                                                 "Copy undone"
@@ -1057,7 +1057,7 @@ fn run_frame(
                                     renaming.replay(s, history.current(), direction)
                                 {
                                     history.renamed(&old, &new);
-                                    renamed = Some(new);
+                                    restored_selection = Some(vec![new]);
                                     pending = Some(Action::Open(history.current().to_owned()));
                                 }
                             }

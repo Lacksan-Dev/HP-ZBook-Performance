@@ -1,8 +1,48 @@
-// A single small copy can be moved aside without deleting anything. Use exact
-// bytes so equal sizes and restored timestamps cannot disguise a content edit.
-use std::io::Read;
+// Keep one bounded, complete paste in memory. A missing identity or snapshot
+// disables replay for the entire paste, never just the affected entry.
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 
+const MAX_FILES: usize = 32;
 const MAX_BYTES: u64 = 1024 * 1024;
+
+fn eligible(requested: usize, captured: usize, report: super::Report) -> bool {
+    (1..=MAX_FILES).contains(&requested)
+        && requested == captured
+        && report
+            == super::Report {
+                copied: requested,
+                ..Default::default()
+            }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    Reverted(&'static str),
+    Split,
+}
+
+// All handles remain pinned until both the move and any compensation finish.
+// Attempt every rollback even if a competing name blocks one of them.
+pub(super) fn relocate<T>(
+    moves: &[(T, PathBuf, PathBuf)],
+    mut apply: impl FnMut(&T, &Path) -> Result<(), &'static str>,
+) -> Result<(), Failure> {
+    for (i, (handle, _, target)) in moves.iter().enumerate() {
+        if let Err(reason) = apply(handle, target) {
+            let mut failure = Failure::Reverted(reason);
+            for (prior, original, _) in moves[..i].iter().rev() {
+                if apply(prior, original).is_err() {
+                    failure = Failure::Split;
+                }
+            }
+            return Err(failure);
+        }
+    }
+    Ok(())
+}
 
 fn snapshot(reader: impl Read) -> Option<Vec<u8>> {
     let mut data = Vec::new();
@@ -16,7 +56,7 @@ pub(super) use native::Receipt;
 #[cfg(windows)]
 mod native {
     use super::super::checked;
-    use super::{snapshot, MAX_BYTES};
+    use super::{eligible, relocate, snapshot, Failure, MAX_BYTES, MAX_FILES};
     use crate::rename::{
         native::{file_id, matches_path, move_exclusive},
         Direction, FileId,
@@ -86,32 +126,52 @@ mod native {
         None
     }
 
-    pub(in crate::transfer) struct Receipt {
+    struct Entry {
         original: PathBuf,
-        recovery: Option<PathBuf>,
         id: FileId,
         stamp: Stamp,
+    }
+
+    #[derive(Default)]
+    pub(in crate::transfer) struct Receipt {
+        entries: Vec<Entry>,
+        bytes: u64,
+        recovery: Option<PathBuf>,
         parked: bool,
+        split: bool,
     }
 
     impl Receipt {
+        pub(in crate::transfer) fn new(requested: usize) -> Option<Self> {
+            (1..=MAX_FILES).contains(&requested).then(Self::default)
+        }
+
         pub(in crate::transfer) fn capture(
+            mut self,
             root: &Path,
             source: &Path,
             target: &Path,
             id: FileId,
         ) -> Option<Self> {
             let (_pin, stamp) = verified(root, target, id)?;
-            if snapshot(File::open(source).ok()?)? != stamp.bytes {
+            self.bytes += stamp.bytes.len() as u64;
+            if self.bytes > MAX_BYTES || snapshot(File::open(source).ok()?)? != stamp.bytes {
                 return None;
             }
-            Some(Self {
+            self.entries.push(Entry {
                 original: target.to_owned(),
-                recovery: None,
                 id,
                 stamp,
-                parked: false,
-            })
+            });
+            Some(self)
+        }
+
+        pub(in crate::transfer) fn complete(
+            &self,
+            requested: usize,
+            report: super::super::Report,
+        ) -> bool {
+            eligible(requested, self.entries.len(), report)
         }
 
         pub(in crate::transfer) fn replay(
@@ -119,38 +179,75 @@ mod native {
             root: &Path,
             folder: &Path,
             direction: Direction,
-        ) -> Result<OsString, &'static str> {
-            if self.original.parent() != Some(folder)
-                || checked(root, folder, true).as_deref().ok() != Some(folder)
-            {
-                return Err("Folder changed");
+        ) -> Result<Vec<OsString>, &'static str> {
+            if self.split {
+                return Err("Check both folders");
             }
-            let name = self.original.file_name().ok_or("Invalid name")?.to_owned();
-            let from = match (direction, self.parked) {
-                (Direction::Undo, false) => &self.original,
-                (Direction::Redo, true) => self.recovery.as_ref().ok_or("Copy unavailable")?,
+            match (direction, self.parked) {
                 (Direction::Undo, true) => return Err("Nothing to undo"),
                 (Direction::Redo, false) => return Err("Nothing to redo"),
-            };
-            let (file, current) = verified(root, from, self.id).ok_or("Copy unavailable")?;
-            if current != self.stamp {
-                return Err("Copy changed");
+                _ => {}
             }
-            let target = if self.parked {
-                &self.original
-            } else {
-                if self.recovery.is_none() {
-                    self.recovery = Some(reserve(root).ok_or("Recovery unavailable")?.join(&name));
+            if checked(root, folder, true).as_deref().ok() != Some(folder) {
+                return Err("Folder changed");
+            }
+            let mut names = Vec::new();
+            let mut pins = Vec::new();
+            for entry in &self.entries {
+                if entry.original.parent() != Some(folder) {
+                    return Err("Folder changed");
                 }
-                self.recovery.as_ref().unwrap()
+                let name = entry.original.file_name().ok_or("Invalid name")?.to_owned();
+                let from = if self.parked {
+                    self.recovery
+                        .as_ref()
+                        .ok_or("Copy unavailable")?
+                        .join(&name)
+                } else {
+                    entry.original.clone()
+                };
+                let (file, current) = verified(root, &from, entry.id).ok_or("Copy unavailable")?;
+                if current != entry.stamp {
+                    return Err("Copy changed");
+                }
+                pins.push((file, from));
+                names.push(name);
+            }
+            // Validate the whole source set before allocating any recovery directory.
+            if self.recovery.is_none() {
+                self.recovery = Some(reserve(root).ok_or("Recovery unavailable")?);
+            }
+            let parent = if self.parked {
+                folder
+            } else {
+                self.recovery.as_deref().unwrap()
             };
-            let parent = target.parent().ok_or("Folder changed")?;
             if checked(root, parent, true).as_deref().ok() != Some(parent) {
                 return Err("Folder changed");
             }
-            move_exclusive(file.as_raw_handle() as isize, target)?;
-            self.parked = !self.parked;
-            Ok(name)
+            let mut moves = Vec::new();
+            for ((file, from), name) in pins.into_iter().zip(&names) {
+                let target = parent.join(name);
+                match target.symlink_metadata() {
+                    Ok(_) => return Err("Name exists"),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return Err("Target unavailable"),
+                }
+                moves.push((file, from, target));
+            }
+            match relocate(&moves, |file, path| {
+                move_exclusive(file.as_raw_handle() as isize, path)
+            }) {
+                Ok(()) => {
+                    self.parked = !self.parked;
+                    Ok(names)
+                }
+                Err(Failure::Reverted(reason)) => Err(reason),
+                Err(Failure::Split) => {
+                    self.split = true;
+                    Err("Check both folders")
+                }
+            }
         }
     }
 }
@@ -158,6 +255,96 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_file_batches_get_history() {
+        use super::super::Report;
+        let ok = Report {
+            copied: 8,
+            ..Default::default()
+        };
+        assert!(eligible(8, 8, ok));
+        assert!(!eligible(8, 7, ok));
+        assert!(!eligible(
+            8,
+            7,
+            Report {
+                copied: 7,
+                failed: 1,
+                ..ok
+            }
+        ));
+        assert!(!eligible(
+            8,
+            7,
+            Report {
+                copied: 7,
+                skipped: 1,
+                ..ok
+            }
+        ));
+        assert!(!eligible(
+            8,
+            8,
+            Report {
+                cancelled: true,
+                ..ok
+            }
+        ));
+        assert!(!eligible(0, 0, Report::default()));
+        assert!(eligible(32, 32, Report { copied: 32, ..ok }));
+        assert!(!eligible(33, 33, Report { copied: 33, ..ok }));
+    }
+
+    fn plan() -> Vec<(usize, PathBuf, PathBuf)> {
+        (0..4)
+            .map(|i| {
+                (
+                    i,
+                    PathBuf::from("before").join(i.to_string()),
+                    PathBuf::from("after").join(i.to_string()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_failure_position_unwinds_only_completed_moves_in_reverse() {
+        for fail in 0..4 {
+            let mut order = vec![];
+            let result = relocate(&plan(), |&i, path| {
+                let forward = path.starts_with("after");
+                order.push((i, forward));
+                if i == fail && forward {
+                    Err("collision")
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result, Err(Failure::Reverted("collision")));
+            assert_eq!(
+                order,
+                (0..=fail)
+                    .map(|i| (i, true))
+                    .chain((0..fail).rev().map(|i| (i, false)))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_conflict_is_explicit_and_other_entries_still_return() {
+        let mut moved = [false; 4];
+        let result = relocate(&plan(), |&i, path| {
+            if i == 3 || (i == 1 && moved[i]) {
+                return Err("collision");
+            }
+            moved[i] = path.starts_with("after");
+            Ok(())
+        });
+        assert_eq!(result, Err(Failure::Split));
+        assert_eq!(moved, [false, true, false, false]);
+    }
 
     #[test]
     fn snapshot_is_exact_and_bounded() {

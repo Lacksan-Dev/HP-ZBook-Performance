@@ -132,3 +132,4 @@ foreach($side in 'Rust','ShellCOM'){
     if($a.Count -ne 10){throw 'Incomplete copy undo pairs'}
     Write-Host "COPY UNDO $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
 }
+& "$PSScriptRoot/batch-undo-test.ps1" -Fixture $Fixture -Rows $Rows
