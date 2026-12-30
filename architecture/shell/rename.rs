@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct FileId {
+pub(crate) struct FileId {
     volume: u64,
     id: [u8; 16],
 }
@@ -163,6 +163,59 @@ pub mod native {
         name: [u16; 1],
     }
 
+    pub(crate) fn file_id(handle: H) -> Option<FileId> {
+        let mut file = FileId::default();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                18, // FileIdInfo
+                &mut file,
+                size_of::<FileId>() as u32,
+            )
+        };
+        if ok == 0 || file.id == [0; 16] {
+            return None;
+        }
+        Some(file)
+    }
+    pub(crate) fn matches_path(handle: H, path: &Path) -> bool {
+        let expected = wide(path);
+        let mut buf = vec![0u16; expected.len()];
+        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+        n as usize + 1 == expected.len() && buf == expected
+    }
+    pub(crate) fn move_exclusive(handle: H, target: &Path) -> Result<(), &'static str> {
+        if target.symlink_metadata().is_ok() {
+            return Err("Name exists");
+        }
+        let units = wide(target);
+        let bytes = (units.len() - 1) * 2;
+        // Aligned, zeroed allocation leaves ReplaceIfExists false and
+        // RootDirectory null. Include room for the UTF-16 terminator.
+        let size = size_of::<Info>() + units.len() * 2;
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let info = storage.as_mut_ptr().cast::<Info>();
+        let ok = unsafe {
+            (*info).bytes = bytes as u32;
+            std::ptr::copy_nonoverlapping(
+                units.as_ptr(),
+                std::ptr::addr_of_mut!((*info).name).cast::<u16>(),
+                units.len(),
+            );
+            SetFileInformationByHandle(handle, 3, info.cast(), size as u32)
+        };
+        if ok == 0 {
+            return Err(
+                if io::Error::last_os_error().kind() == io::ErrorKind::AlreadyExists {
+                    "Name exists"
+                } else {
+                    "Move failed"
+                },
+            );
+        }
+        Ok(())
+    }
+
     struct Draft {
         file: File,
         original: PathBuf,
@@ -193,35 +246,14 @@ pub mod native {
         // Query the exact handle being renamed. Avoid holding DELETE access
         // across commands, which could block readers of the new path.
         fn identity(&self) -> Option<Identity> {
-            let mut file = FileId::default();
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    self.file.as_raw_handle() as H,
-                    18, // FileIdInfo
-                    &mut file,
-                    size_of::<FileId>() as u32,
-                )
-            };
-            if ok == 0 || file.id == [0; 16] {
-                return None;
-            }
+            let file = file_id(self.file.as_raw_handle() as H)?;
             Some(Identity {
                 file,
                 created: self.file.metadata().ok()?.creation_time(),
             })
         }
         fn matches(&self) -> bool {
-            let expected = wide(&self.resolved);
-            let mut buf = vec![0u16; expected.len()];
-            let n = unsafe {
-                GetFinalPathNameByHandleW(
-                    self.file.as_raw_handle() as H,
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    0,
-                )
-            };
-            n as usize + 1 == expected.len() && buf == expected
+            matches_path(self.file.as_raw_handle() as H, &self.resolved)
         }
         fn apply(&self, shelf: &mut Shelf, name: &str) -> Result<PathBuf, &'static str> {
             if !valid(name) {
@@ -239,39 +271,7 @@ pub mod native {
                 return Ok(next);
             }
             let target = self.resolved.with_file_name(name);
-            if target.symlink_metadata().is_ok() {
-                return Err("Name exists");
-            }
-            let units = wide(&target);
-            let bytes = (units.len() - 1) * 2;
-            // Aligned, zeroed allocation leaves ReplaceIfExists false and
-            // RootDirectory null. Include room for the UTF-16 terminator.
-            let size = size_of::<Info>() + units.len() * 2;
-            let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
-            let info = storage.as_mut_ptr().cast::<Info>();
-            let ok = unsafe {
-                (*info).bytes = bytes as u32;
-                std::ptr::copy_nonoverlapping(
-                    units.as_ptr(),
-                    std::ptr::addr_of_mut!((*info).name).cast::<u16>(),
-                    units.len(),
-                );
-                SetFileInformationByHandle(
-                    self.file.as_raw_handle() as H,
-                    3,
-                    info.cast(),
-                    size as u32,
-                )
-            };
-            if ok == 0 {
-                return Err(
-                    if io::Error::last_os_error().kind() == io::ErrorKind::AlreadyExists {
-                        "Name exists"
-                    } else {
-                        "Rename failed"
-                    },
-                );
-            }
+            move_exclusive(self.file.as_raw_handle() as H, &target)?;
             shelf.renamed(&self.resolved, &target);
             Ok(next)
         }

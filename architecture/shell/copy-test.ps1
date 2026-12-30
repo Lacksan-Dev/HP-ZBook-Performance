@@ -271,4 +271,5 @@ try{
     if(!(Test-Tree $treeInput)){throw 'Source tree changed'}
     Write-Host 'TREE PASS descendant refusal, nested byte parity, empty folder, conflict skip'
     & "$PSScriptRoot/rename-test.ps1" -Fixture $fixture -Rows $Rows
+    & "$PSScriptRoot/copy-undo-test.ps1" -Fixture $fixture -Rows $Rows
 }finally{Close-Host $app}

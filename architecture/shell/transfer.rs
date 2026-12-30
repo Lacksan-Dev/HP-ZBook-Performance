@@ -11,6 +11,8 @@ mod conflict;
 use conflict::{Choice, Conflicts};
 #[path = "transfer_tree.rs"]
 mod tree;
+#[path = "transfer_undo.rs"]
+mod undo;
 
 const LIMIT: usize = 4096;
 
@@ -188,16 +190,23 @@ pub mod native {
     use crate::{wide, SetTimer, H};
     use std::{path::Prefix, sync::Arc, thread::JoinHandle};
 
+    use crate::rename::{Direction, FileId};
+    use std::sync::OnceLock;
+
+    struct CopyState<'a> {
+        stop: &'a AtomicBool,
+        destination: Option<&'a OnceLock<FileId>>,
+    }
     const TIMER: usize = 4;
     type Callback =
-        extern "system" fn(i64, i64, i64, i64, u32, u32, H, H, *const AtomicBool) -> u32;
+        extern "system" fn(i64, i64, i64, i64, u32, u32, H, H, *const std::ffi::c_void) -> u32;
     #[link(name = "kernel32")]
     extern "system" {
         fn CopyFileExW(
             from: *const u16,
             to: *const u16,
             callback: Callback,
-            data: *const AtomicBool,
+            data: *const std::ffi::c_void,
             cancel: *mut i32,
             flags: u32,
         ) -> i32;
@@ -217,21 +226,39 @@ pub mod native {
         _: u32,
         _: u32,
         _: H,
-        _: H,
-        data: *const AtomicBool,
+        target: H,
+        data: *const std::ffi::c_void,
     ) -> u32 {
-        // CopyFileExW calls synchronously while the worker owns the Arc.
+        // CopyFileExW calls synchronously. Bind undo to the handle supplied by
+        // Windows during this copy, before the destination path can be reused.
+        let state = unsafe { &*data.cast::<CopyState<'_>>() };
+        if let Some(slot) = state.destination {
+            if slot.get().is_none() {
+                if let Some(id) = crate::rename::native::file_id(target) {
+                    let _ = slot.set(id);
+                }
+            }
+        }
         // PROGRESS_CANCEL asks Windows to remove the incomplete destination.
-        unsafe { (*data).load(Ordering::Relaxed) as u32 }
+        state.stop.load(Ordering::Relaxed) as u32
     }
 
     pub(super) fn copy_new(from: &Path, to: &Path, stop: &AtomicBool) -> io::Result<()> {
+        copy_tracking(from, to, stop, None)
+    }
+    fn copy_tracking(
+        from: &Path,
+        to: &Path,
+        stop: &AtomicBool,
+        destination: Option<&OnceLock<FileId>>,
+    ) -> io::Result<()> {
+        let state = CopyState { stop, destination };
         let ok = unsafe {
             CopyFileExW(
                 wide(from).as_ptr(),
                 wide(to).as_ptr(),
                 progress,
-                stop,
+                std::ptr::from_ref(&state).cast(),
                 std::ptr::null_mut(),
                 1,
             )
@@ -273,7 +300,8 @@ pub mod native {
     struct Job {
         reply: std::sync::mpsc::Sender<Choice>,
         progress: Arc<Progress>,
-        worker: JoinHandle<io::Result<Report>>,
+        worker: JoinHandle<io::Result<(Report, Option<undo::Receipt>)>>,
+        track: bool,
     }
     impl Job {
         fn stop(&self) {
@@ -288,6 +316,7 @@ pub mod native {
         root: PathBuf,
         files: Vec<PathBuf>,
         job: Option<Job>,
+        receipt: Option<undo::Receipt>,
         stage: Option<Stage>,
     }
 
@@ -318,6 +347,7 @@ pub mod native {
                 root,
                 files: vec![],
                 job: None,
+                receipt: None,
                 stage: None,
             })
         }
@@ -341,6 +371,28 @@ pub mod native {
                 crate::navigation::rebase(path, old, new);
             }
         }
+        pub fn forget_copy(&mut self) {
+            self.receipt = None;
+            if let Some(job) = &mut self.job {
+                job.track = false;
+            }
+        }
+
+        pub fn replay_copy(
+            &mut self,
+            folder: &Path,
+            direction: Direction,
+        ) -> Option<Result<PathBuf, &'static str>> {
+            let receipt = self.receipt.as_mut()?;
+            let relative = folder.strip_prefix(&self.base).ok()?;
+            let dest = self.root.join(relative);
+            Some(
+                receipt
+                    .replay(&self.root, &dest, direction)
+                    .map(|name| folder.join(name)),
+            )
+        }
+
         pub fn dismiss(&mut self) {
             if self.job.is_none() {
                 self.stage = None;
@@ -393,6 +445,7 @@ pub mod native {
             if self.job.is_some() {
                 return;
             }
+            self.forget_copy();
             self.stage = Some(Stage::Failed);
             if self.files.is_empty() {
                 self.stage = Some(Stage::SelectFiles);
@@ -415,28 +468,37 @@ pub mod native {
             let worker = std::thread::Builder::new().spawn(move || {
                 #[cfg(load_probe)]
                 crate::gate(frame, &dest, true);
-                #[cfg(load_probe)]
+                let mut receipt = None;
                 let probe_copy = |from: &Path, to: &Path, stop: &AtomicBool| {
-                    copy_new(from, to, stop)?;
+                    if files.len() == 1 && to.parent() == Some(dest.as_path()) {
+                        let id = OnceLock::new();
+                        copy_tracking(from, to, stop, Some(&id))?;
+                        receipt = id
+                            .get()
+                            .and_then(|id| undo::Receipt::capture(&root, from, to, *id));
+                    } else {
+                        copy_new(from, to, stop)?;
+                    }
+                    #[cfg(load_probe)]
                     if from.file_name().is_some_and(|name| name == "HeldLeaf.bin") {
                         crate::gate(frame, from, true);
                     }
                     Ok(())
                 };
-                #[cfg(not(load_probe))]
-                let probe_copy = copy_new;
-                paste(&root, &files, &dest, &shared, probe_copy, || {
+                let report = paste(&root, &files, &dest, &shared, probe_copy, || {
                     shared.waiting.store(true, Ordering::Release);
                     // Wake the frame immediately, with its timer as fallback.
                     unsafe {
                         crate::PostMessageW(frame, 0, 0, 0);
                     }
                     answers.recv().unwrap_or(Choice::Cancel)
-                })
+                })?;
+                Ok((report, receipt))
             });
             match worker {
                 Ok(worker) => {
                     self.job = Some(Job {
+                        track: true,
                         progress,
                         worker,
                         reply,
@@ -476,9 +538,15 @@ pub mod native {
                 unsafe {
                     KillTimer(frame, TIMER);
                 }
-                let result = self.job.take().unwrap().worker.join();
+                let job = self.job.take().unwrap();
+                let result = job.worker.join();
                 self.stage = Some(match result {
-                    Ok(Ok(report)) => Stage::Done(report),
+                    Ok(Ok((report, receipt))) => {
+                        if job.track && report.copied == 1 && !report.cancelled {
+                            self.receipt = receipt;
+                        }
+                        Stage::Done(report)
+                    }
                     _ => Stage::Failed,
                 });
             }

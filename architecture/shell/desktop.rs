@@ -538,6 +538,9 @@ fn run_frame(
                 match result {
                     Ok(Some((next, entries))) if !changed => {
                         if next.current() != history.current() {
+                            if let Some(s) = &mut shelf {
+                                s.forget_copy();
+                            }
                             renaming.forget();
                         }
                         history = next;
@@ -703,6 +706,9 @@ fn run_frame(
                     address::set(address, history.current());
                 }
                 if mode != 1 && layout_mode == 1 {
+                    if let Some(s) = &mut shelf {
+                        s.forget_copy();
+                    }
                     renaming.forget();
                 }
                 let old_list = list;
@@ -920,6 +926,7 @@ fn run_frame(
                                         renaming.close(label, address, history.current());
                                         SetFocus(list);
                                         if old != new {
+                                            s.forget_copy();
                                             history.renamed(&old, &new);
                                             renamed = Some(new);
                                             pending =
@@ -946,7 +953,7 @@ fn run_frame(
                     {
                         renaming.close(label, address, history.current());
                     }
-                } else if matches!(event, 0x100 | 0x201 | 0x203) {
+                } else if matches!(event, 0x100 | 0x201 | 0x203 | 0x301 | 0x302) {
                     renaming.notice = None;
                 }
                 if mode == 1
@@ -1032,7 +1039,21 @@ fn run_frame(
                         if let Some(direction) = rename::shortcut(ctrl, msg[2]) {
                             if !destination_failed && !renaming.active() && msg[3] & (1 << 30) == 0
                             {
-                                if let Some((old, new)) =
+                                if let Some(result) = s.replay_copy(history.current(), direction) {
+                                    renaming.notice = Some(match result {
+                                        Ok(path) => {
+                                            pending =
+                                                Some(Action::Open(history.current().to_owned()));
+                                            if direction == rename::Direction::Redo {
+                                                renamed = Some(path);
+                                                "Copy restored"
+                                            } else {
+                                                "Copy undone"
+                                            }
+                                        }
+                                        Err(message) => message,
+                                    });
+                                } else if let Some((old, new)) =
                                     renaming.replay(s, history.current(), direction)
                                 {
                                     history.renamed(&old, &new);
