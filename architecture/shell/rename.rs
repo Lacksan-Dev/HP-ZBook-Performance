@@ -38,6 +38,100 @@ fn highlight(name: &str, directory: bool) -> usize {
     stem.encode_utf16().count()
 }
 
+use std::path::{Path, PathBuf};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileId {
+    volume: u64,
+    id: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity {
+    file: FileId,
+    created: u64,
+}
+
+struct Change {
+    before: PathBuf,
+    after: PathBuf,
+    identity: Identity,
+}
+
+#[derive(Default)]
+struct Journal {
+    done: Vec<Change>,
+    undone: Vec<Change>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Undo,
+    Redo,
+}
+
+pub fn shortcut(ctrl: bool, key: usize) -> Option<Direction> {
+    match (ctrl, key) {
+        (true, 0x5a) => Some(Direction::Undo),
+        (true, 0x59) => Some(Direction::Redo),
+        _ => None,
+    }
+}
+
+impl Journal {
+    const LIMIT: usize = 32;
+
+    fn record(&mut self, before: &Path, after: &Path, identity: Option<Identity>) {
+        if before == after {
+            return;
+        }
+        self.undone.clear();
+        let Some(identity) = identity else {
+            // Avoid undoing an older edit across an untracked mutation.
+            self.done.clear();
+            return;
+        };
+        if self.done.len() == Self::LIMIT {
+            self.done.remove(0);
+        }
+        self.done.push(Change {
+            before: before.to_owned(),
+            after: after.to_owned(),
+            identity,
+        });
+    }
+
+    fn replay(
+        &mut self,
+        direction: Direction,
+        folder: &Path,
+        apply: impl FnOnce(&Path, &str, Identity) -> Result<PathBuf, &'static str>,
+    ) -> Result<(PathBuf, PathBuf), &'static str> {
+        let (source, target, empty) = match direction {
+            Direction::Undo => (&mut self.done, &mut self.undone, "Nothing to undo"),
+            Direction::Redo => (&mut self.undone, &mut self.done, "Nothing to redo"),
+        };
+        let entry = source.last().ok_or(empty)?;
+        let (from, to) = match direction {
+            Direction::Undo => (&entry.after, &entry.before),
+            Direction::Redo => (&entry.before, &entry.after),
+        };
+        if from.parent() != Some(folder) || to.parent() != Some(folder) {
+            return Err("Folder changed");
+        }
+        let name = to
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Invalid name")?;
+        // Only a successful, identity-checked rename advances history.
+        let new = apply(from, name, entry.identity)?;
+        let old = from.clone();
+        target.push(source.pop().unwrap());
+        Ok((old, new))
+    }
+}
+
 #[cfg(windows)]
 pub mod native {
     use super::*;
@@ -48,11 +142,14 @@ pub mod native {
         fs::{File, OpenOptions},
         io,
         mem::size_of,
-        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-        path::{Path, PathBuf},
+        os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        },
     };
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetFileInformationByHandleEx(file: H, class: u32, info: *mut FileId, size: u32) -> i32;
         fn GetFinalPathNameByHandleW(file: H, buf: *mut u16, len: u32, flags: u32) -> u32;
         fn SetFileInformationByHandle(file: H, class: u32, info: *const u8, size: u32) -> i32;
     }
@@ -92,6 +189,26 @@ pub mod native {
                 directory,
             };
             draft.matches().then_some(draft)
+        }
+        // Query the exact handle being renamed. Avoid holding DELETE access
+        // across commands, which could block readers of the new path.
+        fn identity(&self) -> Option<Identity> {
+            let mut file = FileId::default();
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    self.file.as_raw_handle() as H,
+                    18, // FileIdInfo
+                    &mut file,
+                    size_of::<FileId>() as u32,
+                )
+            };
+            if ok == 0 || file.id == [0; 16] {
+                return None;
+            }
+            Some(Identity {
+                file,
+                created: self.file.metadata().ok()?.creation_time(),
+            })
         }
         fn matches(&self) -> bool {
             let expected = wide(&self.resolved);
@@ -163,10 +280,45 @@ pub mod native {
     #[derive(Default)]
     pub struct Editor {
         draft: Option<Draft>,
+        history: Journal,
         pub notice: Option<&'static str>,
     }
 
     impl Editor {
+        pub fn forget(&mut self) {
+            self.history = Journal::default();
+            self.notice = None;
+        }
+
+        pub fn replay(
+            &mut self,
+            shelf: &mut Shelf,
+            folder: &Path,
+            direction: Direction,
+        ) -> Option<(PathBuf, PathBuf)> {
+            let result = self
+                .history
+                .replay(direction, folder, |from, name, expected| {
+                    let draft = Draft::open(shelf, from).ok_or("Rename unavailable")?;
+                    if draft.identity() != Some(expected) {
+                        return Err("Source changed");
+                    }
+                    draft.apply(shelf, name)
+                });
+            match result {
+                Ok(paths) => {
+                    self.notice = Some(match direction {
+                        Direction::Undo => "Rename undone",
+                        Direction::Redo => "Rename redone",
+                    });
+                    Some(paths)
+                }
+                Err(message) => {
+                    self.notice = Some(message);
+                    None
+                }
+            }
+        }
         pub fn active(&self) -> bool {
             self.draft.is_some()
         }
@@ -190,7 +342,11 @@ pub mod native {
         pub fn commit(&mut self, shelf: &mut Shelf, field: H) -> Option<(PathBuf, PathBuf)> {
             let draft = self.draft.as_ref()?;
             match draft.apply(shelf, &address::read(field)) {
-                Ok(next) => Some((draft.original.clone(), next)),
+                Ok(next) => {
+                    self.history
+                        .record(&draft.original, &next, draft.identity());
+                    Some((draft.original.clone(), next))
+                }
                 Err(message) => {
                     self.notice = Some(message);
                     address::select(field);
@@ -211,6 +367,88 @@ pub mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ID: Identity = Identity {
+        file: FileId {
+            volume: 7,
+            id: [42; 16],
+        },
+        created: 1,
+    };
+
+    fn simulate(from: &Path, name: &str, id: Identity) -> Result<PathBuf, &'static str> {
+        assert_eq!(id, ID);
+        Ok(from.with_file_name(name))
+    }
+
+    #[test]
+    fn ctrl_shortcuts_leave_plain_keys_alone() {
+        assert_eq!(shortcut(true, 0x5a), Some(Direction::Undo));
+        assert_eq!(shortcut(true, 0x59), Some(Direction::Redo));
+        assert_eq!(shortcut(false, 0x5a), None);
+        assert_eq!(shortcut(true, 0x56), None);
+    }
+
+    #[test]
+    fn replay_requires_same_folder_and_commits_only_on_success() {
+        use Direction::*;
+        let mut log = Journal::default();
+        let dir = Path::new("dir");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let c = dir.join("c");
+        log.record(&a, &b, Some(ID));
+        log.record(&b, &c, Some(ID));
+        assert_eq!(
+            log.replay(Undo, Path::new("elsewhere"), simulate),
+            Err("Folder changed")
+        );
+        assert_eq!(
+            log.replay(Undo, dir, |_, _, _| Err("Name exists")),
+            Err("Name exists")
+        );
+        assert_eq!(
+            log.replay(Undo, dir, simulate).unwrap(),
+            (c.clone(), b.clone())
+        );
+        assert_eq!(
+            log.replay(Undo, dir, simulate).unwrap(),
+            (b.clone(), a.clone())
+        );
+        log.record(&a, &a, None);
+        assert_eq!(
+            log.replay(Redo, dir, simulate).unwrap(),
+            (a.clone(), b.clone())
+        );
+        log.record(&b, &a, Some(ID));
+        assert_eq!(log.replay(Redo, dir, simulate), Err("Nothing to redo"));
+        assert_eq!(log.replay(Undo, dir, simulate).unwrap(), (a, b));
+    }
+
+    #[test]
+    fn bounded_history_and_missing_identity_breaks_chain() {
+        use Direction::*;
+        let mut log = Journal::default();
+        let dir = Path::new("dir");
+        for i in 0..40 {
+            log.record(
+                &dir.join(i.to_string()),
+                &dir.join((i + 1).to_string()),
+                Some(ID),
+            );
+        }
+        for i in (8..40).rev() {
+            assert_eq!(
+                log.replay(Undo, dir, simulate).unwrap().1,
+                dir.join(i.to_string())
+            );
+        }
+        assert_eq!(log.replay(Undo, dir, simulate), Err("Nothing to undo"));
+        log.replay(Redo, dir, simulate).unwrap();
+        log.record(&dir.join("9"), &dir.join("new"), None);
+        assert_eq!(log.replay(Redo, dir, simulate), Err("Nothing to redo"));
+        assert_eq!(log.replay(Undo, dir, simulate), Err("Nothing to undo"));
+    }
     #[test]
     fn one_component_only() {
         for bad in [

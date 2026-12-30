@@ -80,6 +80,58 @@ if([IO.Directory]::Exists($nested) -or
    [IO.File]::ReadAllText((Join-Path $dir 'Archive.v2\leaf')) -cne 'nested'){throw 'Directory rename parity'}
 Write-Host 'RENAME PASS selection, cancel, traversal, collision, Unicode, live update, replacement and folder'
 
+# Only the load probe accepts this frame-local Ctrl shortcut simulation.
+function Send-HistoryKey([int]$key){
+    if(![Nav]::PostMessage($lists.Rust,0x8085,[intptr]$key,[intptr]1)){throw 'History delivery failed'}
+}
+$undo=0x5a
+$redo=0x59
+$archive=Join-Path $dir 'Archive.v2'
+# Another row is selected and the previous name is occupied. Leave both intact.
+[Nav]::SelectFile($lists.Rust,[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'AAA'))
+[IO.File]::WriteAllText($nested,'reserved')
+Await-View Rust $dir 6
+Send-HistoryKey $undo
+Wait-Status 'Name exists'
+if([IO.File]::ReadAllText($nested) -cne 'reserved' -or
+   [IO.File]::ReadAllText((Join-Path $archive 'leaf')) -cne 'nested'){throw 'Undo collision changed data'}
+[IO.File]::Move($nested,(Join-Path $dir 'reserved'))
+Send-HistoryKey $undo
+Wait-Status 'Rename undone'
+Wait-Renamed $dir 'Folder.v1' 6 $true
+if([IO.File]::ReadAllText((Join-Path $nested 'leaf')) -cne 'nested'){throw 'Undo lost child'}
+Send-HistoryKey $redo
+Wait-Status 'Rename redone'
+Wait-Renamed $dir 'Archive.v2' 6 $true
+
+# Replace the directory with another directory at exactly the same path.
+$heldFolder=Join-Path $dir 'held'
+[IO.Directory]::Move($archive,$heldFolder)
+$null=[IO.Directory]::CreateDirectory($archive)
+[IO.File]::WriteAllText((Join-Path $archive 'leaf'),'other')
+Await-View Rust $dir 7
+Send-HistoryKey $undo
+Wait-Status 'Source changed'
+if([IO.Directory]::Exists($nested) -or [IO.File]::ReadAllText((Join-Path $archive 'leaf')) -cne 'other' -or
+    [IO.File]::ReadAllText((Join-Path $heldFolder 'leaf')) -cne 'nested'){throw 'Undo renamed a replacement'}
+[IO.Directory]::Move($archive,(Join-Path $dir 'other'))
+[IO.Directory]::Move($heldFolder,$archive)
+Send-HistoryKey $undo
+Wait-Status 'Rename undone'
+Wait-Renamed $dir 'Folder.v1' 7 $true
+Start-RenameEdit 'Folder.v1'
+Set-AddressText 'Branch'
+Send-Key $address 13
+Wait-Renamed $dir 'Branch' 7 $true
+Send-HistoryKey $redo
+Wait-Status 'Nothing to redo'
+Assert-Selection 'Branch'
+Visit-Transfer (Join-Path $dir 'Branch') 1
+Send-HistoryKey $undo
+Wait-Status 'Nothing to undo'
+if([IO.File]::ReadAllText((Join-Path $dir 'Branch\leaf')) -cne 'nested'){throw 'Branch lost child'}
+Write-Host 'UNDO PASS collision retry, folder identity, replacement refusal, reselection, redo and scope'
+
 # Alternate order, prepare both sides before timing, observe identical on-disk results.
 $shell=New-Object -ComObject Shell.Application
 foreach($trial in 0..10){
@@ -120,10 +172,38 @@ foreach($trial in 0..10){
         }finally{
             $Rows.Add([pscustomobject]@{operation='RenameFile';variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
         }
+        # Reverse the same successful rename. The Shell reference uses a
+        # prepared inverse operation, independent of Explorer's global undo.
+        $timer.Reset()
+        $status='failed'
+        try{
+            if($side -eq 'ShellCOM'){
+                $item=$shell.NameSpace($dir).ParseName('Zulu')
+                if(!$item){throw 'Missing inverse Shell item'}
+            }
+            $timer.Start()
+            if($side -eq 'Rust'){Send-HistoryKey $undo}else{$item.Name='Alpha'}
+            while($true){
+                try{
+                    if(![IO.File]::Exists($next) -and [IO.File]::ReadAllText($old) -ceq 'payload' -and
+                       [IO.File]::ReadAllText($other) -ceq 'unchanged'){break}
+                }catch [IO.IOException]{}
+                if($timer.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Undo timeout $side"}
+                [Threading.Thread]::Sleep(1)
+            }
+            $timer.Stop()
+            Wait-Renamed $dir 'Alpha' 2 ($side -eq 'Rust')
+            if($side -eq 'Rust'){Wait-Status 'Rename undone'}
+            $status='ok'
+        }finally{
+            $Rows.Add([pscustomobject]@{operation='UndoRename';variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+        }
     }
 }
-foreach($side in 'Rust','ShellCOM'){
-    $a=@($Rows|Where-Object {$_.operation -eq 'RenameFile' -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
-    if($a.Count -ne 10){throw 'Incomplete rename pairs'}
-    Write-Host "RENAME $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+foreach($operationName in 'RenameFile','UndoRename'){
+    foreach($side in 'Rust','ShellCOM'){
+        $a=@($Rows|Where-Object {$_.operation -eq $operationName -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 10){throw "Incomplete $operationName pairs"}
+        Write-Host "RENAME $operationName $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    }
 }

@@ -537,6 +537,9 @@ fn run_frame(
                 });
                 match result {
                     Ok(Some((next, entries))) if !changed => {
+                        if next.current() != history.current() {
+                            renaming.forget();
+                        }
                         history = next;
                         loaded = Some(entries);
                         mode = 1;
@@ -698,6 +701,9 @@ fn run_frame(
                 }
                 if mode == 1 && !live {
                     address::set(address, history.current());
+                }
+                if mode != 1 && layout_mode == 1 {
+                    renaming.forget();
                 }
                 let old_list = list;
                 let had_focus = GetFocus() == old_list;
@@ -1020,6 +1026,22 @@ fn run_frame(
                             && GetKeyState(0x11) < 0
                             && GetKeyState(0x12) >= 0
                             && GetKeyState(0x10) >= 0;
+                        // The probe posts a Ctrl chord to this list only.
+                        #[cfg(load_probe)]
+                        let ctrl = ctrl || event == 0x8085;
+                        if let Some(direction) = rename::shortcut(ctrl, msg[2]) {
+                            if !destination_failed && !renaming.active() && msg[3] & (1 << 30) == 0
+                            {
+                                if let Some((old, new)) =
+                                    renaming.replay(s, history.current(), direction)
+                                {
+                                    history.renamed(&old, &new);
+                                    renamed = Some(new);
+                                    pending = Some(Action::Open(history.current().to_owned()));
+                                }
+                            }
+                            continue;
+                        }
                         let command = match (event, msg[2]) {
                             (0x100, 0x43) if ctrl => Some(true),
                             (0x100, 0x56) if ctrl => Some(false),
@@ -1037,6 +1059,7 @@ fn run_frame(
                                         view.indices(list, paths.len())
                                     });
                                 } else if !destination_failed {
+                                    renaming.forget();
                                     s.paste(frame, history.current());
                                 }
                             }
