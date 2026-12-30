@@ -27,6 +27,7 @@ use notifications::Notice;
 mod placement;
 mod program_watch;
 mod programs;
+mod rename;
 mod resume;
 mod search_ui;
 mod settings;
@@ -297,6 +298,8 @@ fn run_frame(
     unsafe {
         let scoped = area.is_some();
         let mut pending = None;
+        let mut renaming = rename::native::Editor::default();
+        let mut renamed: Option<PathBuf> = None;
         let create = |class: &str, label: &str, style: u32, x, y, w, h, parent, id| {
             CreateWindowExW(
                 0,
@@ -479,7 +482,12 @@ fn run_frame(
                 && !unavailable
                 && (action.is_some() || (dirty && mode != 1))
             {
-                history.remember_rows(&paths, &view.indices(list, paths.len()));
+                // After F2 the old rows still carry the previous name until the read completes.
+                if let Some(new) = renamed.take() {
+                    history.remember(Some(&new));
+                } else {
+                    history.remember_rows(&paths, &view.indices(list, paths.len()));
+                }
             }
             let mut outcome = None;
             if dirty {
@@ -868,6 +876,7 @@ fn run_frame(
                 (Status::Items(_) | Status::Selected(_), Some(stage)) => Status::Transfer(stage),
                 _ => status,
             };
+            let status = renaming.notice.map(Status::Rename).unwrap_or(status);
             region.update(frame, status_label, status);
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
                 break;
@@ -894,6 +903,68 @@ fn run_frame(
                 TranslateMessage(msg.as_ptr());
                 DispatchMessageW(msg.as_ptr());
                 continue;
+            }
+            if let Some(s) = &mut shelf {
+                if renaming.active() {
+                    if h == address && event == 0x100 {
+                        match msg[2] {
+                            13 => {
+                                if msg[3] & (1 << 30) == 0 {
+                                    if let Some((old, new)) = renaming.commit(s, address) {
+                                        renaming.close(label, address, history.current());
+                                        SetFocus(list);
+                                        if old != new {
+                                            history.renamed(&old, &new);
+                                            renamed = Some(new);
+                                            pending =
+                                                Some(Action::Open(history.current().to_owned()));
+                                        }
+                                    }
+                                }
+                            }
+                            9 | 27 => {
+                                renaming.close(label, address, history.current());
+                                SetFocus(list);
+                            }
+                            _ => {
+                                TranslateMessage(msg.as_ptr());
+                                DispatchMessageW(msg.as_ptr());
+                            }
+                        }
+                        continue;
+                    }
+                    if (h != address
+                        && matches!(event, 0x100 | 0x201 | 0x203 | 0x204 | 0x301 | 0x302))
+                        || event == 0x104
+                        || (h == frame && event == keyboard::native::CLICK)
+                    {
+                        renaming.close(label, address, history.current());
+                    }
+                } else if matches!(event, 0x100 | 0x201 | 0x203) {
+                    renaming.notice = None;
+                }
+                if mode == 1
+                    && h == list
+                    && event == 0x100
+                    && msg[2] == 0x71
+                    && !loading
+                    && !awaiting_first
+                    && !unavailable
+                    && !destination_failed
+                    && GetKeyState(0x11) >= 0
+                    && GetKeyState(0x12) >= 0
+                    && GetKeyState(0x10) >= 0
+                {
+                    if msg[3] & (1 << 30) == 0 {
+                        let path = if view.count(list) == 1 {
+                            paths.get(view.selected(list, true))
+                        } else {
+                            None
+                        };
+                        renaming.begin(s, path, label, address);
+                    }
+                    continue;
+                }
             }
             if event == 0x100
                 && keyboard::native::navigate(frame, h, list, msg[2], msg[3] & (1 << 30) != 0)

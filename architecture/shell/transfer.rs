@@ -322,6 +322,25 @@ pub mod native {
             })
         }
 
+        pub fn source(&self, path: &Path) -> Option<(PathBuf, bool)> {
+            if self.job.is_some() {
+                return None;
+            }
+            let relative = path.strip_prefix(&self.base).ok()?;
+            if relative.as_os_str().is_empty()
+                || relative
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return None;
+            }
+            inspect(&self.root, &self.root.join(relative)).ok()
+        }
+        pub fn renamed(&mut self, old: &Path, new: &Path) {
+            for path in &mut self.files {
+                crate::navigation::rebase(path, old, new);
+            }
+        }
         pub fn dismiss(&mut self) {
             if self.job.is_none() {
                 self.stage = None;

@@ -270,4 +270,5 @@ try{
     Write-Host 'KEEP PASS original and numbered folder with nested byte parity'
     if(!(Test-Tree $treeInput)){throw 'Source tree changed'}
     Write-Host 'TREE PASS descendant refusal, nested byte parity, empty folder, conflict skip'
+    & "$PSScriptRoot/rename-test.ps1" -Fixture $fixture -Rows $Rows
 }finally{Close-Host $app}

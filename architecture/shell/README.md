@@ -16,9 +16,17 @@ The Windows monitor job uses the release preview, checks the focused child throu
 
 In the folder list, virtual report or desktop grid, use Ctrl+click for individual items, Shift for a range and Ctrl+A for all visible entries in the folder. Escape clears a group. Enter and double-click require a single selected item. Programs and Windows use a separate single-selection list.
 
-The preview remembers full paths per visit and restores surviving items after refresh, reordering and history navigation. A new item at the same path shares that identity. Renamed paths drop out. The focused selected item sets the new range anchor. The live label shows the group count unless a loading or failure message takes priority.
+The preview remembers full paths per visit and restores surviving items after refresh, reordering and history navigation. A new item at the same path shares that identity. Externally renamed paths drop out. The focused selected item sets the new range anchor. The live label shows the group count unless a loading or failure message takes priority.
 
 The hosted Windows navigation test records `RangeStatus` in `navigation.csv`. It sends a native range selection for 32 of 128 rows and polls the label, with one warmup and 20 measured trials. This Rust-only measurement includes message delivery and polling. Physical keyboard input, screen painting and assistive technology speech are outside the timing interval.
+
+## Experimental file rename
+
+F2 works in the file list only in the disposable `--copy-lab` session described below. Select one ordinary file or folder and press F2. The address field switches to Rename, preserving native text editing and IME handling. A file's last extension stays outside the selection. A folder name or single leading-dot name starts fully selected. Enter applies the edit. Escape or Tab discards it. To reverse a successful edit, rename the item back while the old name remains free.
+
+The preview holds an open handle across the edit, rechecks its path on Enter and requests a same-directory rename with replacement disabled. Invalid names, existing destinations (including case-only changes on ordinary Windows volumes), moved sources and active copy jobs block the operation. Successful edits update selection, visited folders and staged copy paths. Use a trusted local tree with stable parent directories. Component checks and the final operation run synchronously and separate checks leave a race if another process swaps a parent directory. Ordinary launches keep rename disabled.
+
+The hosted Windows test covers multi-selection, invalid input, collision, cancellation, insertion during editing, Unicode, source replacement and a populated folder. `RenameFile` in `navigation.csv` alternates one warm-up pair and ten measured pairs in fresh two-file folders. Both sides keep a Rust preview watching. Timing starts at posted Enter or Shell.Application FolderItem.Name assignment after preparation and ends when Alpha disappears, Zulu has the payload and Middle retains its bytes. This includes delivery and polling, with a 1 ms sleep on retries. List refresh and Rust selection checks follow timing. The API comparison excludes typing, painting and standalone Explorer interaction. Retain trial zero and failures. The reported p95 uses nearest rank.
 
 ## Experimental file copy
 

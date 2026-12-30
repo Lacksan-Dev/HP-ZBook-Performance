@@ -24,6 +24,16 @@ pub struct History {
     cursor: usize,
 }
 const LIMIT: usize = 64;
+
+pub fn rebase(path: &mut PathBuf, old: &Path, new: &Path) {
+    if let Ok(rest) = path.strip_prefix(old) {
+        *path = if rest.as_os_str().is_empty() {
+            new.to_owned()
+        } else {
+            new.join(rest)
+        };
+    }
+}
 impl History {
     pub fn new(folder: PathBuf) -> Self {
         Self {
@@ -42,6 +52,16 @@ impl History {
     }
     pub fn can_forward(&self) -> bool {
         self.cursor + 1 < self.visits.len()
+    }
+    pub fn renamed(&mut self, old: &Path, new: &Path) {
+        for visit in &mut self.visits {
+            rebase(&mut visit.folder, old, new);
+            if visit.selection.iter().any(|p| p.starts_with(old)) {
+                for path in Arc::make_mut(&mut visit.selection) {
+                    rebase(path, old, new);
+                }
+            }
+        }
     }
     pub fn remember(&mut self, selection: Option<&PathBuf>) {
         self.visits[self.cursor].selection = selection.into_iter().cloned().collect();
@@ -166,6 +186,23 @@ mod tests {
         assert_eq!(h.selected_rows(&original), [1]);
         h.navigate(Back, ok).unwrap();
         assert!(h.selected_rows(&original).is_empty());
+    }
+    #[test]
+    fn rename_rebases_forward_visits_and_selection_by_component() {
+        let mut h = History::new("root".into());
+        let paths = ["root/a".into(), "root/ab".into()];
+        h.remember_rows(&paths, &[0, 1]);
+        h.navigate(Open("root/a/child".into()), ok).unwrap();
+        h.navigate(Back, ok).unwrap();
+        let snapshot = h.clone();
+        h.renamed(Path::new("root/a"), Path::new("root/z"));
+        assert_eq!(
+            h.selected_rows(&["root/ab".into(), "root/z".into()]),
+            [1, 0]
+        );
+        assert_eq!(snapshot.selected_rows(&paths), [0, 1]);
+        h.navigate(Forward, ok).unwrap();
+        assert_eq!(h.current(), Path::new("root/z/child"));
     }
     #[test]
     fn rollback_and_branch() {
