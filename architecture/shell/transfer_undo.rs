@@ -55,7 +55,10 @@ pub(super) use native::Receipt;
 
 #[cfg(windows)]
 mod native {
-    use super::super::checked;
+    use super::super::{
+        checked,
+        replay::{slots, Context},
+    };
     use super::{eligible, relocate, snapshot, Failure, MAX_BYTES, MAX_FILES};
     use crate::rename::{
         native::{file_id, matches_path, move_exclusive},
@@ -111,14 +114,17 @@ mod native {
 
     // Reserve a new directory. Existing folders, including reparse points,
     // never become a recovery destination.
-    fn reserve(root: &Path) -> Option<PathBuf> {
+    fn reserve(root: &Path, slot: &mut usize) -> Option<PathBuf> {
         if checked(root, root, true).ok()? != root {
             return None;
         }
-        for index in 1..=128 {
+        for index in slots(*slot) {
             let dir = root.join(format!("Lacksan Undo {index}"));
             match fs::create_dir(&dir) {
-                Ok(()) => return Some(dir),
+                Ok(()) => {
+                    *slot = index % 128;
+                    return Some(dir);
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return None,
             }
@@ -179,6 +185,7 @@ mod native {
             root: &Path,
             folder: &Path,
             direction: Direction,
+            context: &mut Context,
         ) -> Result<Vec<OsString>, &'static str> {
             if self.split {
                 return Err("Check both folders");
@@ -194,6 +201,7 @@ mod native {
             let mut names = Vec::new();
             let mut pins = Vec::new();
             for entry in &self.entries {
+                context.gate.check()?;
                 if entry.original.parent() != Some(folder) {
                     return Err("Folder changed");
                 }
@@ -213,9 +221,20 @@ mod native {
                 pins.push((file, from));
                 names.push(name);
             }
-            // Validate the whole source set before allocating any recovery directory.
+            #[cfg(load_probe)]
+            {
+                match folder.file_name().and_then(|name| name.to_str()) {
+                    Some("HeldRecovery") => crate::hold_probe(context.frame, 7),
+                    Some("LeaveRecovery") => crate::hold_probe(context.frame, 8),
+                    _ => {}
+                }
+                context.stamp();
+            }
+            // Cancellation must win before even reserving a directory.
+            context.gate.commit()?;
             if self.recovery.is_none() {
-                self.recovery = Some(reserve(root).ok_or("Recovery unavailable")?);
+                self.recovery =
+                    Some(reserve(root, &mut context.slot).ok_or("Recovery unavailable")?);
             }
             let parent = if self.parked {
                 folder
@@ -235,6 +254,8 @@ mod native {
                 }
                 moves.push((file, from, target));
             }
+            #[cfg(load_probe)]
+            context.stamp();
             match relocate(&moves, |file, path| {
                 move_exclusive(file.as_raw_handle() as isize, path)
             }) {

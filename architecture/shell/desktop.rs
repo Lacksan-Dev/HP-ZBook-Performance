@@ -178,11 +178,6 @@ fn activate(t: &Task) {
 // the test releases it. No user input hooks, disk markers or process settings.
 #[cfg(load_probe)]
 fn gate(frame: H, path: &Path, copying: bool) {
-    #[link(name = "user32")]
-    extern "system" {
-        fn SetPropW(h: H, key: *const u16, value: H) -> i32;
-        fn GetPropW(h: H, key: *const u16) -> H;
-    }
     let id = match path.file_name().and_then(|s| s.to_str()) {
         Some("SlowEscape") => 1,
         Some("SlowReplace") => 2,
@@ -191,6 +186,16 @@ fn gate(frame: H, path: &Path, copying: bool) {
         Some("HeldLeaf.bin") if copying => 6,
         _ => return,
     };
+    hold_probe(frame, id);
+}
+
+#[cfg(load_probe)]
+fn hold_probe(frame: H, id: H) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetPropW(h: H, key: *const u16, value: H) -> i32;
+        fn GetPropW(h: H, key: *const u16) -> H;
+    }
     let flag = wide("Lacksan.Probe.State");
     let release = wide("Lacksan.Probe.Release");
     unsafe {
@@ -466,6 +471,35 @@ fn run_frame(
                     control.save(history);
                     DestroyWindow(frame);
                     break;
+                }
+            }
+            // A late replay must never replace a newer navigation request or draft.
+            if let Some((direction, result)) = shelf.as_mut().and_then(|s| s.take_replay(frame)) {
+                if mode == 1
+                    && !dirty
+                    && pending.is_none()
+                    && address_request.is_none()
+                    && !loader.as_ref().is_some_and(|worker| worker.busy())
+                {
+                    renaming.notice = Some(match result {
+                        Ok(restored) => {
+                            if GetFocus() != address
+                                && GetCapture() == 0
+                                && address::read(address) == history.current().to_string_lossy()
+                            {
+                                pending = Some(Action::Open(history.current().to_owned()));
+                                if direction == rename::Direction::Redo {
+                                    restored_selection = Some(restored);
+                                }
+                            }
+                            if direction == rename::Direction::Redo {
+                                "Copy restored"
+                            } else {
+                                "Copy undone"
+                            }
+                        }
+                        Err(message) => message,
+                    });
                 }
             }
             alerts.sync();
@@ -1039,20 +1073,10 @@ fn run_frame(
                         if let Some(direction) = rename::shortcut(ctrl, msg[2]) {
                             if !destination_failed && !renaming.active() && msg[3] & (1 << 30) == 0
                             {
-                                if let Some(result) = s.replay_copy(history.current(), direction) {
-                                    renaming.notice = Some(match result {
-                                        Ok(restored) => {
-                                            pending =
-                                                Some(Action::Open(history.current().to_owned()));
-                                            if direction == rename::Direction::Redo {
-                                                restored_selection = Some(restored);
-                                                "Copy restored"
-                                            } else {
-                                                "Copy undone"
-                                            }
-                                        }
-                                        Err(message) => message,
-                                    });
+                                if let Some(started) =
+                                    s.replay_copy(frame, history.current(), direction)
+                                {
+                                    renaming.notice = started.err();
                                 } else if let Some((old, new)) =
                                     renaming.replay(s, history.current(), direction)
                                 {

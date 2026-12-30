@@ -9,6 +9,8 @@ use std::{
 #[path = "transfer_conflict.rs"]
 mod conflict;
 use conflict::{Choice, Conflicts};
+#[path = "transfer_replay.rs"]
+mod replay;
 #[path = "transfer_tree.rs"]
 mod tree;
 #[path = "transfer_undo.rs"]
@@ -32,6 +34,7 @@ pub enum Stage {
     Running(usize, usize),
     Folder(usize),
     Stopping,
+    Recovery(&'static str),
     Done(Report),
     Failed,
 }
@@ -44,6 +47,7 @@ impl Stage {
             Self::TooMany => format!("Limit: {LIMIT} items"),
             Self::Running(i, n) => format!("Copying {i}/{n}"),
             Self::Folder(n) => format!("Folder, {n} staged"),
+            Self::Recovery(label) => label.into(),
             Self::Stopping => "Stopping copy".into(),
             Self::Done(r) if r.cancelled => format!("Stopped, {} copied", r.copied),
             Self::Done(r) if r.failed > 0 => format!("{} copied, {} failed", r.copied, r.failed),
@@ -316,6 +320,8 @@ pub mod native {
         root: PathBuf,
         files: Vec<PathBuf>,
         job: Option<Job>,
+        recovery: Option<replay::Replay>,
+        slot: usize,
         receipt: Option<undo::Receipt>,
         stage: Option<Stage>,
     }
@@ -347,13 +353,15 @@ pub mod native {
                 root,
                 files: vec![],
                 job: None,
+                recovery: None,
+                slot: 0,
                 receipt: None,
                 stage: None,
             })
         }
 
         pub fn source(&self, path: &Path) -> Option<(PathBuf, bool)> {
-            if self.job.is_some() {
+            if self.job.is_some() || self.recovery.is_some() {
                 return None;
             }
             let relative = path.strip_prefix(&self.base).ok()?;
@@ -373,6 +381,10 @@ pub mod native {
         }
         pub fn forget_copy(&mut self) {
             self.receipt = None;
+            if let Some(recovery) = &mut self.recovery {
+                recovery.track = false;
+                recovery.gate.cancel();
+            }
             if let Some(job) = &mut self.job {
                 job.track = false;
             }
@@ -380,17 +392,53 @@ pub mod native {
 
         pub fn replay_copy(
             &mut self,
+            frame: H,
             folder: &Path,
             direction: Direction,
-        ) -> Option<Result<Vec<PathBuf>, &'static str>> {
-            let receipt = self.receipt.as_mut()?;
+        ) -> Option<Result<(), &'static str>> {
+            if self.recovery.is_some() || self.job.is_some() {
+                return Some(Ok(()));
+            }
+            self.receipt.as_ref()?;
             let relative = folder.strip_prefix(&self.base).ok()?;
-            let dest = self.root.join(relative);
-            Some(
-                receipt
-                    .replay(&self.root, &dest, direction)
-                    .map(|names| names.into_iter().map(|name| folder.join(name)).collect()),
-            )
+            if unsafe { SetTimer(frame, TIMER, 50, 0) } == 0 {
+                return Some(Err("Recovery unavailable"));
+            }
+            self.stage = None;
+            let result = replay::Replay::start(
+                frame,
+                self.root.clone(),
+                folder.to_owned(),
+                self.root.join(relative),
+                direction,
+                self.slot,
+                &mut self.receipt,
+            );
+            Some(match result {
+                Ok(task) => {
+                    self.recovery = Some(task);
+                    Ok(())
+                }
+                Err(e) => {
+                    unsafe {
+                        KillTimer(frame, TIMER);
+                    }
+                    Err(e)
+                }
+            })
+        }
+
+        pub fn take_replay(
+            &mut self,
+            frame: H,
+        ) -> Option<(Direction, Result<Vec<PathBuf>, &'static str>)> {
+            let task = self.recovery.as_mut()?;
+            let result = task.take(&mut self.receipt, &mut self.slot)?;
+            unsafe {
+                KillTimer(frame, TIMER);
+            }
+            let finished = self.recovery.take().unwrap();
+            finished.track.then_some((finished.direction, result))
         }
 
         pub fn dismiss(&mut self) {
@@ -399,6 +447,10 @@ pub mod native {
             }
         }
         pub fn cancel(&mut self) -> bool {
+            if let Some(task) = &self.recovery {
+                task.gate.cancel();
+                return true;
+            }
             if let Some(job) = &self.job {
                 job.stop();
                 self.stage = Some(Stage::Stopping);
@@ -413,7 +465,7 @@ pub mod native {
             count: usize,
             indices: impl FnOnce() -> Vec<usize>,
         ) {
-            if self.job.is_some() {
+            if self.job.is_some() || self.recovery.is_some() {
                 return;
             }
             self.files.clear();
@@ -442,7 +494,7 @@ pub mod native {
         }
 
         pub fn paste(&mut self, frame: H, dest: &Path) {
-            if self.job.is_some() {
+            if self.job.is_some() || self.recovery.is_some() {
                 return;
             }
             self.forget_copy();
@@ -514,6 +566,9 @@ pub mod native {
         }
 
         pub fn poll(&mut self, frame: H) -> Option<Stage> {
+            if let Some(task) = &self.recovery {
+                return task.track.then(|| Stage::Recovery(task.gate.label()));
+            }
             if let Some(job) = &self.job {
                 if job.progress.waiting.swap(false, Ordering::Acquire)
                     && !job.progress.stop.load(Ordering::Relaxed)
