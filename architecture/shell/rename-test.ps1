@@ -430,3 +430,5 @@ foreach($metric in 'F2Dispatch','F2Work','F2Delivery','F2Ready'){
         Write-Host "WORKER $metric $side n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
     }
 }
+
+& "$PSScriptRoot/rename-refresh-test.ps1" -Fixture $Fixture -Rows $Rows

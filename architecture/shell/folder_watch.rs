@@ -89,6 +89,8 @@ impl Drop for Watch {
 }
 fn run(frame: H, shared: Arc<Shared>) {
     let commands = [shared.stop.0, shared.changed.0];
+    #[cfg(load_probe)]
+    let mut held = false;
     loop {
         let (generation, path) = {
             let Ok(state) = shared.state.lock() else {
@@ -112,6 +114,12 @@ fn run(frame: H, shared: Arc<Shared>) {
             super::gate(frame, &path, false);
         }
         let entries = folder_items::read(&path, || Ok(()));
+        #[cfg(load_probe)]
+        if !held && path.ends_with("RefreshRace") {
+            held = true;
+            // Pause an old snapshot before its generation is checked.
+            super::hold_probe(frame, 15);
+        }
         let delay = if armed && entries.as_ref().is_ok_and(|rows| !rows.public_unavailable) {
             30_000
         } else {

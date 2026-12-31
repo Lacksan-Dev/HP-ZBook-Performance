@@ -396,6 +396,56 @@ impl View {
         }
         plain
     }
+    // Only plain list boxes own a mutable, single-root snapshot. The grid
+    // and virtual report still use their full population paths.
+    pub unsafe fn rename_row(
+        &self,
+        list: H,
+        rows: &mut Snapshot,
+        folder: &std::path::Path,
+        old: &std::path::Path,
+        new: &std::path::Path,
+    ) -> bool {
+        if self.active || super::folder_items::desktop(folder).is_some() {
+            return false;
+        }
+        let Some(rows) = Rc::get_mut(rows) else {
+            return false;
+        };
+        let Some(plan) = super::folder_items::rename_row(rows, folder, old, new) else {
+            return false;
+        };
+        let Some(name) = new.file_name() else {
+            return false;
+        };
+        if SendMessageW(list, 0x18b, 0, 0) != rows.len() as H {
+            return false;
+        }
+        const LB_INSERTSTRING: u32 = 0x181;
+        const LB_DELETESTRING: u32 = 0x182;
+        SendMessageW(list, 0xb, 0, 0);
+        let index = if plan.insert == rows.len() {
+            usize::MAX
+        } else {
+            plan.insert
+        };
+        let inserted = SendMessageW(list, LB_INSERTSTRING, index, wide(name).as_ptr() as H);
+        let changed = inserted == plan.insert as H
+            && SendMessageW(list, LB_DELETESTRING, plan.remove, 0) >= 0;
+        if changed {
+            rows.remove(plan.source);
+            rows.insert(plan.selected, new.to_owned());
+            self.mark_all(list, false);
+            self.restore(list, &[plan.selected], rows.len());
+        } else if inserted >= 0 {
+            SendMessageW(list, LB_DELETESTRING, inserted as usize, 0);
+        }
+        SendMessageW(list, 0xb, 1, 0);
+        super::InvalidateRect(list, null(), 1);
+        super::UpdateWindow(list);
+        changed && self.count(list) == 1 && self.selected(list, true) == plan.selected
+    }
+
     // A double-click on empty space must never launch a retained selection.
     pub unsafe fn hit_selected(&self, list: H, point: usize, index: usize) -> bool {
         if !self.showing_grid {

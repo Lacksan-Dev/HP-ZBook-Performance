@@ -134,6 +134,30 @@ pub fn read(path: &Path, check: impl FnMut() -> io::Result<()>) -> io::Result<Li
     listing(path, desktop(path).is_some(), shared(path), check)
 }
 
+// Single-root listings are sorted by full path. Insert the replacement
+// before removing the source so a failed native allocation leaves it intact.
+#[derive(Debug, PartialEq)]
+pub struct RowMove {
+    pub source: usize,
+    pub insert: usize,
+    pub remove: usize,
+    pub selected: usize,
+}
+
+pub fn rename_row(rows: &[PathBuf], folder: &Path, old: &Path, new: &Path) -> Option<RowMove> {
+    if old.parent() != Some(folder) || new.parent() != Some(folder) {
+        return None;
+    }
+    let from = rows.binary_search_by(|p| p.as_path().cmp(old)).ok()?;
+    let insert = rows.binary_search_by(|p| p.as_path().cmp(new)).err()?;
+    Some(RowMove {
+        source: from,
+        insert,
+        remove: from + usize::from(insert <= from),
+        selected: insert - usize::from(from < insert),
+    })
+}
+
 #[cfg(test)]
 impl From<Vec<PathBuf>> for Listing {
     fn from(paths: Vec<PathBuf>) -> Self {
@@ -147,6 +171,46 @@ impl From<Vec<PathBuf>> for Listing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_moves_match_a_full_sort_in_both_directions() {
+        let root = Path::new("fixture");
+        let items: Vec<_> = ["A", "C", "E", "G"].map(|name| root.join(name)).into();
+        for old in &items {
+            for name in ["0", "B", "D", "F", "Z", "東京"] {
+                let new = root.join(name);
+                let plan = rename_row(&items, root, old, &new).unwrap();
+                let mut control = items.clone();
+                control[items.binary_search(old).unwrap()] = new.clone();
+                control.sort_unstable();
+                assert_eq!(&items[plan.source], old);
+                let mut actual = items.clone();
+                actual.insert(plan.insert, new.clone());
+                assert_eq!(&actual.remove(plan.remove), old);
+                assert_eq!(actual, control);
+                assert_eq!(actual[plan.selected], new);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_unrelated_changes_require_a_scan() {
+        let root = Path::new("fixture");
+        let a = root.join("A");
+        let b = root.join("B");
+        let c = root.join("C");
+        let rows = [a.clone(), b.clone()];
+        for (old, new) in [
+            (&c, &a),
+            (&a, &b),
+            (&a, &a),
+            (&a, &PathBuf::from("other/C")),
+        ] {
+            assert_eq!(rename_row(&rows, root, old, new), None);
+        }
+        assert_eq!(rename_row(&rows, Path::new("other"), &a, &c), None);
+        assert_eq!(rename_row(&[], root, &a, &c), None);
+    }
 
     #[test]
     fn public_is_optional_and_collision_replacement_has_a_new_identity() {

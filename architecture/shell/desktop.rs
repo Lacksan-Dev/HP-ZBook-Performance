@@ -190,6 +190,19 @@ fn gate(frame: H, path: &Path, copying: bool) {
 }
 
 #[cfg(load_probe)]
+unsafe fn report_refresh(frame: H, start: &mut Option<std::time::Instant>, mode: H) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetPropW(h: H, key: *const u16, value: H) -> i32;
+    }
+    if let Some(start) = start.take() {
+        let micros = start.elapsed().as_micros() as H;
+        SetPropW(frame, wide("Lacksan.Edit.ViewUs").as_ptr(), micros + 1);
+        SetPropW(frame, wide("Lacksan.Edit.ViewMode").as_ptr(), mode);
+    }
+}
+
+#[cfg(load_probe)]
 fn hold_probe(frame: H, id: H) {
     #[link(name = "user32")]
     extern "system" {
@@ -447,6 +460,8 @@ fn run_frame(
         let mut submitted: Option<String> = None;
         let mut following = false;
         let mut folder_ready = false;
+        #[cfg(load_probe)]
+        let mut view_start: Option<std::time::Instant> = None;
         // An empty placeholder has no selection to commit to history.
         let mut awaiting_first = false;
         let mut unavailable = false;
@@ -473,6 +488,7 @@ fn run_frame(
                     break;
                 }
             }
+            let mut renamed_row = None;
             if let Some(s) = &mut shelf {
                 if let Some((old, new, visible)) =
                     renaming.poll(frame, s, label, address, history.current())
@@ -489,8 +505,7 @@ fn run_frame(
                             && address_request.is_none()
                             && !loader.as_ref().is_some_and(|w| w.busy())
                         {
-                            restored_selection = Some(vec![new]);
-                            pending = Some(Action::Open(history.current().to_owned()));
+                            renamed_row = Some((old, new));
                         }
                     }
                 }
@@ -510,13 +525,13 @@ fn run_frame(
                     let refresh = GetFocus() != address
                         && GetCapture() == 0
                         && address::read(address) == history.current().to_string_lossy();
-                    if result.is_ok() && refresh {
-                        pending = Some(Action::Open(history.current().to_owned()));
-                    }
                     renaming.notice = Some(match result {
                         Ok(Replayed::Paste(restored)) => {
-                            if refresh && redo {
-                                restored_selection = Some(restored);
+                            if refresh {
+                                pending = Some(Action::Open(history.current().to_owned()));
+                                if redo {
+                                    restored_selection = Some(restored);
+                                }
                             }
                             if redo {
                                 "Copy restored"
@@ -524,9 +539,9 @@ fn run_frame(
                                 "Copy undone"
                             }
                         }
-                        Ok(Replayed::Rename { new, .. }) => {
+                        Ok(Replayed::Rename { old, new, .. }) => {
                             if refresh {
-                                restored_selection = Some(vec![new]);
+                                renamed_row = Some((old, new));
                             }
                             if redo {
                                 "Rename redone"
@@ -536,6 +551,44 @@ fn run_frame(
                         }
                         Err(message) => message,
                     });
+                }
+            }
+            if let Some((old, new)) = renamed_row {
+                #[cfg(load_probe)]
+                let allow_row = {
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn GetPropW(h: H, key: *const u16) -> H;
+                    }
+                    let policy = GetPropW(frame, wide("Lacksan.Edit.Refresh").as_ptr());
+                    view_start = (policy > 0).then(std::time::Instant::now);
+                    policy != 1
+                };
+                #[cfg(not(load_probe))]
+                let allow_row = true;
+                let updated = allow_row
+                    && !awaiting_first
+                    && !unavailable
+                    && !destination_failed
+                    && GetCapture() == 0
+                    && list == files
+                    && folders.as_ref().is_some_and(|watch| {
+                        if !view.rename_row(list, &mut paths, history.current(), &old, &new) {
+                            return false;
+                        }
+                        // Retire queued pre-rename snapshots and reconcile concurrent
+                        // external changes with a fresh background enumeration.
+                        watch.follow(Some(history.current()));
+                        true
+                    });
+                if updated {
+                    history.remember(Some(&new));
+                    folder_ready = false;
+                    #[cfg(load_probe)]
+                    report_refresh(frame, &mut view_start, 2);
+                } else {
+                    restored_selection = Some(vec![new]);
+                    pending = Some(Action::Open(history.current().to_owned()));
                 }
             }
             alerts.sync();
@@ -936,6 +989,10 @@ fn run_frame(
                 }
                 UpdateWindow(list);
                 SetWindowTextW(frame, wide(title).as_ptr());
+                #[cfg(load_probe)]
+                if !live && !awaiting_first && mode == 1 {
+                    report_refresh(frame, &mut view_start, 1);
+                }
                 if !awaiting_first {
                     if let Some(tx) = ready.take() {
                         let _ = tx.send(());
