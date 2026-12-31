@@ -298,7 +298,7 @@ mod native {
     }
 
     #[derive(Default)]
-    pub(in crate::transfer) struct Receipt {
+    pub(crate) struct Receipt {
         entries: Vec<Entry>,
         budget: Budget,
         recovery: Option<PathBuf>,

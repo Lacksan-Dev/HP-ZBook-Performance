@@ -69,6 +69,23 @@ function Visit-Transfer($dir,$count){
     Send-Key $address 13
     Await-View Rust $dir $count
 }
+function Start-RenameEdit($name){
+    $index=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$name)
+    [Nav]::SelectFile($lists.Rust,$index)
+    Send-Key $lists.Rust 0x71
+    Wait-Status 'Enter to rename'
+    Assert-Address $name
+}
+function Wait-Renamed($dir,$name,$count,[bool]$selected){
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    while([Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$name).ToInt32() -lt 0){
+        if($watch.ElapsedMilliseconds -gt 5000){throw 'Renamed item missing from list'}
+        [Threading.Thread]::Sleep(1)
+    }
+    Await-View Rust $dir $count
+    Assert-Address $dir
+    if($selected){Assert-Selection $name}
+}
 function Test-Bytes($dir){
     if([IO.Directory]::GetFiles($dir).Length -ne 8){return $false}
     foreach($name in $expected.Keys){

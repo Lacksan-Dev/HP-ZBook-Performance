@@ -148,3 +148,5 @@ foreach($side in 'Rust','ShellCOM'){
     if($a.Count -ne 10){throw 'Incomplete previous undo pairs'}
     Write-Host "HISTORY $side second undo n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
 }
+
+& "$PSScriptRoot/unified-history-test.ps1" -Fixture $Fixture -Rows $Rows

@@ -207,7 +207,7 @@ pub mod native {
     use crate::{wide, SetTimer, H};
     use std::{path::Prefix, sync::Arc, thread::JoinHandle};
 
-    use crate::rename::{Direction, FileId};
+    use crate::rename::{Direction, FileId, Journal};
     use std::sync::OnceLock;
 
     struct CopyState<'a> {
@@ -335,7 +335,7 @@ pub mod native {
         job: Option<Job>,
         recovery: Option<replay::Replay>,
         slot: usize,
-        history: replay::History<undo::Receipt>,
+        pub(crate) history: Journal<undo::Receipt>,
         stage: Option<Stage>,
     }
 
@@ -368,7 +368,7 @@ pub mod native {
                 job: None,
                 recovery: None,
                 slot: 0,
-                history: replay::History::default(),
+                history: Journal::default(),
                 stage: None,
             })
         }
@@ -392,7 +392,7 @@ pub mod native {
                 crate::navigation::rebase(path, old, new);
             }
         }
-        pub fn forget_copy(&mut self) {
+        pub fn forget_edits(&mut self) {
             self.history.clear();
             if let Some(recovery) = &mut self.recovery {
                 recovery.track = false;
@@ -412,9 +412,12 @@ pub mod native {
             if self.recovery.is_some() || self.job.is_some() {
                 return Some(Ok(()));
             }
-            let source = self.history.source(direction);
-            source.last()?;
-            let relative = folder.strip_prefix(&self.base).ok()?;
+            if !self.history.next_is_paste(direction) {
+                return None;
+            }
+            let Ok(relative) = folder.strip_prefix(&self.base) else {
+                return Some(Err("Folder changed"));
+            };
             if unsafe { SetTimer(frame, TIMER, 50, 0) } == 0 {
                 return Some(Err("Recovery unavailable"));
             }
@@ -426,7 +429,7 @@ pub mod native {
                 self.root.join(relative),
                 direction,
                 self.slot,
-                source,
+                &mut self.history,
             );
             Some(match result {
                 Ok(task) => {
@@ -624,7 +627,7 @@ pub mod native {
                 self.stage = Some(match result {
                     Ok(Ok((report, receipt))) => {
                         if job.track {
-                            self.history.record(report, receipt);
+                            self.history.record_copy(report, receipt);
                         }
                         Stage::Done(report)
                     }

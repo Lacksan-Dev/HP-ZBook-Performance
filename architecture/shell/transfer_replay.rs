@@ -39,48 +39,16 @@ pub(super) fn slots(start: usize) -> impl Iterator<Item = usize> {
     (0..128).map(move |i| 1 + (start + i) % 128)
 }
 
-// The active worker owns exactly one record until completion. A successful
-// replay transfers it across the boundary. A failed one stays next in line.
-use crate::rename::Direction;
-const DEPTH: usize = 8;
+use crate::rename::Journal;
 
-#[derive(Default)]
-pub(super) struct History<T> {
-    done: Vec<T>,
-    undone: Vec<T>,
-}
-
-impl<T> History<T> {
-    pub(super) fn clear(&mut self) {
-        self.done.clear();
-        self.undone.clear();
-    }
-
-    pub(super) fn record(&mut self, report: super::Report, receipt: Option<T>) {
+impl<T> Journal<T> {
+    pub(super) fn record_copy(&mut self, report: super::Report, receipt: Option<T>) {
         if let Some(item) = receipt {
-            self.undone.clear();
-            if self.done.len() == DEPTH {
-                self.done.remove(0);
-            }
-            self.done.push(item);
+            self.paste(item);
         } else if report.copied != 0 || report.failed != 0 {
-            // Never step past an untracked mutation. A skipped or cancelled
-            // paste with zero output and zero failures leaves both stacks intact.
+            // A skipped or cancelled paste with zero output and zero failures
+            // leaves both directions intact. Untracked mutations break the chain.
             self.clear();
-        }
-    }
-
-    pub(super) fn source(&mut self, direction: Direction) -> &mut Vec<T> {
-        match direction {
-            Direction::Undo => &mut self.done,
-            Direction::Redo => &mut self.undone,
-        }
-    }
-
-    fn finish(&mut self, direction: Direction, success: bool, item: T) {
-        match (direction, success) {
-            (Direction::Undo, true) | (Direction::Redo, false) => self.undone.push(item),
-            (Direction::Redo, true) | (Direction::Undo, false) => self.done.push(item),
         }
     }
 }
@@ -91,7 +59,7 @@ pub(super) use worker::{Context, Replay};
 #[cfg(windows)]
 mod worker {
     use super::super::undo::Receipt;
-    use super::{Gate, History};
+    use super::{Gate, Journal};
     use crate::{rename::Direction, H};
     #[cfg(load_probe)]
     use std::time::Instant;
@@ -169,7 +137,7 @@ mod worker {
             dest: PathBuf,
             direction: Direction,
             slot: usize,
-            source: &mut Vec<Receipt>,
+            history: &mut Journal<Receipt>,
         ) -> Result<Self, &'static str> {
             let gate = Arc::new(Gate::default());
             let mut context = Context {
@@ -204,8 +172,12 @@ mod worker {
                     }
                 })
                 .map_err(|_| "Recovery unavailable")?;
-            if let Err(e) = start.send(source.pop().unwrap()) {
-                source.push(e.0);
+            if let Err(e) = start.send(
+                history
+                    .take_paste(direction)
+                    .ok_or("Recovery unavailable")?,
+            ) {
+                history.finish_paste(direction, false, e.0);
                 return Err("Recovery unavailable");
             }
             Ok(Self {
@@ -219,7 +191,7 @@ mod worker {
 
         pub(in crate::transfer) fn take(
             &mut self,
-            history: &mut History<Receipt>,
+            history: &mut Journal<Receipt>,
             slot: &mut usize,
         ) -> Option<Outcome> {
             match self.done.try_recv() {
@@ -240,7 +212,7 @@ mod worker {
                             // Neither direction may cross a failed compensation.
                             history.clear();
                         } else {
-                            history.finish(self.direction, outcome.is_ok(), record);
+                            history.finish_paste(self.direction, outcome.is_ok(), record);
                         }
                     }
                     Some(outcome)
@@ -263,8 +235,10 @@ mod worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn add(history: &mut History<usize>, item: usize) {
-        history.record(
+    use crate::rename::Direction;
+    const DEPTH: usize = Journal::<usize>::PASTES;
+    fn add(history: &mut Journal<usize>, item: usize) {
+        history.record_copy(
             super::super::Report {
                 copied: 1,
                 ..Default::default()
@@ -273,16 +247,16 @@ mod tests {
         );
     }
 
-    fn step(history: &mut History<usize>, direction: Direction, success: bool) -> Option<usize> {
-        let record = history.source(direction).pop()?;
-        history.finish(direction, success, record);
+    fn step(history: &mut Journal<usize>, direction: Direction, success: bool) -> Option<usize> {
+        let record = history.take_paste(direction)?;
+        history.finish_paste(direction, success, record);
         Some(record)
     }
 
     #[test]
     fn failed_replay_retries_same_record_in_either_direction() {
         use Direction::*;
-        let mut h = History::default();
+        let mut h = Journal::default();
         for i in 1..=3 {
             add(&mut h, i);
         }
@@ -298,7 +272,7 @@ mod tests {
     #[test]
     fn bounded_history_evicts_oldest_and_discards_only_future_on_branch() {
         use Direction::*;
-        let mut h = History::default();
+        let mut h = Journal::default();
         for i in 0..=DEPTH {
             add(&mut h, i);
         }
@@ -336,27 +310,29 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let mut h = History::default();
+            let mut h = Journal::default();
             add(&mut h, 1);
             add(&mut h, 2);
             step(&mut h, Direction::Undo, true);
-            h.record(
+            h.record_copy(
                 Report {
                     skipped: 1,
                     ..Default::default()
                 },
                 None,
             );
-            h.record(
+            h.record_copy(
                 Report {
                     cancelled: true,
                     ..Default::default()
                 },
                 None,
             );
-            assert_eq!((&h.done[..], &h.undone[..]), (&[1][..], &[2][..]));
-            h.record(report, None);
-            assert!(h.done.is_empty() && h.undone.is_empty());
+            assert_eq!(step(&mut h, Direction::Undo, false), Some(1));
+            assert_eq!(step(&mut h, Direction::Redo, false), Some(2));
+            h.record_copy(report, None);
+            assert_eq!(step(&mut h, Direction::Undo, true), None);
+            assert_eq!(step(&mut h, Direction::Redo, true), None);
         }
     }
 

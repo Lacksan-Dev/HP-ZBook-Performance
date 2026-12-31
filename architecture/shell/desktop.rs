@@ -573,7 +573,7 @@ fn run_frame(
                     Ok(Some((next, entries))) if !changed => {
                         if next.current() != history.current() {
                             if let Some(s) = &mut shelf {
-                                s.forget_copy();
+                                s.forget_edits();
                             }
                             renaming.forget();
                         }
@@ -741,7 +741,7 @@ fn run_frame(
                 }
                 if mode != 1 && layout_mode == 1 {
                     if let Some(s) = &mut shelf {
-                        s.forget_copy();
+                        s.forget_edits();
                     }
                     renaming.forget();
                 }
@@ -960,7 +960,6 @@ fn run_frame(
                                         renaming.close(label, address, history.current());
                                         SetFocus(list);
                                         if old != new {
-                                            s.forget_copy();
                                             history.renamed(&old, &new);
                                             restored_selection = Some(vec![new]);
                                             pending =
@@ -1104,7 +1103,6 @@ fn run_frame(
                                         view.indices(list, paths.len())
                                     });
                                 } else if !destination_failed {
-                                    renaming.forget();
                                     s.paste(frame, history.current());
                                 }
                             }

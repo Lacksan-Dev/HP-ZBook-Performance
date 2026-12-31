@@ -1,23 +1,6 @@
 # Invoked only from the hosted copy lab, sharing its preview and navigation helpers.
 param($Fixture,$Rows)
 $ErrorActionPreference='Stop'
-function Start-RenameEdit($name){
-    $index=[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$name)
-    [Nav]::SelectFile($lists.Rust,$index)
-    Send-Key $lists.Rust 0x71
-    Wait-Status 'Enter to rename'
-    Assert-Address $name
-}
-function Wait-Renamed($dir,$name,$count,[bool]$selected){
-    $watch=[Diagnostics.Stopwatch]::StartNew()
-    while([Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),$name).ToInt32() -lt 0){
-        if($watch.ElapsedMilliseconds -gt 5000){throw 'Renamed item missing from list'}
-        [Threading.Thread]::Sleep(1)
-    }
-    Await-View Rust $dir $count
-    Assert-Address $dir
-    if($selected){Assert-Selection $name}
-}
 $dir=Join-Path $Fixture 'Edit'
 $nested=Join-Path $dir 'Folder.v1'
 $null=[IO.Directory]::CreateDirectory($nested)

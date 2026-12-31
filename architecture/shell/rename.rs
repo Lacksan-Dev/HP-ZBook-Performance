@@ -59,10 +59,17 @@ struct Change {
     identity: Identity,
 }
 
+// Keep one chronological sequence. A paste owns its snapshot, while a
+// rename needs only the two paths and the identity of the renamed item.
+enum Edit<T> {
+    Rename(Change),
+    Paste(T),
+}
+
 #[derive(Default)]
-struct Journal {
-    done: Vec<Change>,
-    undone: Vec<Change>,
+pub(crate) struct Journal<T> {
+    done: Vec<Edit<T>>,
+    undone: Vec<Edit<T>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,27 +86,81 @@ pub fn shortcut(ctrl: bool, key: usize) -> Option<Direction> {
     }
 }
 
-impl Journal {
+impl<T> Journal<T> {
     const LIMIT: usize = 32;
+    pub(crate) const PASTES: usize = 8;
+
+    pub(crate) fn clear(&mut self) {
+        self.done.clear();
+        self.undone.clear();
+    }
+
+    fn push(&mut self, edit: Edit<T>) {
+        self.undone.clear();
+        if self.done.len() == Self::LIMIT {
+            self.done.remove(0);
+        }
+        self.done.push(edit);
+    }
+
+    pub(crate) fn paste(&mut self, receipt: T) {
+        // Evict through the oldest paste so undo can never jump across
+        // a dropped edit. Retain all more recent renames and pastes.
+        let mut pastes = self
+            .done
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, edit)| matches!(edit, Edit::Paste(_)));
+        if let Some((index, _)) = pastes.nth(Self::PASTES - 1) {
+            self.done.drain(..=index);
+        }
+        self.push(Edit::Paste(receipt));
+    }
+
+    fn source(&mut self, direction: Direction) -> &mut Vec<Edit<T>> {
+        match direction {
+            Direction::Undo => &mut self.done,
+            Direction::Redo => &mut self.undone,
+        }
+    }
+
+    pub(crate) fn next_is_paste(&mut self, direction: Direction) -> bool {
+        matches!(self.source(direction).last(), Some(Edit::Paste(_)))
+    }
+
+    // Only one worker can borrow a paste. Other commands are gated by Shelf.
+    pub(crate) fn take_paste(&mut self, direction: Direction) -> Option<T> {
+        if !self.next_is_paste(direction) {
+            return None;
+        }
+        match self.source(direction).pop() {
+            Some(Edit::Paste(record)) => Some(record),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn finish_paste(&mut self, direction: Direction, success: bool, item: T) {
+        let stack = match (direction, success) {
+            (Direction::Undo, true) | (Direction::Redo, false) => &mut self.undone,
+            (Direction::Redo, true) | (Direction::Undo, false) => &mut self.done,
+        };
+        stack.push(Edit::Paste(item));
+    }
 
     fn record(&mut self, before: &Path, after: &Path, identity: Option<Identity>) {
         if before == after {
             return;
         }
-        self.undone.clear();
         let Some(identity) = identity else {
-            // Avoid undoing an older edit across an untracked mutation.
-            self.done.clear();
+            self.clear();
             return;
         };
-        if self.done.len() == Self::LIMIT {
-            self.done.remove(0);
-        }
-        self.done.push(Change {
+        self.push(Edit::Rename(Change {
             before: before.to_owned(),
             after: after.to_owned(),
             identity,
-        });
+        }));
     }
 
     fn replay(
@@ -112,7 +173,9 @@ impl Journal {
             Direction::Undo => (&mut self.done, &mut self.undone, "Nothing to undo"),
             Direction::Redo => (&mut self.undone, &mut self.done, "Nothing to redo"),
         };
-        let entry = source.last().ok_or(empty)?;
+        let Edit::Rename(entry) = source.last().ok_or(empty)? else {
+            return Err("Paste pending");
+        };
         let (from, to) = match direction {
             Direction::Undo => (&entry.after, &entry.before),
             Direction::Redo => (&entry.before, &entry.after),
@@ -280,13 +343,11 @@ pub mod native {
     #[derive(Default)]
     pub struct Editor {
         draft: Option<Draft>,
-        history: Journal,
         pub notice: Option<&'static str>,
     }
 
     impl Editor {
         pub fn forget(&mut self) {
-            self.history = Journal::default();
             self.notice = None;
         }
 
@@ -296,15 +357,17 @@ pub mod native {
             folder: &Path,
             direction: Direction,
         ) -> Option<(PathBuf, PathBuf)> {
-            let result = self
-                .history
-                .replay(direction, folder, |from, name, expected| {
-                    let draft = Draft::open(shelf, from).ok_or("Rename unavailable")?;
-                    if draft.identity() != Some(expected) {
-                        return Err("Source changed");
-                    }
-                    draft.apply(shelf, name)
-                });
+            // Applying the rename also rebases the shelf's staged sources.
+            // The synchronous operation returns the journal before UI dispatch.
+            let mut history = std::mem::take(&mut shelf.history);
+            let result = history.replay(direction, folder, |from, name, expected| {
+                let draft = Draft::open(shelf, from).ok_or("Rename unavailable")?;
+                if draft.identity() != Some(expected) {
+                    return Err("Source changed");
+                }
+                draft.apply(shelf, name)
+            });
+            shelf.history = history;
             match result {
                 Ok(paths) => {
                     self.notice = Some(match direction {
@@ -343,7 +406,8 @@ pub mod native {
             let draft = self.draft.as_ref()?;
             match draft.apply(shelf, &address::read(field)) {
                 Ok(next) => {
-                    self.history
+                    shelf
+                        .history
                         .record(&draft.original, &next, draft.identity());
                     Some((draft.original.clone(), next))
                 }
@@ -392,7 +456,7 @@ mod tests {
     #[test]
     fn replay_requires_same_folder_and_commits_only_on_success() {
         use Direction::*;
-        let mut log = Journal::default();
+        let mut log = Journal::<usize>::default();
         let dir = Path::new("dir");
         let a = dir.join("a");
         let b = dir.join("b");
@@ -428,7 +492,7 @@ mod tests {
     #[test]
     fn bounded_history_and_missing_identity_breaks_chain() {
         use Direction::*;
-        let mut log = Journal::default();
+        let mut log = Journal::<usize>::default();
         let dir = Path::new("dir");
         for i in 0..40 {
             log.record(
@@ -449,6 +513,81 @@ mod tests {
         assert_eq!(log.replay(Redo, dir, simulate), Err("Nothing to redo"));
         assert_eq!(log.replay(Undo, dir, simulate), Err("Nothing to undo"));
     }
+    #[test]
+    fn alternating_edits_never_skip_a_failed_step() {
+        use Direction::*;
+        let mut log = Journal::default();
+        let dir = Path::new("dir");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        log.paste(1);
+        log.record(&a, &b, Some(ID));
+        log.paste(2);
+        assert_eq!(log.replay(Undo, dir, simulate), Err("Paste pending"));
+        let item = log.take_paste(Undo).unwrap();
+        assert_eq!(item, 2);
+        log.finish_paste(Undo, false, item);
+        assert_eq!(log.take_paste(Undo), Some(2));
+        log.finish_paste(Undo, true, item);
+        assert_eq!(
+            log.replay(Undo, dir, |_, _, _| Err("Name exists")),
+            Err("Name exists")
+        );
+        assert_eq!(log.take_paste(Undo), None);
+        assert_eq!(
+            log.replay(Undo, dir, simulate).unwrap(),
+            (b.clone(), a.clone())
+        );
+        assert_eq!(log.take_paste(Undo), Some(1));
+        log.finish_paste(Undo, true, 1);
+        assert_eq!(log.take_paste(Redo), Some(1));
+        log.finish_paste(Redo, true, 1);
+        assert_eq!(log.take_paste(Redo), None);
+        assert_eq!(log.replay(Redo, dir, simulate).unwrap(), (a, b));
+        assert_eq!(log.take_paste(Redo), Some(2));
+    }
+
+    #[test]
+    fn new_edits_discard_the_other_kinds_redo_and_untracked_edits_clear_both() {
+        use Direction::*;
+        let mut log = Journal::default();
+        let dir = Path::new("dir");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        log.paste(1);
+        let item = log.take_paste(Undo).unwrap();
+        log.finish_paste(Undo, true, item);
+        log.record(&a, &b, Some(ID));
+        assert_eq!(log.take_paste(Redo), None);
+        log.replay(Undo, dir, simulate).unwrap();
+        log.paste(2);
+        assert_eq!(log.replay(Redo, dir, simulate), Err("Nothing to redo"));
+        log.record(&a, &b, Some(ID));
+        log.replay(Undo, dir, simulate).unwrap();
+        log.record(&a, &b, None);
+        assert_eq!(log.take_paste(Undo), None);
+        assert_eq!(log.replay(Redo, dir, simulate), Err("Nothing to redo"));
+    }
+
+    #[test]
+    fn ninth_paste_discards_prefix_through_first_paste_only() {
+        use Direction::*;
+        let mut log = Journal::default();
+        let dir = Path::new("dir");
+        log.record(&dir.join("a"), &dir.join("b"), Some(ID));
+        log.paste(0);
+        log.record(&dir.join("b"), &dir.join("c"), Some(ID));
+        for i in 1..=8 {
+            log.paste(i);
+        }
+        for i in (1..=8).rev() {
+            assert_eq!(log.take_paste(Undo), Some(i));
+            log.finish_paste(Undo, true, i);
+        }
+        assert_eq!(log.replay(Undo, dir, simulate).unwrap().1, dir.join("b"));
+        assert_eq!(log.replay(Undo, dir, simulate), Err("Nothing to undo"));
+    }
+
     #[test]
     fn one_component_only() {
         for bad in [
