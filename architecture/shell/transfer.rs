@@ -11,6 +11,8 @@ mod conflict;
 use conflict::{Choice, Conflicts};
 #[path = "transfer_replay.rs"]
 mod replay;
+#[cfg(windows)]
+pub(crate) use replay::Gate;
 #[path = "transfer_tree.rs"]
 mod tree;
 #[path = "transfer_undo.rs"]

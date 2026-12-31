@@ -391,57 +391,231 @@ pub mod native {
         })
     }
 
+    use crate::transfer::Gate;
+    use std::{
+        sync::{
+            mpsc::{self, Receiver, TryRecvError},
+            Arc,
+        },
+        thread::{self, JoinHandle},
+    };
+    const EDIT_TIMER: usize = 5;
+    const EM_SETREADONLY: u32 = 0x00cf;
+    #[link(name = "user32")]
+    extern "system" {
+        fn KillTimer(frame: H, id: usize) -> i32;
+    }
+
+    enum Update {
+        Opened(Draft),
+        Applied(Arc<Draft>, PathBuf, Option<Identity>),
+    }
+    type Outcome = Result<Update, &'static str>;
+
+    struct Pending {
+        gate: Arc<Gate>,
+        done: Receiver<Outcome>,
+        worker: Option<JoinHandle<()>>,
+        visible: bool,
+        track: bool,
+    }
+
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            self.gate.cancel();
+            // On shutdown let a move that already won the gate finish.
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
     #[derive(Default)]
     pub struct Editor {
-        draft: Option<Draft>,
+        draft: Option<Arc<Draft>>,
+        work: Option<Pending>,
         pub notice: Option<&'static str>,
     }
 
     impl Editor {
-        pub fn forget(&mut self) {
-            self.notice = None;
+        pub fn busy(&self) -> bool {
+            self.work.is_some()
         }
 
         pub fn active(&self) -> bool {
             self.draft.is_some()
         }
-        pub unsafe fn begin(&mut self, shelf: &Shelf, path: Option<&PathBuf>, label: H, field: H) {
-            let Some(path) = path else {
+
+        pub fn opening(&self) -> bool {
+            !self.active() && self.work.as_ref().is_some_and(|w| w.visible)
+        }
+
+        pub fn forget(&mut self) {
+            if let Some(work) = &mut self.work {
+                work.track = false;
+                work.visible = false;
+                work.gate.cancel();
+            }
+            self.notice = None;
+        }
+
+        fn start(&mut self, frame: H, run: impl FnOnce(&Gate) -> Outcome + Send + 'static) -> bool {
+            let gate = Arc::new(Gate::default());
+            let check = gate.clone();
+            let (tx, done) = mpsc::channel();
+            self.notice = Some("Rename unavailable");
+            if unsafe { crate::SetTimer(frame, EDIT_TIMER, 50, 0) } == 0 {
+                return false;
+            }
+            let Ok(worker) = thread::Builder::new()
+                .name("file-rename".into())
+                .spawn(move || {
+                    let result = check.check().and_then(|_| run(&check));
+                    if tx.send(result).is_ok() {
+                        unsafe {
+                            crate::PostMessageW(frame, 0, 0, 0);
+                        }
+                    }
+                })
+            else {
+                unsafe {
+                    KillTimer(frame, EDIT_TIMER);
+                }
+                return false;
+            };
+            self.work = Some(Pending {
+                gate,
+                done,
+                worker: Some(worker),
+                visible: true,
+                track: true,
+            });
+            self.notice = Some("Checking rename");
+            true
+        }
+
+        pub fn begin(&mut self, frame: H, shelf: &Shelf, path: Option<&PathBuf>) {
+            if self.busy() {
+                return;
+            }
+            let Some(path) = path.cloned() else {
                 self.notice = Some("Select one item");
                 return;
             };
-            let Some(draft) = shelf.scope().and_then(|scope| Draft::open(scope, path)) else {
+            let Some(scope) = shelf.scope().cloned() else {
                 self.notice = Some("Rename unavailable");
                 return;
             };
-            let name = path.file_name().unwrap().to_str().unwrap();
-            SetWindowTextW(label, wide("&Rename").as_ptr());
-            SetWindowTextW(field, wide(name).as_ptr());
-            SetFocus(field);
-            SendMessageW(field, 0xb1, 0, highlight(name, draft.directory) as H);
-            self.draft = Some(draft);
-            self.notice = Some("Enter to rename");
+            self.start(frame, move |_| {
+                #[cfg(load_probe)]
+                if path.ends_with("DelayOpen") {
+                    crate::hold_probe(frame, 13);
+                }
+                Draft::open(&scope, &path)
+                    .map(Update::Opened)
+                    .ok_or("Rename unavailable")
+            });
         }
-        pub fn commit(&mut self, shelf: &mut Shelf, field: H) -> Option<(PathBuf, PathBuf)> {
-            let draft = self.draft.as_ref()?;
+
+        pub unsafe fn commit(&mut self, frame: H, shelf: &Shelf, field: H) {
+            if self.busy() {
+                return;
+            }
+            let (Some(draft), Some(scope)) = (self.draft.clone(), shelf.scope().cloned()) else {
+                self.notice = Some("Rename unavailable");
+                return;
+            };
             let name = address::read(field);
-            match draft.apply(shelf.scope()?, &name, || Ok(())) {
-                Ok(next) => {
-                    shelf.renamed(&draft.resolved, &draft.resolved.with_file_name(&name));
-                    shelf
-                        .history
-                        .record(&draft.original, &next, draft.identity());
-                    Some((draft.original.clone(), next))
+            if !valid(&name) {
+                self.notice = Some("Invalid name");
+                address::select(field);
+                return;
+            }
+            if self.start(frame, move |gate| {
+                #[cfg(load_probe)]
+                if draft.original.ends_with("DelayApply") {
+                    crate::hold_probe(frame, 14);
                 }
-                Err(message) => {
-                    self.notice = Some(message);
-                    address::select(field);
-                    None
-                }
+                let next = draft.apply(&scope, &name, || gate.commit())?;
+                let identity = draft.identity();
+                Ok(Update::Applied(draft, next, identity))
+            }) {
+                // Freeze the submitted text while still accepting Escape and Tab.
+                SendMessageW(field, EM_SETREADONLY, 1, 0);
             }
         }
+
+        pub unsafe fn poll(
+            &mut self,
+            frame: H,
+            shelf: &mut Shelf,
+            label: H,
+            field: H,
+            folder: &Path,
+        ) -> Option<(PathBuf, PathBuf, bool)> {
+            let result = match self.work.as_ref()?.done.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => Err("Rename unavailable"),
+            };
+            KillTimer(frame, EDIT_TIMER);
+            let work = self.work.take()?;
+            #[cfg(load_probe)]
+            {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn SetPropW(h: H, name: *const u16, value: H) -> i32;
+                }
+                SetPropW(frame, wide("Lacksan.Edit.Complete").as_ptr(), 1);
+            }
+            match result {
+                Ok(Update::Opened(draft))
+                    if work.visible && draft.original.parent() == Some(folder) =>
+                {
+                    let name = draft.original.file_name()?.to_str()?;
+                    SetWindowTextW(label, wide("&Rename").as_ptr());
+                    SetWindowTextW(field, wide(name).as_ptr());
+                    SetFocus(field);
+                    SendMessageW(field, 0xb1, 0, highlight(name, draft.directory) as H);
+                    self.draft = Some(Arc::new(draft));
+                    self.notice = Some("Enter to rename");
+                }
+                Ok(Update::Applied(draft, next, identity)) => {
+                    // A late Escape can dismiss the editor after the atomic move.
+                    // Always rebase staged paths, even after navigation.
+                    shelf.renamed(
+                        &draft.resolved,
+                        &draft.resolved.with_file_name(next.file_name()?),
+                    );
+                    if work.track {
+                        shelf.history.record(&draft.original, &next, identity);
+                    }
+                    if work.visible {
+                        self.close(label, field, folder);
+                    }
+                    if work.track {
+                        return Some((draft.original.clone(), next, work.visible));
+                    }
+                }
+                Err(message) if work.visible => {
+                    self.notice = Some(message);
+                    if self.active() {
+                        SendMessageW(field, EM_SETREADONLY, 0, 0);
+                        address::select(field);
+                    }
+                }
+                _ => (),
+            }
+            None
+        }
+
         pub unsafe fn close(&mut self, label: H, field: H, folder: &Path) {
+            if let Some(work) = &mut self.work {
+                work.visible = false;
+                work.gate.cancel();
+            }
             if self.draft.take().is_some() {
+                SendMessageW(field, EM_SETREADONLY, 0, 0);
                 SetWindowTextW(label, wide("&Address").as_ptr());
                 address::set(field, folder);
             }

@@ -83,8 +83,18 @@ function Wait-Renamed($dir,$name,$count,[bool]$selected){
         [Threading.Thread]::Sleep(1)
     }
     Await-View Rust $dir $count
-    Assert-Address $dir
-    if($selected){Assert-Selection $name}
+    # A directory notification may deliver the row before the edit worker
+    # restores the address and selection. Require all three to converge.
+    do{
+        try{
+            Assert-Address $dir
+            if($selected){Assert-Selection $name}
+            return
+        }catch{
+            if($watch.ElapsedMilliseconds -gt 5000){throw}
+            [Threading.Thread]::Sleep(1)
+        }
+    }while($true)
 }
 function Test-Bytes($dir){
     if([IO.Directory]::GetFiles($dir).Length -ne 8){return $false}

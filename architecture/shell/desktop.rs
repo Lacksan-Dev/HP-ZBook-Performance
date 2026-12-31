@@ -473,6 +473,28 @@ fn run_frame(
                     break;
                 }
             }
+            if let Some(s) = &mut shelf {
+                if let Some((old, new, visible)) =
+                    renaming.poll(frame, s, label, address, history.current())
+                {
+                    if visible {
+                        SetFocus(list);
+                    }
+                    if old != new {
+                        history.renamed(&old, &new);
+                        if visible
+                            && mode == 1
+                            && !dirty
+                            && pending.is_none()
+                            && address_request.is_none()
+                            && !loader.as_ref().is_some_and(|w| w.busy())
+                        {
+                            restored_selection = Some(vec![new]);
+                            pending = Some(Action::Open(history.current().to_owned()));
+                        }
+                    }
+                }
+            }
             // A late replay must never replace a newer navigation request or draft.
             if let Some((direction, result)) = shelf.as_mut().and_then(|s| s.take_replay(frame)) {
                 if let Ok(Replayed::Rename { old, new, .. }) = &result {
@@ -589,6 +611,7 @@ fn run_frame(
                             if let Some(s) = &mut shelf {
                                 s.forget_edits();
                             }
+                            renaming.close(label, address, history.current());
                             renaming.forget();
                         }
                         history = next;
@@ -757,6 +780,7 @@ fn run_frame(
                     if let Some(s) = &mut shelf {
                         s.forget_edits();
                     }
+                    renaming.close(label, address, history.current());
                     renaming.forget();
                 }
                 let old_list = list;
@@ -965,21 +989,22 @@ fn run_frame(
                 continue;
             }
             if let Some(s) = &mut shelf {
+                // An input arriving during F2 preparation supersedes that request.
+                if renaming.opening()
+                    && (matches!(event, 0x100 | 0x104 | 0x201 | 0x203 | 0x204 | 0x301 | 0x302)
+                        || (h == frame && event == keyboard::native::CLICK))
+                {
+                    renaming.close(label, address, history.current());
+                    if event == 0x100 && msg[2] == 27 {
+                        continue;
+                    }
+                }
                 if renaming.active() {
                     if h == address && event == 0x100 {
                         match msg[2] {
                             13 => {
                                 if msg[3] & (1 << 30) == 0 {
-                                    if let Some((old, new)) = renaming.commit(s, address) {
-                                        renaming.close(label, address, history.current());
-                                        SetFocus(list);
-                                        if old != new {
-                                            history.renamed(&old, &new);
-                                            restored_selection = Some(vec![new]);
-                                            pending =
-                                                Some(Action::Open(history.current().to_owned()));
-                                        }
-                                    }
+                                    renaming.commit(frame, s, address);
                                 }
                             }
                             9 | 27 => {
@@ -1021,7 +1046,7 @@ fn run_frame(
                         } else {
                             None
                         };
-                        renaming.begin(s, path, label, address);
+                        renaming.begin(frame, s, path);
                     }
                     continue;
                 }
@@ -1084,7 +1109,10 @@ fn run_frame(
                         #[cfg(load_probe)]
                         let ctrl = ctrl || event == 0x8085;
                         if let Some(direction) = rename::shortcut(ctrl, msg[2]) {
-                            if !destination_failed && !renaming.active() && msg[3] & (1 << 30) == 0
+                            if !destination_failed
+                                && !renaming.active()
+                                && !renaming.busy()
+                                && msg[3] & (1 << 30) == 0
                             {
                                 renaming.notice =
                                     s.start_replay(frame, history.current(), direction).err();
@@ -1102,7 +1130,7 @@ fn run_frame(
                             _ => None,
                         };
                         if let Some(copy) = command {
-                            if msg[3] & (1 << 30) == 0 {
+                            if !renaming.busy() && msg[3] & (1 << 30) == 0 {
                                 if copy {
                                     s.stage(&paths, view.count(list), || {
                                         view.indices(list, paths.len())

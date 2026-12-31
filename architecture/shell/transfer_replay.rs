@@ -3,24 +3,24 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Default)]
-pub(super) struct Gate(AtomicU8);
+pub(crate) struct Gate(AtomicU8);
 const CHECKING: u8 = 0;
 const CANCELLED: u8 = 1;
 const COMMITTING: u8 = 2;
 impl Gate {
-    pub(super) fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         let _ = self
             .0
             .compare_exchange(CHECKING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
     }
-    pub(super) fn check(&self) -> Result<(), &'static str> {
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
         if self.0.load(Ordering::Acquire) == CANCELLED {
             Err("Recovery cancelled")
         } else {
             Ok(())
         }
     }
-    pub(super) fn commit(&self) -> Result<(), &'static str> {
+    pub(crate) fn commit(&self) -> Result<(), &'static str> {
         self.0
             .compare_exchange(CHECKING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| ())

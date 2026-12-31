@@ -192,6 +192,112 @@ foreach($case in 'HeldRename','LeaveRename','ReplaceRename'){
 }
 Write-Host 'RENAME PASS Escape, retry, redo, navigation and same-path replacement during worker hold'
 
+# The probe can pause opening a handle or applying a submitted name.
+function Arm-Edit {
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Edit.Complete',[intptr]2) -or
+       ![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]99)){
+        throw 'Edit gate reset failed'
+    }
+}
+function Finish-Edit([int]$id){
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]$id)){throw 'Edit release failed'}
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while([Nav]::GetProp($frames.Rust,'Lacksan.Edit.Complete').ToInt32() -ne 1){
+        if($clock.ElapsedMilliseconds -gt 5000){throw 'Missing edit completion'}
+        [Threading.Thread]::Sleep(1)
+    }
+}
+$dir=Join-Path $Fixture 'EditDelay'
+$null=[IO.Directory]::CreateDirectory($dir)
+$old=Join-Path $dir 'DelayApply'
+$other=Join-Path $dir 'DelayOpen'
+$next=Join-Path $dir 'Submitted'
+[IO.File]::WriteAllText($old,'original')
+[IO.File]::WriteAllText($other,'untouched')
+Visit-Transfer $dir 2
+[Nav]::SelectFile($lists.Rust,[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'DelayOpen'))
+Arm-Edit
+try{
+    Send-Key $lists.Rust 0x71
+    Wait-Probe 13
+    Wait-Status 'Checking rename'
+    Visit-Transfer $source 8
+    Assert-Address $source
+    if([Nav]::GetProp($frames.Rust,'Lacksan.Probe.State').ToInt32() -ne 13){throw 'Late navigation'}
+}finally{Finish-Edit 13}
+Await-View Rust $source 8
+Assert-Address $source
+Visit-Transfer $dir 2
+
+# Same frame and draft text. Time from posted Escape until the folder path
+# returns. Hold setup, completion and byte verification are outside timing.
+foreach($trial in 0..10){
+    $order=if($trial%2){'Idle','Held'}else{'Held','Idle'}
+    foreach($side in $order){
+        $timer=[Diagnostics.Stopwatch]::new()
+        $status='failed'
+        $heldEdit=$side -eq 'Held'
+        Start-RenameEdit 'DelayApply'
+        Set-AddressText 'Submitted'
+        $buf=[Text.StringBuilder]::new(32768)
+        try{
+            try{
+                if($heldEdit){
+                    Arm-Edit
+                    Send-Key $address 13
+                    Wait-Probe 14
+                    Wait-Status 'Checking rename'
+                }
+                Assert-Address 'Submitted'
+                $timer.Start()
+                Send-Key $address 27
+                do{
+                    $null=[Nav]::ReadText($address,13,[intptr]$buf.Capacity,$buf)
+                    if($buf.ToString() -ceq $dir){break}
+                    if($timer.ElapsedMilliseconds -gt 3000){$status='timeout';throw 'Escape timed out'}
+                    [Threading.Thread]::Sleep(1)
+                }while($true)
+                $timer.Stop()
+                if($heldEdit -and [Nav]::GetProp($frames.Rust,'Lacksan.Probe.State').ToInt32() -ne 14){
+                    throw 'Escape missed the hold'
+                }
+            }finally{if($heldEdit){Finish-Edit 14}}
+            if([IO.File]::Exists($next) -or [IO.File]::ReadAllText($old) -cne 'original' -or
+               [IO.File]::ReadAllText($other) -cne 'untouched'){throw 'Escape changed the files'}
+            Send-HistoryKey $undo
+            Wait-Status 'Nothing to undo'
+            Assert-Address $dir
+            $status='ok'
+        }finally{
+            $Rows.Add([pscustomobject]@{operation='F2Escape';variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+        }
+    }
+}
+foreach($side in 'Idle','Held'){
+    $a=@($Rows|Where-Object {$_.operation -eq 'F2Escape' -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 10){throw 'Incomplete Escape trials'}
+    Write-Host "F2 Escape $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+}
+
+# Replace the path after Enter. The pinned handle must fail the final check.
+Start-RenameEdit 'DelayApply'
+Set-AddressText 'Submitted'
+Arm-Edit
+$park=Join-Path $dir 'Original'
+try{
+    Send-Key $address 13
+    Wait-Probe 14
+    [IO.File]::Move($old,$park)
+    [IO.File]::WriteAllText($old,'replacement')
+    Await-View Rust $dir 3
+}finally{Finish-Edit 14}
+Wait-Status 'Source changed'
+Send-Key $address 27
+Wait-Status '3 items'
+if([IO.File]::Exists($next) -or [IO.File]::ReadAllText($old) -cne 'replacement' -or
+   [IO.File]::ReadAllText($park) -cne 'original'){throw 'F2 moved a replacement'}
+Write-Host 'F2 PASS navigation during open, Escape before move, unchanged history and replacement after Enter'
+
 # Alternate order, prepare both sides before timing, observe identical on-disk results.
 $shell=New-Object -ComObject Shell.Application
 foreach($trial in 0..10){
