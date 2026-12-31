@@ -571,7 +571,7 @@ fn run_frame(
                     && !unavailable
                     && !destination_failed
                     && GetCapture() == 0
-                    && list == files
+                    && (list == files || (view.active && list == view.handle))
                     && folders.as_ref().is_some_and(|watch| {
                         if !view.rename_row(list, &mut paths, history.current(), &old, &new) {
                             return false;

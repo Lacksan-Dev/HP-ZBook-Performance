@@ -64,8 +64,8 @@ if([IO.Directory]::Exists($nested) -or
 Write-Host 'RENAME PASS selection, cancel, traversal, collision, Unicode, live update, replacement and folder'
 
 # Only the load probe accepts this frame-local Ctrl shortcut simulation.
-function Send-HistoryKey([int]$key){
-    if(![Nav]::PostMessage($lists.Rust,0x8085,[intptr]$key,[intptr]1)){throw 'History delivery failed'}
+function Send-HistoryKey([int]$key,[intptr]$target=$lists.Rust){
+    if(![Nav]::PostMessage($target,0x8085,[intptr]$key,[intptr]1)){throw 'History delivery failed'}
 }
 $undo=0x5a
 $redo=0x59

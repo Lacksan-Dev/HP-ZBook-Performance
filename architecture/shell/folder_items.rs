@@ -144,6 +144,19 @@ pub struct RowMove {
     pub selected: usize,
 }
 
+impl RowMove {
+    // Move only the affected range, keeping the allocation and every
+    // unaffected path intact. The item count stays constant throughout.
+    pub fn apply(&self, rows: &mut [PathBuf], new: &Path) {
+        rows[self.source] = new.to_owned();
+        if self.source < self.selected {
+            rows[self.source..=self.selected].rotate_left(1);
+        } else if self.source > self.selected {
+            rows[self.selected..=self.source].rotate_right(1);
+        }
+    }
+}
+
 pub fn rename_row(rows: &[PathBuf], folder: &Path, old: &Path, new: &Path) -> Option<RowMove> {
     if old.parent() != Some(folder) || new.parent() != Some(folder) {
         return None;
@@ -187,8 +200,38 @@ mod tests {
                 let mut actual = items.clone();
                 actual.insert(plan.insert, new.clone());
                 assert_eq!(&actual.remove(plan.remove), old);
+                let mut snapshot = items.clone();
+                plan.apply(&mut snapshot, &new);
+                assert_eq!(snapshot, control);
                 assert_eq!(actual, control);
                 assert_eq!(actual[plan.selected], new);
+            }
+        }
+    }
+
+    #[test]
+    fn large_reports_retain_storage_and_match_full_sort() {
+        let root = Path::new("fixture");
+        for size in [1024, 2048, 16384] {
+            let rows: Vec<_> = (0..size).map(|i| root.join(format!("M{i:05}"))).collect();
+            for (source, name) in [
+                (0, "Zulu"),
+                (size - 1, "Alpha"),
+                (size / 2, "M00003a"),
+                (0, "M00000a"),
+                (1, "東京"),
+            ] {
+                let new = root.join(name);
+                let mut expected = rows.clone();
+                expected[source] = new.clone();
+                expected.sort_unstable();
+                let mut actual = rows.clone();
+                let storage = actual.as_ptr();
+                let plan = rename_row(&rows, root, &rows[source], &new).unwrap();
+                plan.apply(&mut actual, &new);
+                assert_eq!(storage, actual.as_ptr());
+                assert_eq!(actual[plan.selected], new);
+                assert!(actual == expected);
             }
         }
     }

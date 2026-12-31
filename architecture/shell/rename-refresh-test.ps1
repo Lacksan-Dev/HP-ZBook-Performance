@@ -126,3 +126,4 @@ foreach($metric in 'RenameReady','RenameView'){
         Write-Host "REFRESH $metric $side n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
     }
 }
+& "$PSScriptRoot/virtual-rename-test.ps1" -Fixture $Fixture -Rows $Rows

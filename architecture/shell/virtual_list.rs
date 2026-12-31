@@ -1,14 +1,40 @@
 // One shell frame per UI thread. The native owner-data control requests names
-// synchronously. Share the immutable snapshot instead of retaining UI pointers.
-use super::icon_grid::Icons;
+// synchronously. Share the current snapshot instead of retaining UI pointers.
+use super::{folder_items::RowMove, icon_grid::Icons};
 use super::{wide, CreateWindowExW, SendMessageW, H};
 use std::collections::HashSet;
-use std::{cell::RefCell, path::PathBuf, ptr::null, rc::Rc};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    ptr::null,
+    rc::Rc,
+};
 
 type Snapshot = Rc<Vec<PathBuf>>;
 thread_local! {
     static ROWS:RefCell<Snapshot>=RefCell::default();
 }
+// Only the frame and its name callback may own this snapshot. Release
+// the callback's reference for the edit and restore it before any Win32
+// call can synchronously request text or perform type-ahead.
+fn move_report_row(rows: &mut Snapshot, plan: &RowMove, new: &Path) -> bool {
+    ROWS.with(|slot| {
+        let Ok(mut published) = slot.try_borrow_mut() else {
+            return false;
+        };
+        if !Rc::ptr_eq(&published, rows) || Rc::strong_count(rows) != 2 {
+            return false;
+        }
+        *published = Rc::default();
+        let changed = Rc::get_mut(rows).is_some_and(|items| {
+            plan.apply(items, new);
+            true
+        });
+        *published = rows.clone();
+        changed
+    })
+}
+
 const LIMIT: usize = 1024;
 const LVN_GETDISPINFOW: i32 = -177;
 const LVN_ODFINDITEMW: i32 = -179;
@@ -396,23 +422,63 @@ impl View {
         }
         plain
     }
-    // Only plain list boxes own a mutable, single-root snapshot. The grid
-    // and virtual report still use their full population paths.
+    unsafe fn rename_report(
+        &self,
+        list: H,
+        rows: &mut Snapshot,
+        plan: &RowMove,
+        new: &Path,
+    ) -> bool {
+        if list != self.handle
+            || SendMessageW(list, 0x1004, 0, 0) != rows.len() as H
+            || !move_report_row(rows, plan, new)
+        {
+            return false;
+        }
+        // The owner-data count is unchanged. Restore the selection, focus,
+        // Shift anchor and viewport without rebuilding the report.
+        SendMessageW(list, 0xb, 0, 0);
+        let mut state = Item {
+            state_mask: 3,
+            ..std::mem::zeroed()
+        };
+        SendMessageW(list, LVM_SETITEMSTATE, usize::MAX, &state as *const _ as H);
+        state.state = 3;
+        SendMessageW(
+            list,
+            LVM_SETITEMSTATE,
+            plan.selected,
+            &state as *const _ as H,
+        );
+        self.restore(list, &[plan.selected], rows.len());
+        SendMessageW(list, LVM_ENSUREVISIBLE, plan.selected, 0);
+        SendMessageW(list, 0xb, 1, 0);
+        super::InvalidateRect(list, null(), 1);
+        super::UpdateWindow(list);
+        self.count(list) == 1
+            && self.selected(list, true) == plan.selected
+            && SendMessageW(list, 0x100c, usize::MAX, 1) == plan.selected as H
+            && SendMessageW(list, 0x1042, 0, 0) == plan.selected as H
+    }
+
     pub unsafe fn rename_row(
         &self,
         list: H,
         rows: &mut Snapshot,
-        folder: &std::path::Path,
-        old: &std::path::Path,
-        new: &std::path::Path,
+        folder: &Path,
+        old: &Path,
+        new: &Path,
     ) -> bool {
-        if self.active || super::folder_items::desktop(folder).is_some() {
+        if self.showing_grid || super::folder_items::desktop(folder).is_some() {
             return false;
         }
-        let Some(rows) = Rc::get_mut(rows) else {
+        let Some(plan) = super::folder_items::rename_row(rows, folder, old, new) else {
             return false;
         };
-        let Some(plan) = super::folder_items::rename_row(rows, folder, old, new) else {
+        if self.active {
+            return self.rename_report(list, rows, &plan, new);
+        }
+        let Some(rows) = Rc::get_mut(rows) else {
             return false;
         };
         let Some(name) = new.file_name() else {
@@ -433,8 +499,7 @@ impl View {
         let changed = inserted == plan.insert as H
             && SendMessageW(list, LB_DELETESTRING, plan.remove, 0) >= 0;
         if changed {
-            rows.remove(plan.source);
-            rows.insert(plan.selected, new.to_owned());
+            plan.apply(rows, new);
             self.mark_all(list, false);
             self.restore(list, &[plan.selected], rows.len());
         } else if inserted >= 0 {
@@ -559,6 +624,32 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn published_rows_follow_edits_and_reject_stale_owners() {
+        let root = Path::new("folder");
+        let old = root.join("Alpha");
+        let new = root.join("Zulu");
+        let mut rows = Rc::new(vec![old.clone(), root.join("Beta")]);
+        let plan = crate::folder_items::rename_row(&rows, root, &old, &new).unwrap();
+        ROWS.with(|slot| {
+            slot.replace(Rc::new((*rows).clone()));
+            assert!(!move_report_row(&mut rows, &plan, &new));
+            slot.replace(rows.clone());
+            let other = rows.clone();
+            assert!(!move_report_row(&mut rows, &plan, &new));
+            drop(other);
+            let reader = slot.borrow();
+            assert!(!move_report_row(&mut rows, &plan, &new));
+            assert_eq!(reader[0], old);
+            drop(reader);
+            assert!(move_report_row(&mut rows, &plan, &new));
+            assert!(Rc::ptr_eq(&rows, &slot.borrow()));
+            assert_eq!(find(&slot.borrow(), 0, "zul"), 1);
+            assert_eq!(find(&slot.borrow(), 0, "alpha"), -1);
+            slot.take();
+        });
+    }
+
     #[test]
     fn bounded_utf16_labels() {
         let mut buf = [9; 5];
