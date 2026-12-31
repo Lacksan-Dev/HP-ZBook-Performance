@@ -303,7 +303,7 @@ mod native {
         budget: Budget,
         recovery: Option<PathBuf>,
         parked: bool,
-        split: bool,
+        pub(in crate::transfer) split: bool,
     }
 
     impl Receipt {

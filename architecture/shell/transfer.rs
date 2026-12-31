@@ -335,7 +335,7 @@ pub mod native {
         job: Option<Job>,
         recovery: Option<replay::Replay>,
         slot: usize,
-        receipt: Option<undo::Receipt>,
+        history: replay::History<undo::Receipt>,
         stage: Option<Stage>,
     }
 
@@ -368,7 +368,7 @@ pub mod native {
                 job: None,
                 recovery: None,
                 slot: 0,
-                receipt: None,
+                history: replay::History::default(),
                 stage: None,
             })
         }
@@ -393,7 +393,7 @@ pub mod native {
             }
         }
         pub fn forget_copy(&mut self) {
-            self.receipt = None;
+            self.history.clear();
             if let Some(recovery) = &mut self.recovery {
                 recovery.track = false;
                 recovery.gate.cancel();
@@ -412,7 +412,8 @@ pub mod native {
             if self.recovery.is_some() || self.job.is_some() {
                 return Some(Ok(()));
             }
-            self.receipt.as_ref()?;
+            let source = self.history.source(direction);
+            source.last()?;
             let relative = folder.strip_prefix(&self.base).ok()?;
             if unsafe { SetTimer(frame, TIMER, 50, 0) } == 0 {
                 return Some(Err("Recovery unavailable"));
@@ -425,7 +426,7 @@ pub mod native {
                 self.root.join(relative),
                 direction,
                 self.slot,
-                &mut self.receipt,
+                source,
             );
             Some(match result {
                 Ok(task) => {
@@ -446,7 +447,7 @@ pub mod native {
             frame: H,
         ) -> Option<(Direction, Result<Vec<PathBuf>, &'static str>)> {
             let task = self.recovery.as_mut()?;
-            let result = task.take(&mut self.receipt, &mut self.slot)?;
+            let result = task.take(&mut self.history, &mut self.slot)?;
             unsafe {
                 KillTimer(frame, TIMER);
             }
@@ -510,7 +511,6 @@ pub mod native {
             if self.job.is_some() || self.recovery.is_some() {
                 return;
             }
-            self.forget_copy();
             self.stage = Some(Stage::Failed);
             if self.files.is_empty() {
                 self.stage = Some(Stage::SelectFiles);
@@ -624,11 +624,14 @@ pub mod native {
                 self.stage = Some(match result {
                     Ok(Ok((report, receipt))) => {
                         if job.track {
-                            self.receipt = receipt;
+                            self.history.record(report, receipt);
                         }
                         Stage::Done(report)
                     }
-                    _ => Stage::Failed,
+                    _ => {
+                        self.history.clear();
+                        Stage::Failed
+                    }
                 });
             }
             self.stage

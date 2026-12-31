@@ -189,3 +189,4 @@ foreach($phase in $phases){
 
 & "$PSScriptRoot/tree-undo-test.ps1" -Fixture $Fixture -Rows $Rows
 & "$PSScriptRoot/mixed-undo-test.ps1" -Fixture $Fixture -Rows $Rows
+& "$PSScriptRoot/history-undo-test.ps1" -Fixture $Fixture -Rows $Rows
