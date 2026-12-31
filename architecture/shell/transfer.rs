@@ -130,8 +130,55 @@ fn batch(
     paste(root, files, dest, progress, copy, || Choice::Skip)
 }
 
+#[cfg(test)]
 fn paste(
     root: &Path,
+    files: &[PathBuf],
+    dest: &Path,
+    progress: &Progress,
+    copy: impl FnMut(&Path, &Path, &AtomicBool) -> io::Result<()>,
+    ask: impl FnMut() -> Choice,
+) -> io::Result<Report> {
+    paste_from(root, None, files, dest, progress, copy, ask)
+}
+
+// Only the explicit fixture grid has a second source. Keep it separate
+// from Scope so rename, destination checks and replay stay Personal-only.
+struct PublicSource {
+    display: PathBuf,
+    root: PathBuf,
+}
+
+impl PublicSource {
+    fn new(base: &Path, writable: &Path, display: &Path) -> Option<Self> {
+        let parent = base.parent()?;
+        let resolved = parent.canonicalize().ok()?;
+        if base != parent.join("Personal")
+            || display != parent.join("Public")
+            || writable != resolved.join("Personal")
+            || !ordinary(&fs::symlink_metadata(base).ok()?)
+        {
+            return None;
+        }
+        // Keep the expected path even if Public is currently unavailable.
+        // inspect() rejects a missing or redirected root at paste time.
+        Some(Self {
+            display: display.to_owned(),
+            root: resolved.join("Public"),
+        })
+    }
+
+    fn icon(&self, path: &Path) -> Option<PathBuf> {
+        if path.parent()? != self.display {
+            return None;
+        }
+        Some(self.root.join(path.file_name()?))
+    }
+}
+
+fn paste_from(
+    root: &Path,
+    public: Option<&Path>,
     files: &[PathBuf],
     dest: &Path,
     progress: &Progress,
@@ -149,7 +196,10 @@ fn paste(
             report.cancelled = true;
             break;
         }
-        let result = inspect(root, file).and_then(|(source, directory)| {
+        // Only top-level public icons can be staged. A folder's descendants
+        // still go through the tree planner and the shared batch budget.
+        let source_root = public.filter(|p| file.parent() == Some(*p)).unwrap_or(root);
+        let result = inspect(source_root, file).and_then(|(source, directory)| {
             let name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
             let target = dest.join(name);
             if directory {
@@ -167,8 +217,9 @@ fn paste(
                         #[cfg(windows)]
                         let pending = progress.receipt.lock().unwrap().take();
                         #[cfg(windows)]
-                        let mut history =
-                            pending.and_then(|batch| batch.folder(root, &source, staged, progress));
+                        let mut history = pending.and_then(|batch| {
+                            batch.folder(root, source_root, &source, staged, progress)
+                        });
                         conflicts.place(&target, true, progress, |candidate| {
                             tree::publish(staged, candidate)?;
                             #[cfg(windows)]
@@ -360,6 +411,7 @@ pub mod native {
     }
 
     pub struct Shelf {
+        public: Option<PublicSource>,
         scope: Scope,
         files: Vec<PathBuf>,
         job: Option<Job>,
@@ -370,7 +422,7 @@ pub mod native {
     }
 
     impl Shelf {
-        pub fn new(base: &Path) -> Option<Self> {
+        pub fn new(base: &Path, public: Option<&Path>) -> Option<Self> {
             let Some(Component::Prefix(p)) = base.components().next() else {
                 return None;
             };
@@ -391,7 +443,12 @@ pub mod native {
             {
                 return None;
             }
+            let public = match public {
+                Some(path) => Some(PublicSource::new(base, &root, path)?),
+                None => None,
+            };
             Some(Self {
+                public,
                 scope: Scope {
                     base: base.to_owned(),
                     root,
@@ -500,6 +557,7 @@ pub mod native {
 
         pub fn stage(
             &mut self,
+            folder: &Path,
             paths: &[PathBuf],
             count: usize,
             indices: impl FnOnce() -> Vec<usize>,
@@ -515,13 +573,19 @@ pub mod native {
             } else {
                 // Reject the entire request if any source lies outside the lab.
                 for index in indices() {
-                    let Some(relative) = paths
-                        .get(index)
-                        .and_then(|p| p.strip_prefix(&self.scope.base).ok())
-                    else {
+                    let Some(path) = paths.get(index) else { break };
+                    if let Ok(relative) = path.strip_prefix(&self.scope.base) {
+                        self.files.push(self.scope.root.join(relative));
+                    } else if let Some(icon) = self
+                        .public
+                        .as_ref()
+                        .filter(|_| folder == self.scope.base)
+                        .and_then(|public| public.icon(path))
+                    {
+                        self.files.push(icon);
+                    } else {
                         break;
-                    };
-                    self.files.push(self.scope.root.join(relative));
+                    }
                 }
                 if self.files.len() != count {
                     self.files.clear();
@@ -547,6 +611,7 @@ pub mod native {
             let dest = self.scope.root.join(relative);
             let files = self.files.clone();
             let root = self.scope.root.clone();
+            let public = self.public.as_ref().map(|source| source.root.clone());
             let progress = Arc::new(Progress::default());
             let shared = progress.clone();
             // Refuse to start without a way to poll the worker. One fixed-rate
@@ -584,14 +649,22 @@ pub mod native {
                     }
                     Ok(())
                 };
-                let report = paste(&root, &files, &dest, &shared, probe_copy, || {
-                    shared.waiting.store(true, Ordering::Release);
-                    // Wake the frame immediately, with its timer as fallback.
-                    unsafe {
-                        crate::PostMessageW(frame, 0, 0, 0);
-                    }
-                    answers.recv().unwrap_or(Choice::Cancel)
-                })?;
+                let report = paste_from(
+                    &root,
+                    public.as_deref(),
+                    &files,
+                    &dest,
+                    &shared,
+                    probe_copy,
+                    || {
+                        shared.waiting.store(true, Ordering::Release);
+                        // Wake the frame immediately, with its timer as fallback.
+                        unsafe {
+                            crate::PostMessageW(frame, 0, 0, 0);
+                        }
+                        answers.recv().unwrap_or(Choice::Cancel)
+                    },
+                )?;
                 let receipt = shared.receipt.lock().unwrap().take();
                 Ok((
                     report,
@@ -787,6 +860,91 @@ mod tests {
         }
         assert_eq!(fs::read_dir(f.0.join("out")).unwrap().count(), 1);
         assert_eq!(fs::read(f.0.join("out/c")).unwrap(), b"competing");
+    }
+
+    #[test]
+    fn public_icons_are_read_only_and_limited_to_the_fixture() {
+        let f = Fixture::new();
+        let personal = f.0.join("Personal");
+        let public = f.0.join("Public");
+        fs::create_dir(&personal).unwrap();
+        let source = PublicSource::new(&personal, &personal, &public).unwrap();
+        assert!(PublicSource::new(&personal, &personal, &f.0.join("out")).is_none());
+        assert!(PublicSource::new(&personal, &public, &public).is_none());
+        let branch = public.join("Shared");
+        fs::create_dir_all(&branch).unwrap();
+        fs::write(branch.join("leaf"), b"nested").unwrap();
+        fs::write(public.join("loose"), b"public").unwrap();
+        fs::write(personal.join("local"), b"personal").unwrap();
+        let dest = personal.join("Dest");
+        fs::create_dir(&dest).unwrap();
+        let files = [
+            personal.join("local"),
+            source.icon(&branch).unwrap(),
+            source.icon(&public.join("loose")).unwrap(),
+        ];
+        assert!(source.icon(&branch.join("leaf")).is_none());
+        assert!(source.icon(&personal.join("local")).is_none());
+        let run = |to: &Path, rows: &[PathBuf]| {
+            paste_from(
+                &personal,
+                Some(&source.root),
+                rows,
+                to,
+                &Progress::default(),
+                copy_new,
+                || Choice::Skip,
+            )
+        };
+        assert!(run(&public, &files).is_err());
+        assert!(run(&branch, &files).is_err());
+        assert!(!public.join("local").exists());
+        assert_eq!(
+            run(&dest, &files).unwrap(),
+            Report {
+                copied: 3,
+                ..Report::default()
+            }
+        );
+        for (name, payload) in [
+            ("local", "personal"),
+            ("loose", "public"),
+            ("Shared/leaf", "nested"),
+        ] {
+            assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), payload);
+        }
+        assert_eq!(
+            run(&dest, &[branch.join("leaf"), f.0.join("out")])
+                .unwrap()
+                .failed,
+            2
+        );
+        assert_eq!(fs::read_to_string(branch.join("leaf")).unwrap(), "nested");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_replacement_link_is_rejected_at_paste() {
+        let f = Fixture::new();
+        let personal = f.0.join("Personal");
+        let public = f.0.join("Public");
+        fs::create_dir(&personal).unwrap();
+        let source = PublicSource::new(&personal, &personal, &public).unwrap();
+        let staged = source.icon(&public.join("file")).unwrap();
+        fs::write(f.0.join("out/file"), b"unrelated").unwrap();
+        std::os::unix::fs::symlink(f.0.join("out"), &public).unwrap();
+        let result = paste_from(
+            &personal,
+            Some(&source.root),
+            &[staged],
+            &personal,
+            &Progress::default(),
+            copy_new,
+            || Choice::Skip,
+        )
+        .unwrap();
+        assert_eq!(result.failed, 1);
+        assert!(!personal.join("file").exists());
     }
 
     #[test]

@@ -305,7 +305,7 @@ fn main() {
         }
     }
     let shelf = if copying {
-        let Some(shelf) = Shelf::new(&start) else {
+        let Some(shelf) = Shelf::new(&start, folder_items::shared(&start)) else {
             return;
         };
         Some(shelf)
@@ -1049,6 +1049,15 @@ fn run_frame(
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            // Exercise the normal selection and copy handlers without global
+            // key injection. Only the disposable probe accepts this message.
+            #[cfg(load_probe)]
+            let probe_key = event == 0x8085
+                && h == list
+                && shelf.is_some()
+                && matches!(msg[2], 0x41 | 0x43 | 0x56);
+            #[cfg(load_probe)]
+            let event = if probe_key { 0x100 } else { event };
             if h == frame && event == 0x113 && region.timer(frame, status_label, msg[2]) {
                 continue;
             }
@@ -1189,7 +1198,7 @@ fn run_frame(
                             && GetKeyState(0x10) >= 0;
                         // The probe posts a Ctrl chord to this list only.
                         #[cfg(load_probe)]
-                        let ctrl = ctrl || event == 0x8085;
+                        let ctrl = ctrl || event == 0x8085 || probe_key;
                         if let Some(direction) = rename::shortcut(ctrl, msg[2]) {
                             if !destination_failed
                                 && !renaming.active()
@@ -1214,7 +1223,7 @@ fn run_frame(
                         if let Some(copy) = command {
                             if !renaming.busy() && msg[3] & (1 << 30) == 0 {
                                 if copy {
-                                    s.stage(&paths, view.count(list), || {
+                                    s.stage(history.current(), &paths, view.count(list), || {
                                         view.indices(list, paths.len())
                                     });
                                 } else if !destination_failed {
@@ -1226,7 +1235,11 @@ fn run_frame(
                     }
                 }
                 if h == list && event == 0x100 && !loading && !awaiting_first {
-                    if msg[2] == 0x41 && GetKeyState(0x11) < 0 && GetKeyState(0x12) >= 0 {
+                    let select_all =
+                        msg[2] == 0x41 && GetKeyState(0x11) < 0 && GetKeyState(0x12) >= 0;
+                    #[cfg(load_probe)]
+                    let select_all = select_all || (probe_key && msg[2] == 0x41);
+                    if select_all {
                         view.mark_all(list, true);
                         continue;
                     }

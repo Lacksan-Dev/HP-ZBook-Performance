@@ -338,6 +338,7 @@ mod native {
         pub(in crate::transfer) fn folder(
             mut self,
             root: &Path,
+            source_root: &Path,
             source: &Path,
             staged: &Path,
             progress: &super::super::Progress,
@@ -348,7 +349,7 @@ mod native {
             let children = contents(root, staged, &mut self.budget, active)?;
             if !same_payload(
                 &children,
-                &contents(root, source, &mut source_budget, active)?,
+                &contents(source_root, source, &mut source_budget, active)?,
             ) {
                 return None;
             }

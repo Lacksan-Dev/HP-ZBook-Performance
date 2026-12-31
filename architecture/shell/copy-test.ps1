@@ -300,3 +300,4 @@ try{
     & "$PSScriptRoot/rename-test.ps1" -Fixture $fixture -Rows $Rows
     & "$PSScriptRoot/copy-undo-test.ps1" -Fixture $fixture -Rows $Rows
 }finally{Close-Host $app}
+& "$PSScriptRoot/grid-copy-test.ps1" -Base (Join-Path $fixture 'GridCopy') -Rows $Rows -Prepared $source
