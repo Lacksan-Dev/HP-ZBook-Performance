@@ -58,7 +58,10 @@ pub(super) use worker::{Context, Replay};
 
 #[cfg(windows)]
 mod worker {
-    use super::super::undo::Receipt;
+    use super::super::{
+        native::{Replayed, Scope},
+        undo::Receipt,
+    };
     use super::{Gate, Journal};
     use crate::{rename::Direction, H};
     #[cfg(load_probe)]
@@ -120,19 +123,19 @@ mod worker {
         }
     }
 
-    type Outcome = Result<Vec<PathBuf>, &'static str>;
+    type Outcome = Result<Replayed, &'static str>;
     pub(in crate::transfer) struct Replay {
         pub(in crate::transfer) gate: Arc<Gate>,
         pub(in crate::transfer) track: bool,
         pub(in crate::transfer) direction: Direction,
         worker: Option<JoinHandle<()>>,
-        done: Receiver<(Context, Receipt, Outcome)>,
+        done: Receiver<(Context, Journal<Receipt>, Outcome)>,
     }
 
     impl Replay {
         pub(in crate::transfer) fn start(
             frame: H,
-            root: PathBuf,
+            scope: Scope,
             folder: PathBuf,
             dest: PathBuf,
             direction: Direction,
@@ -149,22 +152,52 @@ mod worker {
                 times: vec![Instant::now()],
             };
             // Transfer ownership only after a successful spawn, preserving retry on failure.
-            let (start, requests) = mpsc::channel::<Receipt>();
+            let (start, requests) = mpsc::channel::<Journal<Receipt>>();
             let (tx, done) = mpsc::channel();
             let worker = thread::Builder::new()
-                .name("copy-recovery".into())
+                .name("edit-recovery".into())
                 .spawn(move || {
-                    let Ok(mut record) = requests.recv() else {
+                    let Ok(mut journal) = requests.recv() else {
                         return;
                     };
                     #[cfg(load_probe)]
                     context.stamp();
-                    let outcome = record
-                        .replay(&root, &dest, direction, &mut context)
-                        .map(|names| names.into_iter().map(|n| folder.join(n)).collect());
+                    let outcome = if let Some(mut record) = journal.take_paste(direction) {
+                        let result = record
+                            .replay(&scope.root, &dest, direction, &mut context)
+                            .map(|names| {
+                                Replayed::Paste(names.into_iter().map(|n| folder.join(n)).collect())
+                            });
+                        if record.split {
+                            // Neither direction may cross a failed compensation.
+                            journal.clear();
+                        } else {
+                            journal.finish_paste(direction, result.is_ok(), record);
+                        }
+                        result
+                    } else {
+                        context.gate.check().and_then(|_| {
+                            crate::rename::native::replay(
+                                &mut journal,
+                                &scope,
+                                &folder,
+                                direction,
+                                || {
+                                    #[cfg(load_probe)]
+                                    match folder.file_name().and_then(|s| s.to_str()) {
+                                        Some("HeldRename") => crate::hold_probe(frame, 10),
+                                        Some("LeaveRename") => crate::hold_probe(frame, 11),
+                                        Some("ReplaceRename") => crate::hold_probe(frame, 12),
+                                        _ => (),
+                                    }
+                                },
+                                || context.gate.commit(),
+                            )
+                        })
+                    };
                     #[cfg(load_probe)]
                     context.stamp();
-                    if tx.send((context, record, outcome)).is_ok() {
+                    if tx.send((context, journal, outcome)).is_ok() {
                         // Publish before waking. The frame timer backs up a full message queue.
                         unsafe {
                             crate::PostMessageW(frame, 0, 0, 0);
@@ -172,12 +205,9 @@ mod worker {
                     }
                 })
                 .map_err(|_| "Recovery unavailable")?;
-            if let Err(e) = start.send(
-                history
-                    .take_paste(direction)
-                    .ok_or("Recovery unavailable")?,
-            ) {
-                history.finish_paste(direction, false, e.0);
+            // Move both stacks, including paste snapshots, without cloning any payloads.
+            if let Err(e) = start.send(std::mem::take(history)) {
+                *history = e.0;
                 return Err("Recovery unavailable");
             }
             Ok(Self {
@@ -200,7 +230,7 @@ mod worker {
                     history.clear();
                     Some(Err("Recovery failed"))
                 }
-                Ok((context, record, outcome)) => {
+                Ok((context, journal, outcome)) => {
                     *slot = context.slot;
                     #[cfg(load_probe)]
                     {
@@ -208,12 +238,7 @@ mod worker {
                         context.publish();
                     }
                     if self.track {
-                        if record.split {
-                            // Neither direction may cross a failed compensation.
-                            history.clear();
-                        } else {
-                            history.finish_paste(self.direction, outcome.is_ok(), record);
-                        }
+                        *history = journal;
                     }
                     Some(outcome)
                 }

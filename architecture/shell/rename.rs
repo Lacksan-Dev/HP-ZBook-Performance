@@ -125,6 +125,16 @@ impl<T> Journal<T> {
         }
     }
 
+    pub(crate) fn ensure_available(&mut self, direction: Direction) -> Result<(), &'static str> {
+        if self.source(direction).is_empty() {
+            return Err(match direction {
+                Direction::Undo => "Nothing to undo",
+                Direction::Redo => "Nothing to redo",
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn next_is_paste(&mut self, direction: Direction) -> bool {
         matches!(self.source(direction).last(), Some(Edit::Paste(_)))
     }
@@ -169,11 +179,12 @@ impl<T> Journal<T> {
         folder: &Path,
         apply: impl FnOnce(&Path, &str, Identity) -> Result<PathBuf, &'static str>,
     ) -> Result<(PathBuf, PathBuf), &'static str> {
-        let (source, target, empty) = match direction {
-            Direction::Undo => (&mut self.done, &mut self.undone, "Nothing to undo"),
-            Direction::Redo => (&mut self.undone, &mut self.done, "Nothing to redo"),
+        self.ensure_available(direction)?;
+        let (source, target) = match direction {
+            Direction::Undo => (&mut self.done, &mut self.undone),
+            Direction::Redo => (&mut self.undone, &mut self.done),
         };
-        let Edit::Rename(entry) = source.last().ok_or(empty)? else {
+        let Some(Edit::Rename(entry)) = source.last() else {
             return Err("Paste pending");
         };
         let (from, to) = match direction {
@@ -199,7 +210,9 @@ impl<T> Journal<T> {
 pub mod native {
     use super::*;
     use crate::{
-        address, transfer::native::Shelf, wide, SendMessageW, SetFocus, SetWindowTextW, H,
+        address,
+        transfer::native::{Replayed, Scope, Shelf},
+        wide, SendMessageW, SetFocus, SetWindowTextW, H,
     };
     use std::{
         fs::{File, OpenOptions},
@@ -248,6 +261,13 @@ pub mod native {
         n as usize + 1 == expected.len() && buf == expected
     }
     pub(crate) fn move_exclusive(handle: H, target: &Path) -> Result<(), &'static str> {
+        move_when_ready(handle, target, || Ok(()))
+    }
+    fn move_when_ready(
+        handle: H,
+        target: &Path,
+        commit: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
         if target.symlink_metadata().is_ok() {
             return Err("Name exists");
         }
@@ -258,6 +278,7 @@ pub mod native {
         let size = size_of::<Info>() + units.len() * 2;
         let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
         let info = storage.as_mut_ptr().cast::<Info>();
+        commit()?;
         let ok = unsafe {
             (*info).bytes = bytes as u32;
             std::ptr::copy_nonoverlapping(
@@ -287,8 +308,8 @@ pub mod native {
     }
 
     impl Draft {
-        fn open(shelf: &Shelf, path: &Path) -> Option<Self> {
-            let (resolved, directory) = shelf.source(path)?;
+        fn open(scope: &Scope, path: &Path) -> Option<Self> {
+            let (resolved, directory) = scope.source(path)?;
             path.file_name()?.to_str()?;
             // DELETE | FILE_READ_ATTRIBUTES, shared read/write/delete. Open the
             // reparse point itself and allow a directory handle.
@@ -318,12 +339,17 @@ pub mod native {
         fn matches(&self) -> bool {
             matches_path(self.file.as_raw_handle() as H, &self.resolved)
         }
-        fn apply(&self, shelf: &mut Shelf, name: &str) -> Result<PathBuf, &'static str> {
+        fn apply(
+            &self,
+            scope: &Scope,
+            name: &str,
+            commit: impl FnOnce() -> Result<(), &'static str>,
+        ) -> Result<PathBuf, &'static str> {
             if !valid(name) {
                 return Err("Invalid name");
             }
             if !self.matches()
-                || !shelf
+                || !scope
                     .source(&self.original)
                     .is_some_and(|(p, d)| p == self.resolved && d == self.directory)
             {
@@ -334,10 +360,35 @@ pub mod native {
                 return Ok(next);
             }
             let target = self.resolved.with_file_name(name);
-            move_exclusive(self.file.as_raw_handle() as H, &target)?;
-            shelf.renamed(&self.resolved, &target);
+            move_when_ready(self.file.as_raw_handle() as H, &target, commit)?;
             Ok(next)
         }
+    }
+
+    pub(crate) fn replay<T>(
+        history: &mut Journal<T>,
+        scope: &Scope,
+        folder: &Path,
+        direction: Direction,
+        verified: impl FnOnce(),
+        commit: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<Replayed, &'static str> {
+        let mut resolved = None;
+        let (old, new) = history.replay(direction, folder, |from, name, expected| {
+            let draft = Draft::open(scope, from).ok_or("Rename unavailable")?;
+            if draft.identity() != Some(expected) {
+                return Err("Source changed");
+            }
+            verified();
+            let next = draft.apply(scope, name, commit)?;
+            resolved = Some(draft.resolved);
+            Ok(next)
+        })?;
+        Ok(Replayed::Rename {
+            old,
+            new,
+            resolved: resolved.unwrap(),
+        })
     }
 
     #[derive(Default)]
@@ -351,37 +402,6 @@ pub mod native {
             self.notice = None;
         }
 
-        pub fn replay(
-            &mut self,
-            shelf: &mut Shelf,
-            folder: &Path,
-            direction: Direction,
-        ) -> Option<(PathBuf, PathBuf)> {
-            // Applying the rename also rebases the shelf's staged sources.
-            // The synchronous operation returns the journal before UI dispatch.
-            let mut history = std::mem::take(&mut shelf.history);
-            let result = history.replay(direction, folder, |from, name, expected| {
-                let draft = Draft::open(shelf, from).ok_or("Rename unavailable")?;
-                if draft.identity() != Some(expected) {
-                    return Err("Source changed");
-                }
-                draft.apply(shelf, name)
-            });
-            shelf.history = history;
-            match result {
-                Ok(paths) => {
-                    self.notice = Some(match direction {
-                        Direction::Undo => "Rename undone",
-                        Direction::Redo => "Rename redone",
-                    });
-                    Some(paths)
-                }
-                Err(message) => {
-                    self.notice = Some(message);
-                    None
-                }
-            }
-        }
         pub fn active(&self) -> bool {
             self.draft.is_some()
         }
@@ -390,7 +410,7 @@ pub mod native {
                 self.notice = Some("Select one item");
                 return;
             };
-            let Some(draft) = Draft::open(shelf, path) else {
+            let Some(draft) = shelf.scope().and_then(|scope| Draft::open(scope, path)) else {
                 self.notice = Some("Rename unavailable");
                 return;
             };
@@ -404,8 +424,10 @@ pub mod native {
         }
         pub fn commit(&mut self, shelf: &mut Shelf, field: H) -> Option<(PathBuf, PathBuf)> {
             let draft = self.draft.as_ref()?;
-            match draft.apply(shelf, &address::read(field)) {
+            let name = address::read(field);
+            match draft.apply(shelf.scope()?, &name, || Ok(())) {
                 Ok(next) => {
+                    shelf.renamed(&draft.resolved, &draft.resolved.with_file_name(&name));
                     shelf
                         .history
                         .record(&draft.original, &next, draft.identity());

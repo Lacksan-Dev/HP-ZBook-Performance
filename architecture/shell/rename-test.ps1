@@ -115,6 +115,83 @@ Wait-Status 'Nothing to undo'
 if([IO.File]::ReadAllText((Join-Path $dir 'Branch\leaf')) -cne 'nested'){throw 'Branch lost child'}
 Write-Host 'UNDO PASS collision retry, folder identity, replacement refusal, reselection, redo and scope'
 
+# Stop after opening and identifying the source, before final path validation.
+# All UI and filesystem checks below must finish before the worker can proceed.
+foreach($case in 'HeldRename','LeaveRename','ReplaceRename'){
+    $id=switch($case){
+        'HeldRename' {10}
+        'LeaveRename' {11}
+        'ReplaceRename' {12}
+    }
+    $dir=Join-Path $Fixture $case
+    $null=[IO.Directory]::CreateDirectory($dir)
+    $old=Join-Path $dir 'Alpha'
+    $next=Join-Path $dir 'Zulu'
+    $held=Join-Path $dir 'Parked'
+    [IO.File]::WriteAllText($old,'original')
+    Visit-Transfer $dir 1
+    Start-RenameEdit 'Alpha'
+    Set-AddressText 'Zulu'
+    Send-Key $address 13
+    Wait-Renamed $dir 'Zulu' 1 $true
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Replay.Complete',[intptr]2)){throw 'Reset failed'}
+    try{
+        Send-HistoryKey $undo
+        Wait-Probe $id
+        Wait-Status 'Checking files'
+        switch($id){
+            10 {
+                Send-Key $lists.Rust 27
+                Wait-Status 'Stopping recovery'
+            }
+            11 {
+                Visit-Transfer $source 8
+                Assert-Address $source
+            }
+            12 {
+                [IO.File]::Move($next,$held)
+                [IO.File]::WriteAllText($next,'replacement')
+                Await-View Rust $dir 2
+            }
+        }
+        if([Nav]::GetProp($frames.Rust,'Lacksan.Probe.State').ToInt32() -ne $id){
+            throw "UI response missed rename hold $case"
+        }
+    }finally{
+        if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]$id)){throw 'Release failed'}
+    }
+    $limit=[Diagnostics.Stopwatch]::StartNew()
+    while([Nav]::GetProp($frames.Rust,'Lacksan.Replay.Complete').ToInt32() -ne 1){
+        if($limit.ElapsedMilliseconds -gt 5000){throw "Missing rename completion $case"}
+        [Threading.Thread]::Sleep(1)
+    }
+    if([IO.File]::Exists($old)){throw "Unexpected rename $case"}
+    if($id -eq 12){
+        Wait-Status 'Source changed'
+        if([IO.File]::ReadAllText($held) -cne 'original' -or
+           [IO.File]::ReadAllText($next) -cne 'replacement'){throw 'Replacement changed'}
+        continue
+    }
+    if([IO.File]::ReadAllText($next) -cne 'original'){throw 'Cancelled undo changed data'}
+    if($id -eq 10){
+        Wait-Status 'Recovery cancelled'
+        Send-HistoryKey $undo
+        Wait-Status 'Rename undone'
+        Wait-Renamed $dir 'Alpha' 1 $true
+        if([IO.File]::ReadAllText($old) -cne 'original'){throw 'Retry lost data'}
+        Send-HistoryKey $redo
+        Wait-Status 'Rename redone'
+        Wait-Renamed $dir 'Zulu' 1 $true
+    }else{
+        Await-View Rust $source 8
+        Assert-Address $source
+        Send-HistoryKey $undo
+        Wait-Status 'Nothing to undo'
+        if(!(Test-Bytes $source)){throw 'Stale history changed input'}
+    }
+}
+Write-Host 'RENAME PASS Escape, retry, redo, navigation and same-path replacement during worker hold'
+
 # Alternate order, prepare both sides before timing, observe identical on-disk results.
 $shell=New-Object -ComObject Shell.Application
 foreach($trial in 0..10){

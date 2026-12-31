@@ -328,9 +328,37 @@ pub mod native {
         }
     }
 
-    pub struct Shelf {
+    // Workers may validate paths without access to mutable frame state.
+    #[derive(Clone)]
+    pub(crate) struct Scope {
         base: PathBuf,
-        root: PathBuf,
+        pub(super) root: PathBuf,
+    }
+    impl Scope {
+        pub fn source(&self, path: &Path) -> Option<(PathBuf, bool)> {
+            let relative = path.strip_prefix(&self.base).ok()?;
+            if relative.as_os_str().is_empty()
+                || relative
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return None;
+            }
+            inspect(&self.root, &self.root.join(relative)).ok()
+        }
+    }
+
+    pub enum Replayed {
+        Paste(Vec<PathBuf>),
+        Rename {
+            old: PathBuf,
+            new: PathBuf,
+            resolved: PathBuf,
+        },
+    }
+
+    pub struct Shelf {
+        scope: Scope,
         files: Vec<PathBuf>,
         job: Option<Job>,
         recovery: Option<replay::Replay>,
@@ -362,8 +390,10 @@ pub mod native {
                 return None;
             }
             Some(Self {
-                base: base.to_owned(),
-                root,
+                scope: Scope {
+                    base: base.to_owned(),
+                    root,
+                },
                 files: vec![],
                 job: None,
                 recovery: None,
@@ -373,19 +403,8 @@ pub mod native {
             })
         }
 
-        pub fn source(&self, path: &Path) -> Option<(PathBuf, bool)> {
-            if self.job.is_some() || self.recovery.is_some() {
-                return None;
-            }
-            let relative = path.strip_prefix(&self.base).ok()?;
-            if relative.as_os_str().is_empty()
-                || relative
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_)))
-            {
-                return None;
-            }
-            inspect(&self.root, &self.root.join(relative)).ok()
+        pub(crate) fn scope(&self) -> Option<&Scope> {
+            (self.job.is_none() && self.recovery.is_none()).then_some(&self.scope)
         }
         pub fn renamed(&mut self, old: &Path, new: &Path) {
             for path in &mut self.files {
@@ -403,35 +422,32 @@ pub mod native {
             }
         }
 
-        pub fn replay_copy(
+        pub fn start_replay(
             &mut self,
             frame: H,
             folder: &Path,
             direction: Direction,
-        ) -> Option<Result<(), &'static str>> {
-            if self.recovery.is_some() || self.job.is_some() {
-                return Some(Ok(()));
+        ) -> Result<(), &'static str> {
+            if self.scope().is_none() {
+                return Ok(());
             }
-            if !self.history.next_is_paste(direction) {
-                return None;
-            }
-            let Ok(relative) = folder.strip_prefix(&self.base) else {
-                return Some(Err("Folder changed"));
-            };
+            self.history.ensure_available(direction)?;
+            let relative = folder
+                .strip_prefix(&self.scope.base)
+                .map_err(|_| "Folder changed")?;
             if unsafe { SetTimer(frame, TIMER, 50, 0) } == 0 {
-                return Some(Err("Recovery unavailable"));
+                return Err("Recovery unavailable");
             }
             self.stage = None;
-            let result = replay::Replay::start(
+            match replay::Replay::start(
                 frame,
-                self.root.clone(),
+                self.scope.clone(),
                 folder.to_owned(),
-                self.root.join(relative),
+                self.scope.root.join(relative),
                 direction,
                 self.slot,
                 &mut self.history,
-            );
-            Some(match result {
+            ) {
                 Ok(task) => {
                     self.recovery = Some(task);
                     Ok(())
@@ -442,19 +458,23 @@ pub mod native {
                     }
                     Err(e)
                 }
-            })
+            }
         }
 
         pub fn take_replay(
             &mut self,
             frame: H,
-        ) -> Option<(Direction, Result<Vec<PathBuf>, &'static str>)> {
+        ) -> Option<(Direction, Result<Replayed, &'static str>)> {
             let task = self.recovery.as_mut()?;
             let result = task.take(&mut self.history, &mut self.slot)?;
             unsafe {
                 KillTimer(frame, TIMER);
             }
             let finished = self.recovery.take().unwrap();
+            // Staged sources survive navigation, even when the old view has gone.
+            if let Ok(Replayed::Rename { resolved, new, .. }) = &result {
+                self.renamed(resolved, &resolved.with_file_name(new.file_name().unwrap()));
+            }
             finished.track.then_some((finished.direction, result))
         }
 
@@ -495,11 +515,11 @@ pub mod native {
                 for index in indices() {
                     let Some(relative) = paths
                         .get(index)
-                        .and_then(|p| p.strip_prefix(&self.base).ok())
+                        .and_then(|p| p.strip_prefix(&self.scope.base).ok())
                     else {
                         break;
                     };
-                    self.files.push(self.root.join(relative));
+                    self.files.push(self.scope.root.join(relative));
                 }
                 if self.files.len() != count {
                     self.files.clear();
@@ -519,12 +539,12 @@ pub mod native {
                 self.stage = Some(Stage::SelectFiles);
                 return;
             }
-            let Ok(relative) = dest.strip_prefix(&self.base) else {
+            let Ok(relative) = dest.strip_prefix(&self.scope.base) else {
                 return;
             };
-            let dest = self.root.join(relative);
+            let dest = self.scope.root.join(relative);
             let files = self.files.clone();
-            let root = self.root.clone();
+            let root = self.scope.root.clone();
             let progress = Arc::new(Progress::default());
             let shared = progress.clone();
             // Refuse to start without a way to poll the worker. One fixed-rate

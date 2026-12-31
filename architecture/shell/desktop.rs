@@ -35,7 +35,7 @@ mod task_events;
 mod tasks;
 mod topology;
 mod transfer;
-use transfer::native::Shelf;
+use transfer::native::{Replayed, Shelf};
 mod virtual_list;
 use std::rc::Rc;
 use tasks::{Task, SLOTS};
@@ -475,27 +475,41 @@ fn run_frame(
             }
             // A late replay must never replace a newer navigation request or draft.
             if let Some((direction, result)) = shelf.as_mut().and_then(|s| s.take_replay(frame)) {
+                if let Ok(Replayed::Rename { old, new, .. }) = &result {
+                    history.renamed(old, new);
+                }
                 if mode == 1
                     && !dirty
                     && pending.is_none()
                     && address_request.is_none()
                     && !loader.as_ref().is_some_and(|worker| worker.busy())
                 {
+                    let redo = direction == rename::Direction::Redo;
+                    let refresh = GetFocus() != address
+                        && GetCapture() == 0
+                        && address::read(address) == history.current().to_string_lossy();
+                    if result.is_ok() && refresh {
+                        pending = Some(Action::Open(history.current().to_owned()));
+                    }
                     renaming.notice = Some(match result {
-                        Ok(restored) => {
-                            if GetFocus() != address
-                                && GetCapture() == 0
-                                && address::read(address) == history.current().to_string_lossy()
-                            {
-                                pending = Some(Action::Open(history.current().to_owned()));
-                                if direction == rename::Direction::Redo {
-                                    restored_selection = Some(restored);
-                                }
+                        Ok(Replayed::Paste(restored)) => {
+                            if refresh && redo {
+                                restored_selection = Some(restored);
                             }
-                            if direction == rename::Direction::Redo {
+                            if redo {
                                 "Copy restored"
                             } else {
                                 "Copy undone"
+                            }
+                        }
+                        Ok(Replayed::Rename { new, .. }) => {
+                            if refresh {
+                                restored_selection = Some(vec![new]);
+                            }
+                            if redo {
+                                "Rename redone"
+                            } else {
+                                "Rename undone"
                             }
                         }
                         Err(message) => message,
@@ -1072,17 +1086,8 @@ fn run_frame(
                         if let Some(direction) = rename::shortcut(ctrl, msg[2]) {
                             if !destination_failed && !renaming.active() && msg[3] & (1 << 30) == 0
                             {
-                                if let Some(started) =
-                                    s.replay_copy(frame, history.current(), direction)
-                                {
-                                    renaming.notice = started.err();
-                                } else if let Some((old, new)) =
-                                    renaming.replay(s, history.current(), direction)
-                                {
-                                    history.renamed(&old, &new);
-                                    restored_selection = Some(vec![new]);
-                                    pending = Some(Action::Open(history.current().to_owned()));
-                                }
+                                renaming.notice =
+                                    s.start_replay(frame, history.current(), direction).err();
                             }
                             continue;
                         }
