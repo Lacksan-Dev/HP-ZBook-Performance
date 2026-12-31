@@ -31,6 +31,7 @@ pub struct Report {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Ready(usize),
+    Drag(&'static str),
     SelectFiles,
     TooMany,
     Running(usize, usize),
@@ -44,6 +45,7 @@ pub enum Stage {
 impl Stage {
     pub fn label(self) -> String {
         match self {
+            Self::Drag(message) => message.into(),
             Self::Ready(n) => format!("{n} ready to paste"),
             Self::SelectFiles => "Select items first".into(),
             Self::TooMany => format!("Limit: {LIMIT} items"),
@@ -368,6 +370,7 @@ pub mod native {
     }
 
     struct Job {
+        count: usize,
         reply: std::sync::mpsc::Sender<Choice>,
         progress: Arc<Progress>,
         worker: JoinHandle<io::Result<(Report, Option<undo::Receipt>)>>,
@@ -596,7 +599,42 @@ pub mod native {
             });
         }
 
+        pub fn drag_status(&mut self, text: &'static str) {
+            self.stage = Some(Stage::Drag(text));
+        }
+
+        pub fn drop_icons(
+            &mut self,
+            frame: H,
+            folder: &Path,
+            paths: &[PathBuf],
+            indices: Vec<usize>,
+            dest: &Path,
+        ) {
+            if self.scope().is_none()
+                || self.public.is_none()
+                || folder != self.scope.base
+                || dest.parent() != Some(folder)
+                || indices
+                    .iter()
+                    .any(|&i| paths.get(i).is_none_or(|p| p == dest))
+            {
+                return;
+            }
+            // A drag has its own source selection. Preserve the Ctrl+C shelf.
+            let saved = std::mem::take(&mut self.files);
+            self.stage(folder, paths, indices.len(), || indices);
+            if matches!(self.stage, Some(Stage::Ready(_))) {
+                self.start_copy(frame, dest, true);
+            }
+            self.files = saved;
+        }
+
         pub fn paste(&mut self, frame: H, dest: &Path) {
+            self.start_copy(frame, dest, false);
+        }
+
+        fn start_copy(&mut self, frame: H, dest: &Path, dropping: bool) {
             if self.job.is_some() || self.recovery.is_some() {
                 return;
             }
@@ -625,7 +663,17 @@ pub mod native {
                 crate::gate(frame, &dest, true);
                 // One ordered record for the whole selection. Only this worker
                 // touches it. Leave the lock free during I/O and conflict prompts.
-                *shared.receipt.lock().unwrap() = undo::Receipt::new(files.len());
+                let mut receipt = undo::Receipt::new(files.len());
+                // Keep the drop directory pinned across conflict prompts and all writes.
+                let _pin = if dropping {
+                    Some(
+                        undo::Receipt::pin_drop(&root, &dest, receipt.as_mut())
+                            .ok_or(io::ErrorKind::InvalidInput)?,
+                    )
+                } else {
+                    None
+                };
+                *shared.receipt.lock().unwrap() = receipt;
                 let probe_copy = |from: &Path, to: &Path, stop: &AtomicBool| {
                     let batch = if to.parent() == Some(dest.as_path()) {
                         shared.receipt.lock().unwrap().take()
@@ -674,6 +722,7 @@ pub mod native {
             match worker {
                 Ok(worker) => {
                     self.job = Some(Job {
+                        count: self.files.len(),
                         track: true,
                         progress,
                         worker,
@@ -708,10 +757,7 @@ pub mod native {
                     } else if children > 0 {
                         Stage::Folder(children)
                     } else {
-                        Stage::Running(
-                            job.progress.processed.load(Ordering::Relaxed),
-                            self.files.len(),
-                        )
+                        Stage::Running(job.progress.processed.load(Ordering::Relaxed), job.count)
                     });
                 }
                 unsafe {

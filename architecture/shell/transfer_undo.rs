@@ -300,6 +300,7 @@ mod native {
     #[derive(Default)]
     pub(crate) struct Receipt {
         entries: Vec<Entry>,
+        dropped_into: Option<(PathBuf, FileId)>,
         budget: Budget,
         recovery: Option<PathBuf>,
         parked: bool,
@@ -312,6 +313,21 @@ mod native {
                 budget: Budget::new(requested)?,
                 ..Self::default()
             })
+        }
+
+        pub(in crate::transfer) fn pin_drop(
+            root: &Path,
+            target: &Path,
+            receipt: Option<&mut Self>,
+        ) -> Option<File> {
+            if target.parent() != Some(root) {
+                return None;
+            }
+            let (pin, id) = directory_pin(root, target)?;
+            if let Some(record) = receipt {
+                record.dropped_into = Some((target.to_owned(), id));
+            }
+            Some(pin)
         }
 
         pub(in crate::transfer) fn capture(
@@ -389,6 +405,24 @@ mod native {
                 (Direction::Redo, false) => return Err("Nothing to redo"),
                 _ => {}
             }
+            // A grid drop belongs to the current desktop's journal. Replay
+            // only inside the original direct child, never a same-name replacement.
+            let _pin;
+            let mut drop_name = None;
+            let folder = if let Some((target, expected)) = &self.dropped_into {
+                if folder != root || target.parent() != Some(root) {
+                    return Err("Folder changed");
+                }
+                let (pin, id) = directory_pin(root, target).ok_or("Folder changed")?;
+                if id != *expected {
+                    return Err("Folder changed");
+                }
+                _pin = pin;
+                drop_name = Some(target.file_name().ok_or("Folder changed")?.to_owned());
+                target.as_path()
+            } else {
+                folder
+            };
             if checked(root, folder, true).as_deref().ok() != Some(folder) {
                 return Err("Folder changed");
             }
@@ -498,7 +532,7 @@ mod native {
             }) {
                 Ok(()) => {
                     self.parked = !self.parked;
-                    Ok(names)
+                    Ok(drop_name.map(|name| vec![name]).unwrap_or(names))
                 }
                 Err(Failure::Reverted(reason)) => Err(reason),
                 Err(Failure::Split) => {

@@ -558,10 +558,37 @@ impl View {
         if !self.showing_grid {
             return true;
         }
+        self.icon_at(list, point) == Some(index)
+    }
+
+    pub unsafe fn icon_at(&self, list: H, point: usize) -> Option<usize> {
+        if !self.showing_grid || list != self.grid {
+            return None;
+        }
         // LVHITTESTINFO starts with a signed client POINT followed by flags.
         let mut hit = [point as i16 as i32, (point >> 16) as i16 as i32, 0, 0, 0, 0];
         let row = SendMessageW(list, 0x1012, 0, hit.as_mut_ptr() as H);
-        row >= 0 && row as usize == index && hit[2] & 6 != 0
+        (row >= 0 && hit[2] & 6 != 0).then_some(row as usize)
+    }
+
+    pub unsafe fn select_icon(&self, list: H, index: usize) {
+        self.mark_all(list, false);
+        let state = Item {
+            state: 3,
+            state_mask: 3,
+            ..std::mem::zeroed()
+        };
+        SendMessageW(list, LVM_SETITEMSTATE, index, &state as *const _ as H);
+        SendMessageW(list, 0x1043, 0, index as H);
+    }
+
+    pub unsafe fn drop_highlight(&self, list: H, index: usize, on: bool) {
+        let state = Item {
+            state: if on { 8 } else { 0 },
+            state_mask: 8,
+            ..std::mem::zeroed()
+        };
+        SendMessageW(list, LVM_SETITEMSTATE, index, &state as *const _ as H);
     }
     // Folder controls only. Commands and running windows remain single-select.
     pub unsafe fn count(&self, list: H) -> usize {

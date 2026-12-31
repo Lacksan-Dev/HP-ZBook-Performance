@@ -109,3 +109,4 @@ try{
     }
     Write-Host 'GRID PASS select all, Escape, live insertion, shadow, mixed copy, public write refusal, folder, undo and redo'
 }finally{Close-Host $app}
+& "$PSScriptRoot/grid-drag-test.ps1" -Lab (Join-Path $Base "DragLab") -Rows $Rows -Prepared $Prepared

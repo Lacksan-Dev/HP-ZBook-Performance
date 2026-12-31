@@ -7,6 +7,7 @@ mod folder_items;
 mod folder_load;
 mod folder_watch;
 mod geometry;
+mod grid_drag;
 mod icon_grid;
 mod ime;
 mod keyboard;
@@ -471,6 +472,7 @@ fn run_frame(
         let mut submitted: Option<String> = None;
         let mut following = false;
         let mut folder_ready = false;
+        let mut drag = grid_drag::Drag::default();
         #[cfg(load_probe)]
         let mut view_start: Option<std::time::Instant> = None;
         // An empty placeholder has no selection to commit to history.
@@ -1139,6 +1141,33 @@ fn run_frame(
                         };
                         renaming.begin(frame, s, path);
                     }
+                    continue;
+                }
+            }
+            if let Some(s) = &mut shelf {
+                let ready = mode == 1
+                    && !loading
+                    && !awaiting_first
+                    && !unavailable
+                    && !destination_failed
+                    && !renaming.active()
+                    && !renaming.busy()
+                    && s.scope().is_some()
+                    && folder_items::desktop(history.current()).is_some();
+                if drag.handle(
+                    frame,
+                    list,
+                    h,
+                    event,
+                    msg[2],
+                    msg[3],
+                    ready,
+                    &view,
+                    history.current(),
+                    &paths,
+                    &directory_hints,
+                    s,
+                ) {
                     continue;
                 }
             }
