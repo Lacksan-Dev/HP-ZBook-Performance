@@ -373,3 +373,60 @@ foreach($operationName in 'RenameFile','UndoRename'){
         Write-Host "RENAME $operationName $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
     }
 }
+
+# Compare only the Enter dispatch policy. The same preview prepares the draft
+# on its normal worker before each trial. Test controls exist only in probe.exe.
+$phases=@('Dispatch','Work','Delivery')
+foreach($trial in 0..20){
+    $order=if($trial%2){'Reuse','Fresh'}else{'Fresh','Reuse'}
+    foreach($side in $order){
+        $dir=Join-Path $Fixture "Worker-$trial-$side"
+        $null=[IO.Directory]::CreateDirectory($dir)
+        $old=Join-Path $dir 'Alpha'
+        $next=Join-Path $dir 'Zulu'
+        $other=Join-Path $dir 'Middle'
+        [IO.File]::WriteAllText($old,'payload')
+        [IO.File]::WriteAllText($other,'unchanged')
+        $timer=[Diagnostics.Stopwatch]::new()
+        $status='failed'
+        try{
+            Visit-Transfer $dir 2
+            Start-RenameEdit 'Alpha'
+            Set-AddressText 'Zulu'
+            $policy=if($side -eq 'Fresh'){1}else{2}
+            if(![Nav]::SetProp($frames.Rust,'Lacksan.Edit.Strategy',[intptr]$policy) -or
+               ![Nav]::SetProp($frames.Rust,'Lacksan.Edit.Observed',[intptr]3)){
+                throw 'Worker policy setup failed'
+            }
+            foreach($phase in $phases){
+                if(![Nav]::SetProp($frames.Rust,"Lacksan.Edit.$phase",[intptr](-1))){throw 'Phase reset failed'}
+            }
+            $timer.Start()
+            Send-Key $address 13
+            Wait-Renamed $dir 'Zulu' 2 $true
+            $timer.Stop()
+            if([Nav]::GetProp($frames.Rust,'Lacksan.Edit.Observed').ToInt32() -ne $policy){
+                throw "Unexpected worker strategy for $side"
+            }
+            if([IO.File]::Exists($old) -or [IO.File]::ReadAllText($next) -cne 'payload' -or
+               [IO.File]::ReadAllText($other) -cne 'unchanged'){throw 'Worker file parity failed'}
+            foreach($phase in $phases){
+                $raw=[Nav]::GetProp($frames.Rust,"Lacksan.Edit.$phase").ToInt64()
+                if($raw -lt 1){throw "Missing worker phase $phase"}
+                $Rows.Add([pscustomobject]@{operation="F2$phase";variant=$side;trial=$trial;ms=(($raw-1)/1000.0);status='ok'})
+            }
+            $status='ok'
+        }finally{
+            $timer.Stop()
+            $Rows.Add([pscustomobject]@{operation='F2Ready';variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+            if(![Nav]::SetProp($frames.Rust,'Lacksan.Edit.Strategy',[intptr]2)){throw 'Worker reset failed'}
+        }
+    }
+}
+foreach($metric in 'F2Dispatch','F2Work','F2Delivery','F2Ready'){
+    foreach($side in 'Fresh','Reuse'){
+        $a=@($Rows|Where-Object {$_.operation -eq $metric -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 20){throw "Incomplete $metric $side"}
+        Write-Host "WORKER $metric $side n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+    }
+}

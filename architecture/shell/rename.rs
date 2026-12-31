@@ -206,6 +206,10 @@ impl<T> Journal<T> {
     }
 }
 
+#[cfg(any(windows, test))]
+#[path = "rename_worker.rs"]
+mod worker;
+
 #[cfg(windows)]
 pub mod native {
     use super::*;
@@ -397,7 +401,7 @@ pub mod native {
             mpsc::{self, Receiver, TryRecvError},
             Arc,
         },
-        thread::{self, JoinHandle},
+        thread::JoinHandle,
     };
     const EDIT_TIMER: usize = 5;
     const EM_SETREADONLY: u32 = 0x00cf;
@@ -412,9 +416,43 @@ pub mod native {
     }
     type Outcome = Result<Update, &'static str>;
 
+    struct Completion {
+        outcome: Outcome,
+        #[cfg(load_probe)]
+        times: [std::time::Instant; 3],
+    }
+
+    #[cfg(load_probe)]
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetPropW(h: H, name: *const u16) -> H;
+        fn SetPropW(h: H, name: *const u16, value: H) -> i32;
+    }
+
+    #[cfg(load_probe)]
+    impl Completion {
+        unsafe fn report(&self, frame: H, fresh: bool) {
+            let [sent, start, end] = self.times;
+            let received = std::time::Instant::now();
+            for (phase, interval) in [
+                ("Dispatch", start - sent),
+                ("Work", end - start),
+                ("Delivery", received - end),
+            ] {
+                let key = wide(format!("Lacksan.Edit.{phase}"));
+                SetPropW(frame, key.as_ptr(), interval.as_micros() as H + 1);
+            }
+            SetPropW(
+                frame,
+                wide("Lacksan.Edit.Observed").as_ptr(),
+                if fresh { 1 } else { 2 },
+            );
+        }
+    }
+
     struct Pending {
         gate: Arc<Gate>,
-        done: Receiver<Outcome>,
+        done: Receiver<Completion>,
         worker: Option<JoinHandle<()>>,
         visible: bool,
         track: bool,
@@ -433,7 +471,9 @@ pub mod native {
     #[derive(Default)]
     pub struct Editor {
         draft: Option<Arc<Draft>>,
+        // Field order ensures cancellation precedes joining the resident thread.
         work: Option<Pending>,
+        dispatcher: worker::Dispatcher,
         pub notice: Option<&'static str>,
     }
 
@@ -467,17 +507,27 @@ pub mod native {
             if unsafe { crate::SetTimer(frame, EDIT_TIMER, 50, 0) } == 0 {
                 return false;
             }
-            let Ok(worker) = thread::Builder::new()
-                .name("file-rename".into())
-                .spawn(move || {
-                    let result = check.check().and_then(|_| run(&check));
-                    if tx.send(result).is_ok() {
-                        unsafe {
-                            crate::PostMessageW(frame, 0, 0, 0);
-                        }
+            #[cfg(load_probe)]
+            let reuse = unsafe { GetPropW(frame, wide("Lacksan.Edit.Strategy").as_ptr()) != 1 };
+            #[cfg(not(load_probe))]
+            let reuse = true;
+            #[cfg(load_probe)]
+            let sent = std::time::Instant::now();
+            let Ok(worker) = self.dispatcher.submit(reuse, move || {
+                #[cfg(load_probe)]
+                let start = std::time::Instant::now();
+                let outcome = check.check().and_then(|_| run(&check));
+                let done = Completion {
+                    outcome,
+                    #[cfg(load_probe)]
+                    times: [sent, start, std::time::Instant::now()],
+                };
+                if tx.send(done).is_ok() {
+                    unsafe {
+                        crate::PostMessageW(frame, 0, 0, 0);
                     }
-                })
-            else {
+                }
+            }) else {
                 unsafe {
                     KillTimer(frame, EDIT_TIMER);
                 }
@@ -486,7 +536,7 @@ pub mod native {
             self.work = Some(Pending {
                 gate,
                 done,
-                worker: Some(worker),
+                worker,
                 visible: true,
                 track: true,
             });
@@ -554,7 +604,13 @@ pub mod native {
             folder: &Path,
         ) -> Option<(PathBuf, PathBuf, bool)> {
             let result = match self.work.as_ref()?.done.try_recv() {
-                Ok(result) => result,
+                Ok(result) => {
+                    #[cfg(load_probe)]
+                    if matches!(result.outcome, Ok(Update::Applied(..))) {
+                        result.report(frame, self.work.as_ref()?.worker.is_some());
+                    }
+                    result.outcome
+                }
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => Err("Rename unavailable"),
             };
@@ -562,10 +618,6 @@ pub mod native {
             let work = self.work.take()?;
             #[cfg(load_probe)]
             {
-                #[link(name = "user32")]
-                extern "system" {
-                    fn SetPropW(h: H, name: *const u16, value: H) -> i32;
-                }
                 SetPropW(frame, wide("Lacksan.Edit.Complete").as_ptr(), 1);
             }
             match result {
