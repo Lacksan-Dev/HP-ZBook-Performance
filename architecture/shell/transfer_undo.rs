@@ -28,20 +28,49 @@ pub(super) enum Failure {
 // Attempt every rollback even if a competing name blocks one of them.
 pub(super) fn relocate<T>(
     moves: &[(T, PathBuf, PathBuf)],
+    verify: impl FnOnce() -> bool,
     mut apply: impl FnMut(&T, &Path) -> Result<(), &'static str>,
 ) -> Result<(), Failure> {
-    for (i, (handle, _, target)) in moves.iter().enumerate() {
-        if let Err(reason) = apply(handle, target) {
-            let mut failure = Failure::Reverted(reason);
-            for (prior, original, _) in moves[..i].iter().rev() {
-                if apply(prior, original).is_err() {
-                    failure = Failure::Split;
-                }
+    let mut completed = 0;
+    let result = moves
+        .iter()
+        .try_for_each(|(handle, _, target)| {
+            apply(handle, target)?;
+            completed += 1;
+            Ok(())
+        })
+        .and_then(|()| verify().then_some(()).ok_or("Copy changed"));
+    result.map_err(|reason| {
+        let mut failure = Failure::Reverted(reason);
+        for (prior, original, _) in moves[..completed].iter().rev() {
+            if apply(prior, original).is_err() {
+                failure = Failure::Split;
             }
-            return Err(failure);
         }
+        failure
+    })
+}
+
+// Reserve all selected roots first. Only descendants spend the remaining
+// entry allowance. File data spends the same byte allowance at every depth.
+#[derive(Clone, Copy, Default)]
+struct Budget {
+    descendants: usize,
+    bytes: u64,
+}
+
+impl Budget {
+    fn new(roots: usize) -> Option<Self> {
+        Some(Self {
+            descendants: MAX_FILES.checked_sub(roots)?,
+            bytes: MAX_BYTES,
+        })
     }
-    Ok(())
+
+    fn charge(&mut self, length: u64) -> Option<()> {
+        self.bytes = self.bytes.checked_sub(length)?;
+        Some(())
+    }
 }
 
 fn snapshot(reader: impl Read) -> Option<Vec<u8>> {
@@ -50,24 +79,36 @@ fn snapshot(reader: impl Read) -> Option<Vec<u8>> {
     (data.len() as u64 <= MAX_BYTES).then_some(data)
 }
 
+// A loose source needs comparison only. Keep one bounded scratch buffer
+// instead of a second full payload while other roots are already retained.
+fn matches_bytes(mut reader: impl Read, expected: &[u8]) -> bool {
+    let mut block = [0u8; 8192];
+    for part in expected.chunks(block.len()) {
+        let current = &mut block[..part.len()];
+        if reader.read_exact(current).is_err() || current != part {
+            return false;
+        }
+    }
+    matches!(reader.read(&mut block[..1]), Ok(0))
+}
+
 // Compare relative names independently of enumeration order. None represents
 // a directory, including an empty one. An empty file has Some(Vec::new()).
 type Manifest<T> = std::collections::BTreeMap<PathBuf, (T, Option<Vec<u8>>)>;
 
 fn manifest<T>(
     folder: &Path,
+    budget: &mut Budget,
     active: impl Fn() -> bool,
     mut open: impl FnMut(&Path, bool) -> Option<(T, std::fs::File)>,
 ) -> Option<Manifest<T>> {
-    let mut budget = MAX_FILES - 1; // count the root
-    let plan = super::tree::plan(folder, &mut budget, || {
+    let plan = super::tree::plan(folder, &mut budget.descendants, || {
         active()
             .then_some(())
             .ok_or(std::io::ErrorKind::Interrupted.into())
     })
     .ok()?;
     let mut result = Manifest::new();
-    let mut remaining = MAX_BYTES;
     for child in plan {
         active().then_some(())?;
         let path = folder.join(&child.relative);
@@ -76,7 +117,7 @@ fn manifest<T>(
             None
         } else {
             let length = file.metadata().ok()?.len();
-            remaining = remaining.checked_sub(length)?;
+            budget.charge(length)?;
             let bytes = snapshot(&file)?;
             if bytes.len() as u64 != length {
                 return None;
@@ -106,8 +147,8 @@ mod native {
         replay::{slots, Context},
     };
     use super::{
-        eligible, manifest, relocate, same_payload, snapshot, Failure, Manifest, MAX_BYTES,
-        MAX_FILES,
+        eligible, manifest, matches_bytes, relocate, same_payload, snapshot, Budget, Failure,
+        Manifest, MAX_BYTES,
     };
     use crate::rename::{
         native::{file_id, matches_path, move_exclusive},
@@ -189,11 +230,16 @@ mod native {
     }
 
     // Shared reads only for descendants. Release them before renaming the root.
-    fn contents(root: &Path, dir: &Path, active: impl Fn() -> bool) -> Option<Manifest<Identity>> {
+    fn contents(
+        root: &Path,
+        dir: &Path,
+        budget: &mut Budget,
+        active: impl Fn() -> bool,
+    ) -> Option<Manifest<Identity>> {
         if checked(root, dir, true).ok()? != dir {
             return None;
         }
-        manifest(dir, active, |path, directory| {
+        manifest(dir, budget, active, |path, directory| {
             if checked(root, path, directory).ok()? != path {
                 return None;
             }
@@ -254,7 +300,7 @@ mod native {
     #[derive(Default)]
     pub(in crate::transfer) struct Receipt {
         entries: Vec<Entry>,
-        bytes: u64,
+        budget: Budget,
         recovery: Option<PathBuf>,
         parked: bool,
         split: bool,
@@ -262,7 +308,10 @@ mod native {
 
     impl Receipt {
         pub(in crate::transfer) fn new(requested: usize) -> Option<Self> {
-            (1..=MAX_FILES).contains(&requested).then(Self::default)
+            (requested > 0).then_some(Self {
+                budget: Budget::new(requested)?,
+                ..Self::default()
+            })
         }
 
         pub(in crate::transfer) fn capture(
@@ -273,8 +322,8 @@ mod native {
             id: FileId,
         ) -> Option<Self> {
             let (_pin, stamp) = verified(root, target, id)?;
-            self.bytes += stamp.bytes.len() as u64;
-            if self.bytes > MAX_BYTES || snapshot(File::open(source).ok()?)? != stamp.bytes {
+            self.budget.charge(stamp.bytes.len() as u64)?;
+            if !matches_bytes(File::open(source).ok()?, &stamp.bytes) {
                 return None;
             }
             self.entries.push(Entry {
@@ -287,6 +336,7 @@ mod native {
 
         // Capture once before publication, even if Keep Both needs several tries.
         pub(in crate::transfer) fn folder(
+            mut self,
             root: &Path,
             source: &Path,
             staged: &Path,
@@ -294,22 +344,24 @@ mod native {
         ) -> Option<Self> {
             let active = || !progress.stop.load(std::sync::atomic::Ordering::Relaxed);
             let (_pin, id) = directory_pin(root, staged)?;
-            let children = contents(root, staged, active)?;
-            if !same_payload(&children, &contents(root, source, active)?) {
+            let mut source_budget = self.budget;
+            let children = contents(root, staged, &mut self.budget, active)?;
+            if !same_payload(
+                &children,
+                &contents(root, source, &mut source_budget, active)?,
+            ) {
                 return None;
             }
-            Some(Self {
-                entries: vec![Entry {
-                    original: staged.to_owned(),
-                    id,
-                    payload: Payload::Folder(children),
-                }],
-                ..Self::default()
-            })
+            self.entries.push(Entry {
+                original: staged.to_owned(),
+                id,
+                payload: Payload::Folder(children),
+            });
+            Some(self)
         }
 
         pub(in crate::transfer) fn published(mut self, path: &Path) -> Self {
-            self.entries[0].original = path.to_owned();
+            self.entries.last_mut().unwrap().original = path.to_owned();
             self
         }
 
@@ -341,6 +393,7 @@ mod native {
             }
             let mut names = Vec::new();
             let mut pins = Vec::new();
+            let mut budget = Budget::new(self.entries.len()).ok_or("Copy unavailable")?;
             for entry in &self.entries {
                 context.gate.check()?;
                 if entry.original.parent() != Some(folder) {
@@ -359,6 +412,9 @@ mod native {
                     Payload::File(stamp) => {
                         let (file, current) =
                             verified(root, &from, entry.id).ok_or("Copy unavailable")?;
+                        budget
+                            .charge(current.bytes.len() as u64)
+                            .ok_or("Copy changed")?;
                         if current != *stamp {
                             return Err("Copy changed");
                         }
@@ -369,7 +425,8 @@ mod native {
                         if id != entry.id {
                             return Err("Copy unavailable");
                         }
-                        let current = contents(root, &from, || context.gate.check().is_ok());
+                        let current =
+                            contents(root, &from, &mut budget, || context.gate.check().is_ok());
                         context.gate.check()?;
                         if current.as_ref() != Some(expected) {
                             return Err("Copy changed");
@@ -415,25 +472,30 @@ mod native {
             }
             #[cfg(load_probe)]
             context.stamp();
-            match relocate(&moves, |file, path| {
+            // Child handles must close before moving a directory. Revalidate
+            // every tree after the last move while all root handles remain pinned.
+            let verify = || {
+                #[cfg(load_probe)]
+                if folder.file_name().and_then(|n| n.to_str()) == Some("HeldMixed") {
+                    crate::hold_probe(context.frame, 9);
+                }
+                let mut budget = Budget::new(self.entries.len()).unwrap();
+                self.entries
+                    .iter()
+                    .zip(&moves)
+                    .all(|(entry, (file, _, target))| match &entry.payload {
+                        Payload::File(stamp) => budget.charge(stamp.bytes.len() as u64).is_some(),
+                        Payload::Folder(expected) => {
+                            matches_path(file.as_raw_handle() as isize, target)
+                                && contents(root, target, &mut budget, || true).as_ref()
+                                    == Some(expected)
+                        }
+                    })
+            };
+            match relocate(&moves, verify, |file, path| {
                 move_exclusive(file.as_raw_handle() as isize, path)
             }) {
                 Ok(()) => {
-                    // A child can change between preflight and the root move.
-                    // Recheck at the new location and compensate by the same handle.
-                    if let Payload::Folder(expected) = &self.entries[0].payload {
-                        let (file, from, target) = &moves[0];
-                        let handle = file.as_raw_handle() as isize;
-                        if !matches_path(handle, target)
-                            || contents(root, target, || true).as_ref() != Some(expected)
-                        {
-                            if move_exclusive(handle, from).is_err() {
-                                self.split = true;
-                                return Err("Check both folders");
-                            }
-                            return Err("Copy changed");
-                        }
-                    }
                     self.parked = !self.parked;
                     Ok(names)
                 }
@@ -454,6 +516,7 @@ mod tests {
     fn read_tree(folder: &Path) -> Option<Manifest<()>> {
         manifest(
             folder,
+            &mut Budget::new(1)?,
             || true,
             |path, _| {
                 let mut open = std::fs::OpenOptions::new();
@@ -485,7 +548,13 @@ mod tests {
         fs::remove_dir(dir.join("other")).unwrap();
         fs::write(dir.join("empty"), b"").unwrap();
         assert!(!matches());
-        assert!(manifest::<()>(&dir, || false, |_, _| panic!("opened after cancel")).is_none());
+        assert!(manifest::<()>(
+            &dir,
+            &mut Budget::new(1).unwrap(),
+            || false,
+            |_, _| panic!("opened after cancel")
+        )
+        .is_none());
     }
 
     #[test]
@@ -512,6 +581,55 @@ mod tests {
         let dir = f.0.join("out");
         std::os::unix::fs::symlink(&f.0, dir.join("loop")).unwrap();
         assert!(read_tree(&dir).is_none());
+    }
+
+    #[test]
+    fn mixed_roots_share_the_descendant_and_data_limits() {
+        use std::fs;
+        let f = super::super::tests::Fixture::new();
+        let dir = f.0.join("out");
+        fs::write(dir.join("nested"), [4, 5]).unwrap();
+        let scan =
+            |b: &mut Budget| manifest(&dir, b, || true, |p, _| Some(((), fs::File::open(p).ok()?)));
+        let mut budget = Budget::new(MAX_FILES - 1).unwrap();
+        budget.charge(MAX_BYTES - 2).unwrap();
+        assert!(scan(&mut budget).is_some());
+        assert_eq!((budget.descendants, budget.bytes), (0, 0));
+        assert!(budget.charge(1).is_none());
+        assert!(scan(&mut Budget::new(MAX_FILES).unwrap()).is_none());
+        let mut short = Budget::new(3).unwrap();
+        short.charge(MAX_BYTES - 1).unwrap();
+        assert!(scan(&mut short).is_none());
+        assert!(Budget::new(MAX_FILES + 1).is_none());
+    }
+
+    #[test]
+    fn post_move_mismatch_returns_every_root_even_after_rollback_conflict() {
+        for blocked in [None, Some(2)] {
+            let mut order = Vec::new();
+            let result = relocate(
+                &plan(),
+                || false,
+                |&i, path| {
+                    if path.starts_with("before") {
+                        order.push(i);
+                        if Some(i) == blocked {
+                            return Err("occupied");
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(order, [3, 2, 1, 0]);
+            assert_eq!(
+                result,
+                Err(if blocked.is_some() {
+                    Failure::Split
+                } else {
+                    Failure::Reverted("Copy changed")
+                })
+            );
+        }
     }
 
     #[test]
@@ -570,15 +688,19 @@ mod tests {
     fn every_failure_position_unwinds_only_completed_moves_in_reverse() {
         for fail in 0..4 {
             let mut order = vec![];
-            let result = relocate(&plan(), |&i, path| {
-                let forward = path.starts_with("after");
-                order.push((i, forward));
-                if i == fail && forward {
-                    Err("collision")
-                } else {
-                    Ok(())
-                }
-            });
+            let result = relocate(
+                &plan(),
+                || true,
+                |&i, path| {
+                    let forward = path.starts_with("after");
+                    order.push((i, forward));
+                    if i == fail && forward {
+                        Err("collision")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
             assert_eq!(result, Err(Failure::Reverted("collision")));
             assert_eq!(
                 order,
@@ -593,15 +715,31 @@ mod tests {
     #[test]
     fn rollback_conflict_is_explicit_and_other_entries_still_return() {
         let mut moved = [false; 4];
-        let result = relocate(&plan(), |&i, path| {
-            if i == 3 || (i == 1 && moved[i]) {
-                return Err("collision");
-            }
-            moved[i] = path.starts_with("after");
-            Ok(())
-        });
+        let result = relocate(
+            &plan(),
+            || true,
+            |&i, path| {
+                if i == 3 || (i == 1 && moved[i]) {
+                    return Err("collision");
+                }
+                moved[i] = path.starts_with("after");
+                Ok(())
+            },
+        );
         assert_eq!(result, Err(Failure::Split));
         assert_eq!(moved, [false, true, false, false]);
+    }
+
+    #[test]
+    fn streamed_source_requires_exact_length_and_all_chunks() {
+        let mut source = vec![5; 16385];
+        let expected = source.clone();
+        assert!(matches_bytes(&source[..], &expected));
+        assert!(matches_bytes(&b""[..], &[]));
+        assert!(!matches_bytes(&source[1..], &expected));
+        assert!(!matches_bytes(&source[..], &expected[1..]));
+        source[8192] = 7;
+        assert!(!matches_bytes(&source[..], &expected));
     }
 
     #[test]
@@ -622,5 +760,6 @@ mod tests {
             }
         }
         assert!(snapshot(Broken).is_none());
+        assert!(!matches_bytes(Broken, &[]));
     }
 }

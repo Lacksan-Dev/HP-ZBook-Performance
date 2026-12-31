@@ -66,7 +66,7 @@ struct Progress {
     #[cfg(windows)]
     waiting: AtomicBool,
     #[cfg(windows)]
-    folder_receipt: std::sync::Mutex<Option<undo::Receipt>>,
+    receipt: std::sync::Mutex<Option<undo::Receipt>>,
 }
 
 fn ordinary(meta: &fs::Metadata) -> bool {
@@ -163,16 +163,15 @@ fn paste(
                     &mut copy,
                     |staged| {
                         #[cfg(windows)]
-                        let mut history = if files.len() == 1 {
-                            undo::Receipt::folder(root, &source, staged, progress)
-                        } else {
-                            None
-                        };
+                        let pending = progress.receipt.lock().unwrap().take();
+                        #[cfg(windows)]
+                        let mut history =
+                            pending.and_then(|batch| batch.folder(root, &source, staged, progress));
                         conflicts.place(&target, true, progress, |candidate| {
                             tree::publish(staged, candidate)?;
                             #[cfg(windows)]
                             if let Some(receipt) = history.take() {
-                                *progress.folder_receipt.lock().unwrap() =
+                                *progress.receipt.lock().unwrap() =
                                     Some(receipt.published(candidate));
                             }
                             Ok(())
@@ -534,14 +533,23 @@ pub mod native {
             let worker = std::thread::Builder::new().spawn(move || {
                 #[cfg(load_probe)]
                 crate::gate(frame, &dest, true);
-                let mut receipt = undo::Receipt::new(files.len());
+                // One ordered record for the whole selection. Only this worker
+                // touches it. Leave the lock free during I/O and conflict prompts.
+                *shared.receipt.lock().unwrap() = undo::Receipt::new(files.len());
                 let probe_copy = |from: &Path, to: &Path, stop: &AtomicBool| {
-                    if receipt.is_some() && to.parent() == Some(dest.as_path()) {
+                    let batch = if to.parent() == Some(dest.as_path()) {
+                        shared.receipt.lock().unwrap().take()
+                    } else {
+                        None // The enclosing folder accounts for staged children.
+                    };
+                    if let Some(batch) = batch {
                         let id = OnceLock::new();
-                        copy_tracking(from, to, stop, Some(&id))?;
-                        receipt = receipt
-                            .take()
-                            .and_then(|batch| batch.capture(&root, from, to, *id.get()?));
+                        if let Err(error) = copy_tracking(from, to, stop, Some(&id)) {
+                            *shared.receipt.lock().unwrap() = Some(batch);
+                            return Err(error);
+                        }
+                        let captured = id.get().and_then(|&id| batch.capture(&root, from, to, id));
+                        *shared.receipt.lock().unwrap() = captured;
                     } else {
                         copy_new(from, to, stop)?;
                     }
@@ -559,7 +567,7 @@ pub mod native {
                     }
                     answers.recv().unwrap_or(Choice::Cancel)
                 })?;
-                let receipt = shared.folder_receipt.lock().unwrap().take().or(receipt);
+                let receipt = shared.receipt.lock().unwrap().take();
                 Ok((
                     report,
                     receipt.filter(|batch| batch.complete(files.len(), report)),
@@ -673,6 +681,50 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
+    fn mixed_late_conflict_returns_a_populated_folder_and_file_by_handle() {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        let f = Fixture::new();
+        let dir = folder(&f);
+        fs::write(f.0.join("loose"), b"loose").unwrap();
+        fs::create_dir(f.0.join("last")).unwrap();
+        let mut moves = Vec::new();
+        for name in ["Bundle", "loose", "last"] {
+            let from = f.0.join(name);
+            let handle = fs::OpenOptions::new()
+                .access_mode(0x10080)
+                .share_mode(3)
+                .custom_flags(0x02200000)
+                .open(&from)
+                .unwrap();
+            moves.push((handle, from, f.0.join("out").join(name)));
+        }
+        let mut calls = 0;
+        let result = undo::relocate(
+            &moves,
+            || panic!("incomplete move"),
+            |file, path| {
+                if calls == 2 {
+                    assert!(f.0.join("out/Bundle/child/empty").is_dir());
+                    assert!(f.0.join("out/loose").is_file());
+                    fs::write(path, b"competing").unwrap();
+                }
+                calls += 1;
+                crate::rename::native::move_exclusive(file.as_raw_handle() as isize, path)
+            },
+        );
+        drop(moves);
+        assert_eq!(result, Err(undo::Failure::Reverted("Name exists")));
+        assert_eq!(calls, 5);
+        assert!(dir.join("child/empty").is_dir());
+        assert_eq!(fs::read(dir.join("child/東京.bin")).unwrap(), b"payload");
+        assert_eq!(fs::read(f.0.join("loose")).unwrap(), b"loose");
+        assert!(f.0.join("last").is_dir());
+        assert_eq!(fs::read(f.0.join("out/last")).unwrap(), b"competing");
+        assert_eq!(fs::read_dir(f.0.join("out")).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn real_handles_roll_back_when_last_target_appears_after_preflight() {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         let f = Fixture::new();
@@ -688,13 +740,17 @@ mod tests {
             moves.push((handle, src, f.0.join("out").join(name)));
         }
         let mut completed = 0;
-        let result = undo::relocate(&moves, |file, target| {
-            if completed == 2 {
-                fs::write(target, b"competing").unwrap();
-            }
-            completed += 1;
-            crate::rename::native::move_exclusive(file.as_raw_handle() as isize, target)
-        });
+        let result = undo::relocate(
+            &moves,
+            || true,
+            |file, target| {
+                if completed == 2 {
+                    fs::write(target, b"competing").unwrap();
+                }
+                completed += 1;
+                crate::rename::native::move_exclusive(file.as_raw_handle() as isize, target)
+            },
+        );
         assert_eq!(result, Err(undo::Failure::Reverted("Name exists")));
         assert_eq!(completed, 5);
         drop(moves);
