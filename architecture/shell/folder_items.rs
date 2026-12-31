@@ -26,6 +26,8 @@ pub struct Listing {
     pub paths: Vec<PathBuf>,
     pub folders: HashSet<PathBuf>,
     pub public_unavailable: bool,
+    // Even an invisible public item may reappear after a personal rename.
+    pub shadowed: bool,
 }
 // Match names across roots using Windows ordinal case rules. Keep the original
 // OsString and absolute path for display, selection and activation.
@@ -81,6 +83,7 @@ fn scan(
                 .binary_search_by(|a| compare(a, &name_key))
                 .is_ok()
             {
+                listing.shadowed = true;
                 continue;
             }
         }
@@ -108,6 +111,7 @@ fn listing(
         names.sort_unstable_by(|a, b| compare(a, b));
         match scan(root, rows.paths.len() < GRID_LIMIT, &names, &mut check) {
             Ok(extra) => {
+                rows.shadowed = extra.shadowed;
                 rows.paths.extend(extra.paths);
                 rows.folders.extend(extra.folders);
                 // Full paths would sort by source directory first.
@@ -163,12 +167,31 @@ pub fn rename_row(rows: &[PathBuf], folder: &Path, old: &Path, new: &Path) -> Op
     }
     let from = rows.binary_search_by(|p| p.as_path().cmp(old)).ok()?;
     let insert = rows.binary_search_by(|p| p.as_path().cmp(new)).err()?;
-    Some(RowMove {
+    Some(row_move(from, insert))
+}
+
+// Merged desktops sort by display name. Public entries can share a label
+// under ordinal case folding. Any change in membership requires a rescan.
+pub fn grid_move(rows: &[PathBuf], folder: &Path, old: &Path, new: &Path) -> Option<RowMove> {
+    if rows.len() > GRID_LIMIT || old.parent() != Some(folder) || new.parent() != Some(folder) {
+        return None;
+    }
+    let from = rows.iter().position(|p| p == old)?;
+    let target = key(new);
+    if rows.iter().any(|p| compare(&key(p), &target).is_eq()) {
+        return None;
+    }
+    let insert = rows.partition_point(|p| p.file_name() < new.file_name());
+    Some(row_move(from, insert))
+}
+
+fn row_move(from: usize, insert: usize) -> RowMove {
+    RowMove {
         source: from,
         insert,
         remove: from + usize::from(insert <= from),
         selected: insert - usize::from(from < insert),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +279,31 @@ mod tests {
     }
 
     #[test]
+    fn grid_moves_use_leaf_order_and_preserve_public_identity() {
+        let local = Path::new("Z-personal");
+        let public = Path::new("A-public");
+        let rows = vec![local.join("Alpha"), public.join("Beta"), local.join("Zed")];
+        for from in [0, 2] {
+            for label in ["0", "Ax", "Delta", "東京"] {
+                let next = local.join(label);
+                let plan = grid_move(&rows, local, &rows[from], &next).unwrap();
+                let mut expected = rows.clone();
+                expected[from] = next.clone();
+                expected.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+                let mut actual = rows.clone();
+                plan.apply(&mut actual, &next);
+                assert_eq!(actual, expected);
+                assert_eq!(actual[plan.selected], next);
+            }
+        }
+        for next in [local.join("bETA"), local.join("Zed"), public.join("Other")] {
+            assert!(grid_move(&rows, local, &rows[0], &next).is_none());
+        }
+        assert!(grid_move(&rows, local, &rows[1], &local.join("Other")).is_none());
+        assert!(grid_move(&rows, local, &local.join("Beta"), &local.join("Other")).is_none());
+    }
+
+    #[test]
     fn public_is_optional_and_collision_replacement_has_a_new_identity() {
         let dir = std::env::temp_dir().join(format!("merge-{}", std::process::id()));
         let personal = dir.join("Personal");
@@ -275,10 +323,12 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         let merged = read_both();
         assert!(!merged.public_unavailable);
+        assert!(merged.shadowed);
         assert_eq!(merged.paths, [first.clone(), local.clone()]);
         assert_eq!(merged.folders, HashSet::from([first.clone()]));
         std::fs::remove_file(&local).unwrap();
         let replaced = read_both();
+        assert!(!replaced.shadowed);
         assert_eq!(replaced.paths, [first, other.clone()]);
         assert!(replaced.folders.contains(&other));
         assert!(!replaced.paths.contains(&local));

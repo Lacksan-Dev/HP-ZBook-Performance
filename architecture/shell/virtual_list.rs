@@ -263,6 +263,18 @@ unsafe fn create_grid(frame: H, icons: &Icons) -> H {
     }
     h
 }
+unsafe fn insert_icon(h: H, icons: &Icons, path: &Path, folder: bool, i: usize) -> H {
+    let mut label = wide(path.file_name().unwrap_or_default());
+    let item = Item {
+        mask: 3,
+        index: i as i32,
+        text: label.as_mut_ptr(),
+        image: icons.index(path, folder),
+        ..std::mem::zeroed()
+    };
+    SendMessageW(h, 0x104d, 0, &item as *const _ as H)
+}
+
 unsafe fn populate_grid(
     h: H,
     icons: &Icons,
@@ -274,15 +286,7 @@ unsafe fn populate_grid(
     SendMessageW(h, 0x1009, 0, 0);
     let mut ok = true;
     for (i, path) in rows.iter().enumerate() {
-        let mut label = wide(path.file_name().unwrap_or_default());
-        let item = Item {
-            mask: 3,
-            index: i as i32,
-            text: label.as_mut_ptr(),
-            image: icons.index(path, folders.contains(path)),
-            ..std::mem::zeroed()
-        };
-        if SendMessageW(h, 0x104d, 0, &item as *const _ as H) != i as H {
+        if insert_icon(h, icons, path, folders.contains(path), i) != i as H {
             ok = false;
             break;
         }
@@ -435,41 +439,79 @@ impl View {
         {
             return false;
         }
-        // The owner-data count is unchanged. Restore the selection, focus,
-        // Shift anchor and viewport without rebuilding the report.
         SendMessageW(list, 0xb, 0, 0);
+        self.finish_move(list, plan.selected, rows.len())
+    }
+
+    unsafe fn rename_icon(
+        &self,
+        list: H,
+        rows: &mut Snapshot,
+        folders: &mut HashSet<PathBuf>,
+        folder: &Path,
+        old: &Path,
+        new: &Path,
+    ) -> bool {
+        if list != self.grid || SendMessageW(list, 0x1004, 0, 0) != rows.len() as H {
+            return false;
+        }
+        let (Some(icons), Some(rows)) = (&self.icons, Rc::get_mut(rows)) else {
+            return false;
+        };
+        let Some(plan) = super::folder_items::grid_move(rows, folder, old, new) else {
+            return false;
+        };
+        SendMessageW(list, 0xb, 0, 0);
+        let inserted = insert_icon(list, icons, new, folders.contains(old), plan.insert);
+        // Insert before deleting so we can roll back a failed native edit.
+        if inserted != plan.insert as H || SendMessageW(list, 0x1008, plan.remove, 0) == 0 {
+            if inserted >= 0 {
+                SendMessageW(list, 0x1008, inserted as usize, 0);
+            }
+            SendMessageW(list, 0xb, 1, 0);
+            return false;
+        }
+        plan.apply(rows, new);
+        if folders.remove(old) {
+            folders.insert(new.to_owned());
+        }
+        SendMessageW(list, 0x1016, 0, 0); // LVM_ARRANGE
+        self.finish_move(list, plan.selected, rows.len())
+    }
+
+    // Restore selection, focus, Shift anchor and viewport before painting.
+    unsafe fn finish_move(&self, list: H, selected: usize, len: usize) -> bool {
         let mut state = Item {
             state_mask: 3,
             ..std::mem::zeroed()
         };
         SendMessageW(list, LVM_SETITEMSTATE, usize::MAX, &state as *const _ as H);
         state.state = 3;
-        SendMessageW(
-            list,
-            LVM_SETITEMSTATE,
-            plan.selected,
-            &state as *const _ as H,
-        );
-        self.restore(list, &[plan.selected], rows.len());
-        SendMessageW(list, LVM_ENSUREVISIBLE, plan.selected, 0);
+        SendMessageW(list, LVM_SETITEMSTATE, selected, &state as *const _ as H);
+        self.restore(list, &[selected], len);
+        SendMessageW(list, LVM_ENSUREVISIBLE, selected, 0);
         SendMessageW(list, 0xb, 1, 0);
         super::InvalidateRect(list, null(), 1);
         super::UpdateWindow(list);
         self.count(list) == 1
-            && self.selected(list, true) == plan.selected
-            && SendMessageW(list, 0x100c, usize::MAX, 1) == plan.selected as H
-            && SendMessageW(list, 0x1042, 0, 0) == plan.selected as H
+            && self.selected(list, true) == selected
+            && SendMessageW(list, 0x100c, usize::MAX, 1) == selected as H
+            && SendMessageW(list, 0x1042, 0, 0) == selected as H
     }
 
     pub unsafe fn rename_row(
         &self,
         list: H,
         rows: &mut Snapshot,
+        folders: &mut HashSet<PathBuf>,
         folder: &Path,
         old: &Path,
         new: &Path,
     ) -> bool {
-        if self.showing_grid || super::folder_items::desktop(folder).is_some() {
+        if self.showing_grid {
+            return self.rename_icon(list, rows, folders, folder, old, new);
+        }
+        if super::folder_items::desktop(folder).is_some() {
             return false;
         }
         let Some(plan) = super::folder_items::rename_row(rows, folder, old, new) else {

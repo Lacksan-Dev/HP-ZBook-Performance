@@ -127,3 +127,4 @@ foreach($metric in 'RenameReady','RenameView'){
     }
 }
 & "$PSScriptRoot/virtual-rename-test.ps1" -Fixture $Fixture -Rows $Rows
+& "$PSScriptRoot/grid-rename-test.ps1" -Fixture $Fixture -Rows $Rows

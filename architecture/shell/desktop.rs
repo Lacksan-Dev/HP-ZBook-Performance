@@ -263,6 +263,7 @@ fn main() {
         args.next();
     }
     let path = args.next().map(PathBuf::from);
+    let fixture_grid = copying && args.next_if(|s| s == "--fixture-grid").is_some();
     if copying && (path.as_ref().is_none_or(|p| !p.is_absolute()) || args.peek().is_some()) {
         return;
     }
@@ -274,15 +275,25 @@ fn main() {
     } else {
         let path = path.unwrap_or_else(|| home.clone());
         let start = std::path::absolute(&path).unwrap_or(path);
-        if per_monitor || args.next().is_some_and(|s| s == "--desktop") {
-            // Preview roots stay process-local and are shared read-only.
-            let public = args.next().map(PathBuf::from).filter(|p| p.is_absolute());
+        if fixture_grid {
+            // Only Personal becomes the shelf base. Never resolve system desktops.
+            let personal = start.join("Personal");
             let _ = folder_items::DESKTOP.set(folder_items::Desktop {
-                personal: start.clone(),
-                public,
+                personal: personal.clone(),
+                public: Some(start.join("Public")),
             });
+            personal
+        } else {
+            if per_monitor || args.next().is_some_and(|s| s == "--desktop") {
+                // Preview roots stay process-local and are shared read-only.
+                let public = args.next().map(PathBuf::from).filter(|p| p.is_absolute());
+                let _ = folder_items::DESKTOP.set(folder_items::Desktop {
+                    personal: start.clone(),
+                    public,
+                });
+            }
+            start
         }
-        start
     };
     if per_monitor {
         unsafe {
@@ -466,6 +477,7 @@ fn run_frame(
         let mut awaiting_first = false;
         let mut unavailable = false;
         let mut public_unavailable = false;
+        let mut shadowed = false;
         let mut destination_failed = false;
         let mut windows: Vec<Task> = vec![];
         let mut bar: Vec<Task> = Vec::new();
@@ -571,9 +583,18 @@ fn run_frame(
                     && !unavailable
                     && !destination_failed
                     && GetCapture() == 0
-                    && (list == files || (view.active && list == view.handle))
+                    && !public_unavailable
+                    && !shadowed
+                    && (list == files || view.active)
                     && folders.as_ref().is_some_and(|watch| {
-                        if !view.rename_row(list, &mut paths, history.current(), &old, &new) {
+                        if !view.rename_row(
+                            list,
+                            &mut paths,
+                            &mut directory_hints,
+                            history.current(),
+                            &old,
+                            &new,
+                        ) {
                             return false;
                         }
                         // Retire queued pre-rename snapshots and reconcile concurrent
@@ -718,6 +739,8 @@ fn run_frame(
                 if let Some(snapshot) = folders.as_ref().and_then(|w| w.take()) {
                     let failed = snapshot.is_err();
                     let entries = snapshot.unwrap_or_default();
+                    // Hidden siblings can change without changing any displayed row.
+                    shadowed = entries.shadowed;
                     if awaiting_first
                         || failed != unavailable
                         || entries.public_unavailable != public_unavailable
@@ -860,6 +883,7 @@ fn run_frame(
                 }
                 paths = Rc::default();
                 directory_hints.clear();
+                shadowed = false;
                 public_unavailable = false;
 
                 let mut title = String::from("Lacksan | ");
@@ -887,6 +911,7 @@ fn run_frame(
                             Some(Ok(v)) => {
                                 paths = Rc::new(v.paths);
                                 directory_hints = v.folders;
+                                shadowed = v.shadowed;
                                 public_unavailable = v.public_unavailable;
                                 if public_unavailable && !live {
                                     alerts.push(Notice::PublicLost);
