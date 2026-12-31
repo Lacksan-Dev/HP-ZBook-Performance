@@ -50,6 +50,52 @@ fn snapshot(reader: impl Read) -> Option<Vec<u8>> {
     (data.len() as u64 <= MAX_BYTES).then_some(data)
 }
 
+// Compare relative names independently of enumeration order. None represents
+// a directory, including an empty one. An empty file has Some(Vec::new()).
+type Manifest<T> = std::collections::BTreeMap<PathBuf, (T, Option<Vec<u8>>)>;
+
+fn manifest<T>(
+    folder: &Path,
+    active: impl Fn() -> bool,
+    mut open: impl FnMut(&Path, bool) -> Option<(T, std::fs::File)>,
+) -> Option<Manifest<T>> {
+    let mut budget = MAX_FILES - 1; // count the root
+    let plan = super::tree::plan(folder, &mut budget, || {
+        active()
+            .then_some(())
+            .ok_or(std::io::ErrorKind::Interrupted.into())
+    })
+    .ok()?;
+    let mut result = Manifest::new();
+    let mut remaining = MAX_BYTES;
+    for child in plan {
+        active().then_some(())?;
+        let path = folder.join(&child.relative);
+        let (tag, file) = open(&path, child.directory)?;
+        let data = if child.directory {
+            None
+        } else {
+            let length = file.metadata().ok()?.len();
+            remaining = remaining.checked_sub(length)?;
+            let bytes = snapshot(&file)?;
+            if bytes.len() as u64 != length {
+                return None;
+            }
+            Some(bytes)
+        };
+        if result.insert(child.relative, (tag, data)).is_some() {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+fn same_payload<T>(a: &Manifest<T>, b: &Manifest<T>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(name, (_, data))| b.get(name).is_some_and(|(_, other)| data == other))
+}
+
 #[cfg(windows)]
 pub(super) use native::Receipt;
 
@@ -59,7 +105,10 @@ mod native {
         checked,
         replay::{slots, Context},
     };
-    use super::{eligible, relocate, snapshot, Failure, MAX_BYTES, MAX_FILES};
+    use super::{
+        eligible, manifest, relocate, same_payload, snapshot, Failure, Manifest, MAX_BYTES,
+        MAX_FILES,
+    };
     use crate::rename::{
         native::{file_id, matches_path, move_exclusive},
         Direction, FileId,
@@ -132,10 +181,74 @@ mod native {
         None
     }
 
+    #[derive(PartialEq, Eq)]
+    struct Identity {
+        id: FileId,
+        created: u64,
+        written: u64,
+    }
+
+    // Shared reads only for descendants. Release them before renaming the root.
+    fn contents(root: &Path, dir: &Path, active: impl Fn() -> bool) -> Option<Manifest<Identity>> {
+        if checked(root, dir, true).ok()? != dir {
+            return None;
+        }
+        manifest(dir, active, |path, directory| {
+            if checked(root, path, directory).ok()? != path {
+                return None;
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(0x02200000)
+                .open(path)
+                .ok()?;
+            let meta = file.metadata().ok()?;
+            let handle = file.as_raw_handle() as isize;
+            if !super::super::ordinary(&meta)
+                || meta.is_dir() != directory
+                || !matches_path(handle, path)
+            {
+                return None;
+            }
+            Some((
+                Identity {
+                    id: file_id(handle)?,
+                    created: meta.creation_time(),
+                    written: meta.last_write_time(),
+                },
+                file,
+            ))
+        })
+    }
+
+    fn directory_pin(root: &Path, path: &Path) -> Option<(File, FileId)> {
+        if checked(root, path, true).ok()? != path {
+            return None;
+        }
+        let file = OpenOptions::new()
+            .access_mode(0x10080)
+            .share_mode(3)
+            .custom_flags(0x02200000)
+            .open(path)
+            .ok()?;
+        let handle = file.as_raw_handle() as isize;
+        let meta = file.metadata().ok()?;
+        if !meta.is_dir() || !super::super::ordinary(&meta) || !matches_path(handle, path) {
+            return None;
+        }
+        Some((file, file_id(handle)?))
+    }
+
+    enum Payload {
+        File(Stamp),
+        Folder(Manifest<Identity>),
+    }
+
     struct Entry {
         original: PathBuf,
         id: FileId,
-        stamp: Stamp,
+        payload: Payload,
     }
 
     #[derive(Default)]
@@ -167,9 +280,37 @@ mod native {
             self.entries.push(Entry {
                 original: target.to_owned(),
                 id,
-                stamp,
+                payload: Payload::File(stamp),
             });
             Some(self)
+        }
+
+        // Capture once before publication, even if Keep Both needs several tries.
+        pub(in crate::transfer) fn folder(
+            root: &Path,
+            source: &Path,
+            staged: &Path,
+            progress: &super::super::Progress,
+        ) -> Option<Self> {
+            let active = || !progress.stop.load(std::sync::atomic::Ordering::Relaxed);
+            let (_pin, id) = directory_pin(root, staged)?;
+            let children = contents(root, staged, active)?;
+            if !same_payload(&children, &contents(root, source, active)?) {
+                return None;
+            }
+            Some(Self {
+                entries: vec![Entry {
+                    original: staged.to_owned(),
+                    id,
+                    payload: Payload::Folder(children),
+                }],
+                ..Self::default()
+            })
+        }
+
+        pub(in crate::transfer) fn published(mut self, path: &Path) -> Self {
+            self.entries[0].original = path.to_owned();
+            self
         }
 
         pub(in crate::transfer) fn complete(
@@ -214,10 +355,28 @@ mod native {
                 } else {
                     entry.original.clone()
                 };
-                let (file, current) = verified(root, &from, entry.id).ok_or("Copy unavailable")?;
-                if current != entry.stamp {
-                    return Err("Copy changed");
-                }
+                let file = match &entry.payload {
+                    Payload::File(stamp) => {
+                        let (file, current) =
+                            verified(root, &from, entry.id).ok_or("Copy unavailable")?;
+                        if current != *stamp {
+                            return Err("Copy changed");
+                        }
+                        file
+                    }
+                    Payload::Folder(expected) => {
+                        let (file, id) = directory_pin(root, &from).ok_or("Copy unavailable")?;
+                        if id != entry.id {
+                            return Err("Copy unavailable");
+                        }
+                        let current = contents(root, &from, || context.gate.check().is_ok());
+                        context.gate.check()?;
+                        if current.as_ref() != Some(expected) {
+                            return Err("Copy changed");
+                        }
+                        file
+                    }
+                };
                 pins.push((file, from));
                 names.push(name);
             }
@@ -260,6 +419,21 @@ mod native {
                 move_exclusive(file.as_raw_handle() as isize, path)
             }) {
                 Ok(()) => {
+                    // A child can change between preflight and the root move.
+                    // Recheck at the new location and compensate by the same handle.
+                    if let Payload::Folder(expected) = &self.entries[0].payload {
+                        let (file, from, target) = &moves[0];
+                        let handle = file.as_raw_handle() as isize;
+                        if !matches_path(handle, target)
+                            || contents(root, target, || true).as_ref() != Some(expected)
+                        {
+                            if move_exclusive(handle, from).is_err() {
+                                self.split = true;
+                                return Err("Check both folders");
+                            }
+                            return Err("Copy changed");
+                        }
+                    }
                     self.parked = !self.parked;
                     Ok(names)
                 }
@@ -276,6 +450,69 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_tree(folder: &Path) -> Option<Manifest<()>> {
+        manifest(
+            folder,
+            || true,
+            |path, _| {
+                let mut open = std::fs::OpenOptions::new();
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    open.custom_flags(0x02200000);
+                }
+                Some(((), open.read(true).open(path).ok()?))
+            },
+        )
+    }
+
+    #[test]
+    fn manifest_distinguishes_empty_folders_files_names_and_edits() {
+        use std::fs;
+        let f = super::super::tests::Fixture::new();
+        let dir = f.0.join("out");
+        fs::create_dir(dir.join("empty")).unwrap();
+        fs::write(dir.join("東京"), b"abc").unwrap();
+        let original = read_tree(&dir).unwrap();
+        let matches = || same_payload(&original, &read_tree(&dir).unwrap());
+        assert!(matches());
+        fs::write(dir.join("東京"), b"abd").unwrap();
+        assert!(!matches());
+        fs::write(dir.join("東京"), b"abc").unwrap();
+        fs::rename(dir.join("empty"), dir.join("other")).unwrap();
+        assert!(!matches());
+        fs::remove_dir(dir.join("other")).unwrap();
+        fs::write(dir.join("empty"), b"").unwrap();
+        assert!(!matches());
+        assert!(manifest::<()>(&dir, || false, |_, _| panic!("opened after cancel")).is_none());
+    }
+
+    #[test]
+    fn manifest_counts_root_and_combines_leaf_bytes() {
+        use std::fs;
+        let f = super::super::tests::Fixture::new();
+        let dir = f.0.join("out");
+        for n in 1..MAX_FILES {
+            fs::write(dir.join(n.to_string()), []).unwrap();
+        }
+        fs::write(dir.join("1"), vec![42; MAX_BYTES as usize]).unwrap();
+        assert!(read_tree(&dir).is_some());
+        fs::write(dir.join("2"), [1]).unwrap();
+        assert!(read_tree(&dir).is_none());
+        fs::write(dir.join("2"), []).unwrap();
+        fs::create_dir(dir.join("extra")).unwrap();
+        assert!(read_tree(&dir).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_rejects_redirected_children() {
+        let f = super::super::tests::Fixture::new();
+        let dir = f.0.join("out");
+        std::os::unix::fs::symlink(&f.0, dir.join("loop")).unwrap();
+        assert!(read_tree(&dir).is_none());
+    }
 
     #[test]
     fn only_complete_file_batches_get_history() {

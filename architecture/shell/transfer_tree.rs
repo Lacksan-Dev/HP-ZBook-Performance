@@ -9,9 +9,9 @@ use std::{
 
 const MAX_DEPTH: usize = 64;
 
-struct Entry {
-    relative: PathBuf,
-    directory: bool,
+pub(super) struct Entry {
+    pub(super) relative: PathBuf,
+    pub(super) directory: bool,
 }
 
 fn checkpoint(progress: &Progress) -> io::Result<()> {
@@ -23,13 +23,17 @@ fn checkpoint(progress: &Progress) -> io::Result<()> {
 
 // Plan before writing. Parents precede children, including empty directories.
 // The shared budget bounds traversal across a whole multi-selection.
-fn plan(source: &Path, remaining: &mut usize, progress: &Progress) -> io::Result<Vec<Entry>> {
+pub(super) fn plan(
+    source: &Path,
+    remaining: &mut usize,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut pending = vec![(PathBuf::new(), 0)];
     while let Some((parent, depth)) = pending.pop() {
-        checkpoint(progress)?;
+        check()?;
         for child in fs::read_dir(source.join(&parent))? {
-            checkpoint(progress)?;
+            check()?;
             if *remaining == 0 || depth >= MAX_DEPTH {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
@@ -121,7 +125,7 @@ pub(super) fn copy_folder(
     if dest.starts_with(source) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let entries = plan(source, remaining, progress)?;
+    let entries = plan(source, remaining, || checkpoint(progress))?;
     checkpoint(progress)?;
     let staged = staging(dest, target)?;
     let mut completed = 0;

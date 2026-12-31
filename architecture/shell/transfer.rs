@@ -65,6 +65,8 @@ struct Progress {
     children: AtomicUsize,
     #[cfg(windows)]
     waiting: AtomicBool,
+    #[cfg(windows)]
+    folder_receipt: std::sync::Mutex<Option<undo::Receipt>>,
 }
 
 fn ordinary(meta: &fs::Metadata) -> bool {
@@ -160,8 +162,20 @@ fn paste(
                     progress,
                     &mut copy,
                     |staged| {
+                        #[cfg(windows)]
+                        let mut history = if files.len() == 1 {
+                            undo::Receipt::folder(root, &source, staged, progress)
+                        } else {
+                            None
+                        };
                         conflicts.place(&target, true, progress, |candidate| {
-                            tree::publish(staged, candidate)
+                            tree::publish(staged, candidate)?;
+                            #[cfg(windows)]
+                            if let Some(receipt) = history.take() {
+                                *progress.folder_receipt.lock().unwrap() =
+                                    Some(receipt.published(candidate));
+                            }
+                            Ok(())
                         })
                     },
                 )
@@ -545,6 +559,7 @@ pub mod native {
                     }
                     answers.recv().unwrap_or(Choice::Cancel)
                 })?;
+                let receipt = shared.folder_receipt.lock().unwrap().take().or(receipt);
                 Ok((
                     report,
                     receipt.filter(|batch| batch.complete(files.len(), report)),
@@ -625,9 +640,9 @@ pub mod native {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static ID: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "copy-{}-{}-{}",
