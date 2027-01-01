@@ -571,18 +571,23 @@ fn run_frame(
                         && GetCapture() == 0
                         && address::read(address) == history.current().to_string_lossy();
                     renaming.notice = Some(match result {
-                        Ok(Replayed::Paste(restored)) => {
+                        Ok(Replayed::Paste {
+                            restored,
+                            destination,
+                        }) => {
+                            let message = if redo { "Copy restored" } else { "Copy undone" };
+                            if let Some(target) = destination {
+                                for peer in &peers {
+                                    peer.replayed(&target, message);
+                                }
+                            }
                             if refresh {
                                 pending = Some(Action::Open(history.current().to_owned()));
                                 if redo {
                                     restored_selection = Some(restored);
                                 }
                             }
-                            if redo {
-                                "Copy restored"
-                            } else {
-                                "Copy undone"
-                            }
+                            message
                         }
                         Ok(Replayed::Rename { old, new, .. }) => {
                             if refresh {
@@ -1075,10 +1080,27 @@ fn run_frame(
                 )
                 .with_selection(view.count(list)),
             };
-            let transfer = shelf
-                .as_mut()
-                .and_then(|s| s.poll(frame))
-                .or_else(|| receiver.as_mut().and_then(|r| r.status(frame)));
+            let refresh_companion = |path: &Path| {
+                // Only the disposable probe can select the original policy.
+                #[cfg(load_probe)]
+                {
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn GetPropW(h: H, key: *const u16) -> H;
+                    }
+                    if GetPropW(frame, wide("Lacksan.Reveal.NotifyOnly").as_ptr()) == 1 {
+                        return;
+                    }
+                }
+                if let Some(watch) = &folders {
+                    watch.refresh_current(path);
+                }
+            };
+            let transfer = shelf.as_mut().and_then(|s| s.poll(frame)).or_else(|| {
+                let r = receiver.as_mut()?;
+                let stage = r.status(frame);
+                r.replay_update(refresh_companion).or(stage)
+            });
             let status = match (status, transfer) {
                 (Status::Items(_) | Status::Selected(_), Some(stage)) => Status::Transfer(stage),
                 _ => status,
@@ -1098,22 +1120,7 @@ fn run_frame(
             let companion_ready = companion_view && list == files;
             if let Some(r) = &mut receiver {
                 if companion_view && GetCapture() == 0 {
-                    r.reveal_outputs(list, &view, &paths, live, |path| {
-                        // Only the disposable probe can select the original policy.
-                        #[cfg(load_probe)]
-                        {
-                            #[link(name = "user32")]
-                            extern "system" {
-                                fn GetPropW(h: H, key: *const u16) -> H;
-                            }
-                            if GetPropW(frame, wide("Lacksan.Reveal.NotifyOnly").as_ptr()) == 1 {
-                                return;
-                            }
-                        }
-                        if let Some(watch) = &folders {
-                            watch.refresh_current(path);
-                        }
-                    });
+                    r.reveal_outputs(list, &view, &paths, live, refresh_companion);
                 }
                 r.publish(frame, list, history.current(), companion_ready);
             }

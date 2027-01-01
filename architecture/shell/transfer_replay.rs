@@ -165,8 +165,9 @@ mod worker {
                     let outcome = if let Some(mut record) = journal.take_paste(direction) {
                         let result = record
                             .replay(&scope.root, &dest, direction, &mut context)
-                            .map(|names| {
-                                Replayed::Paste(names.into_iter().map(|n| folder.join(n)).collect())
+                            .map(|names| Replayed::Paste {
+                                restored: names.into_iter().map(|n| folder.join(n)).collect(),
+                                destination: record.replay_target(&scope.root, &folder),
                             });
                         if record.split {
                             // Neither direction may cross a failed compensation.

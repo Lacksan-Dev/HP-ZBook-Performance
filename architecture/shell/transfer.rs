@@ -559,7 +559,7 @@ pub mod native {
     }
 
     // WM_NULL is only a wake-up. The receiving UI reads its own state.
-    fn wake(frame: H) {
+    pub(crate) fn wake(frame: H) {
         let mut pid = 0;
         unsafe {
             if frame != 0
@@ -689,7 +689,7 @@ pub mod native {
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) struct DropTarget {
         pub path: PathBuf,
-        ids: Vec<FileId>,
+        pub(in crate::transfer) ids: Vec<FileId>,
     }
 
     #[cfg(test)]
@@ -746,7 +746,10 @@ pub mod native {
     }
 
     pub enum Replayed {
-        Paste(Vec<PathBuf>),
+        Paste {
+            restored: Vec<PathBuf>,
+            destination: Option<DropTarget>,
+        },
         Rename {
             old: PathBuf,
             new: PathBuf,

@@ -129,6 +129,71 @@ function Measure-RevealRefresh {
         Write-Host "REFRESH GridRefreshReveal $side n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
     }
 }
+# Replay one existing receipt. Its recovery directory was already allocated
+# by the untimed undo. Compare the same native controls in both policies.
+function Measure-PeerReplay {
+    $parked=Join-Path $personal 'Lacksan Undo 1\Alpha.bin'
+    $marker=[Nav]::SendMessage($list,0x1a2,[intptr](-1),'HeldCopy')
+    [Nav]::SelectFile($list,$marker)
+    Wait-PeerReveal @('HeldCopy')
+    $focus=[PeerGrid]::Focus($peer)
+    foreach($trial in 0..20){
+        $order=if($trial%2){'Immediate','Notify'}else{'Notify','Immediate'}
+        foreach($side in $order){
+            $flag=if($side -eq 'Notify'){1}else{2}
+            if(![Nav]::SetProp($peer,'Lacksan.Reveal.NotifyOnly',[intptr]$flag)){throw 'Replay policy setup failed'}
+            foreach($action in 'Undo','Redo'){
+                $undoing=$action -eq 'Undo'
+                $chord=if($undoing){0x5a}else{0x59}
+                $label=if($undoing){'Copy undone'}else{'Copy restored'}
+                $count=if($undoing){1}else{2}
+                $clock=[Diagnostics.Stopwatch]::new()
+                $status='failed'
+                $labelMs=$null
+                try{
+                    $clock.Start()
+                    Send-GridChord $grid $chord
+                    Wait-PeerLabel $peer $label
+                    $labelMs=$clock.Elapsed.TotalMilliseconds
+                    while($true){
+                        if([Nav]::Ready($peer,$list,("Lacksan | "+$inbox),$count)){
+                            $present=[Nav]::SendMessage($list,0x1a2,[intptr](-1),'Alpha.bin').ToInt32() -ge 0
+                            if($present -ne $undoing){break}
+                        }
+                        if($clock.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Replay view timeout $action $side"}
+                        [Threading.Thread]::Sleep(1)
+                    }
+                    $clock.Stop()
+                    Wait-Status $label
+                    Await-View Rust $personal 3
+                    Wait-PeerReveal @('HeldCopy')
+                    if([PeerGrid]::Focus($peer) -ne $focus){throw 'Replay moved companion focus'}
+                    $expectedPath=if($undoing){$parked}else{$dst}
+                    $absentPath=if($undoing){$dst}else{$parked}
+                    if([IO.File]::Exists($absentPath) -or
+                       [Convert]::ToBase64String([IO.File]::ReadAllBytes($expectedPath)) -cne $bytes['Alpha.bin'] -or
+                       [Convert]::ToBase64String([IO.File]::ReadAllBytes($sourceFile)) -cne $bytes['Alpha.bin']){
+                        throw "Replay parity failed $action $side"
+                    }
+                    if(!$undoing){Wait-Selection $grid 0}
+                    $status='ok'
+                }finally{
+                    $clock.Stop()
+                    $Rows.Add([pscustomobject]@{operation=("Grid"+$action+"Label");variant=$side;trial=$trial;ms=$labelMs;status=$status})
+                    $Rows.Add([pscustomobject]@{operation=("Grid"+$action+"View");variant=$side;trial=$trial;ms=$clock.Elapsed.TotalMilliseconds;status=$status})
+                }
+            }
+        }
+    }
+    if(![Nav]::SetProp($peer,'Lacksan.Reveal.NotifyOnly',[intptr]2)){throw 'Replay policy reset failed'}
+    foreach($metric in 'GridUndoView','GridRedoView'){
+        foreach($side in 'Immediate','Notify'){
+            $a=@($Rows|Where-Object {$_.operation -eq $metric -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+            if($a.Count -ne 20){throw 'Incomplete replay timings'}
+            Write-Host "REPLAY $metric $side n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+        }
+    }
+}
 function Wait-PeerScan {
     $frames=@{Rust=$peer}
     Wait-Probe 15
@@ -219,12 +284,26 @@ try{
         throw 'Bridge replay changed bytes'
     }
 
+    Wait-PeerLabel $peer 'Copy restored'
+    Measure-PeerReplay
+
     # Copy two rows into a nested destination. Narrow the selection *after*
     # Ctrl+C so the test catches implementations that resample at paste time.
     Enter-PeerFolder 'HeldCopy'
     $targetDir=$child
     $dest=$child # Test-DropBytes uses the drag fixture's destination variable.
     Wait-PeerCount 0
+    # Replay the parent receipt while its companion is visiting a child.
+    # Neither the status nor the contents of that child should change.
+    foreach($key in 0x5a,0x59){
+        Send-GridChord $grid $key
+        if($key -eq 0x5a){Wait-Status 'Copy undone'}else{Wait-Status 'Copy restored'}
+        Await-View Rust $personal 3
+        Wait-PeerLabel $peer '0 items'
+        Wait-PeerCount 0
+    }
+    if(!(Test-PeerBytes)){throw 'Off-screen replay changed bytes'}
+    Write-Host 'REPLAY PASS focus, independent selection, source bytes, parked bytes and child isolation'
     [IO.File]::Copy((Join-Path $reference 'Beta.bin'),(Join-Path $outgoing 'Beta.bin'))
     $limit.Restart()
     while(![Nav]::Ready($sourceFrame,$sender,("Lacksan | "+$outgoing),2)){
@@ -269,10 +348,12 @@ try{
     if(!(Test-DropBytes)){throw 'Conflict modified output'}
     Send-GridChord $grid 0x5a
     Wait-Status 'Copy undone'
+    Wait-PeerLabel $peer 'Copy undone'
     Wait-PeerCount 0
     if([IO.Directory]::GetFileSystemEntries($child).Length){throw 'Keyboard undo left output'}
     Send-GridChord $grid 0x59
     Wait-Status 'Copy restored'
+    Wait-PeerLabel $peer 'Copy restored'
     Wait-PeerCount 2
     if(!(Test-DropBytes)){throw 'Keyboard redo byte mismatch'}
     Send-GridChord $grid 0x5a

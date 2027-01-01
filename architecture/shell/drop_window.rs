@@ -44,10 +44,30 @@ type Delivery = (Arc<DropTarget>, Arc<Ticket>);
 struct State {
     surface: Option<Surface>,
     delivery: Option<Delivery>,
+    replay: Option<(Arc<DropTarget>, &'static str)>,
 }
 type Link = Arc<Mutex<State>>;
 
 impl State {
+    // Match the complete folder identity at dispatch. Bind the hint to
+    // this exact visit so a queued wake cannot cross navigation.
+    fn queue_replay(&mut self, dest: &DropTarget, label: &'static str) -> Option<H> {
+        let surface = self
+            .surface
+            .as_ref()
+            .filter(|s| s.target.as_ref() == dest)?;
+        self.replay = Some((surface.target.clone(), label));
+        Some(surface.frame)
+    }
+
+    fn take_replay(&mut self, current: Option<&Arc<DropTarget>>) -> Option<&'static str> {
+        if self.delivery.is_some() {
+            return None;
+        }
+        let (visit, label) = self.replay.take()?;
+        Arc::ptr_eq(current?, &visit).then_some(label)
+    }
+
     fn reserve(&mut self, dest: &Arc<DropTarget>, ticket: &Arc<Ticket>) -> bool {
         if self
             .delivery
@@ -56,6 +76,7 @@ impl State {
         {
             return false;
         }
+        self.replay = None;
         self.delivery = Some((dest.clone(), ticket.clone()));
         true
     }
@@ -69,6 +90,31 @@ impl State {
             self.delivery = None;
         }
     }
+}
+
+#[test]
+fn replay_is_coalesced_scoped_to_a_visit_and_superseded_by_new_copies() {
+    let dest = DropTarget::test_visit();
+    let mut state = State::default();
+    assert_eq!(state.queue_replay(&dest, "undo"), None);
+    state.surface = Some(Surface {
+        frame: 7,
+        list: 8,
+        blank_top: 0,
+        target: dest.clone(),
+    });
+    let same_path = DropTarget::test_visit();
+    assert_eq!(state.queue_replay(&dest, "undo"), Some(7));
+    assert_eq!(state.take_replay(Some(&same_path)), None);
+    state.queue_replay(&dest, "undo");
+    state.queue_replay(&dest, "redo");
+    assert_eq!(state.take_replay(Some(&dest)), Some("redo"));
+    assert_eq!(state.take_replay(Some(&dest)), None);
+    state.queue_replay(&dest, "undo");
+    let ticket = Ticket::new(1, 0);
+    assert!(state.reserve(&dest, &ticket));
+    state.release(&ticket);
+    assert_eq!(state.take_replay(Some(&dest)), None);
 }
 
 #[test]
@@ -205,6 +251,14 @@ impl Receiver {
         };
         self.reveal = None;
         view.reveal(list, &rows, paths.len());
+    }
+
+    pub fn replay_update(&mut self, refresh: impl FnOnce(&Path)) -> Option<Stage> {
+        let label = self.link.lock().ok()?.take_replay(self.current.as_ref())?;
+        self.reveal = None;
+        refresh(&self.current.as_ref()?.path);
+        self.notice = Some(Stage::Recovery(label));
+        self.notice
     }
 
     pub fn cancel_paste(&self) -> bool {
@@ -355,6 +409,7 @@ impl Receiver {
     pub fn clear(&self) {
         if let Ok(mut slot) = self.link.lock() {
             slot.surface = None;
+            slot.replay = None;
         }
     }
 }
@@ -714,6 +769,17 @@ impl Peer {
             return Err(());
         }
         Ok(Some((dest, ticket)))
+    }
+
+    pub fn replayed(&self, dest: &DropTarget, label: &'static str) {
+        let frame = self
+            .link
+            .lock()
+            .ok()
+            .and_then(|mut s| s.queue_replay(dest, label));
+        if let Some(frame) = frame {
+            crate::transfer::native::wake(frame);
+        }
     }
 
     fn showing(&self, expected: &Arc<DropTarget>) -> bool {

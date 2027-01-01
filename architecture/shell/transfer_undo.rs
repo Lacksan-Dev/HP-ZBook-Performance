@@ -426,6 +426,20 @@ mod native {
             eligible(requested, self.entries.len(), report)
         }
 
+        // Called only after replay has validated and pinned the entire chain.
+        // Convert the worker's canonical path back to the desktop's display root.
+        pub(in crate::transfer) fn replay_target(
+            &self,
+            root: &Path,
+            display: &Path,
+        ) -> Option<super::super::native::DropTarget> {
+            let (target, ids) = self.dropped_into.as_ref()?;
+            Some(super::super::native::DropTarget {
+                path: display.join(target.strip_prefix(root).ok()?),
+                ids: ids.clone(),
+            })
+        }
+
         pub(in crate::transfer) fn replay(
             &mut self,
             root: &Path,
