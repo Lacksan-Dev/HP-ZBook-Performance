@@ -512,7 +512,7 @@ pub mod native {
         }
     }
 
-    // Only the destination window may answer a keyboard paste's prompt.
+    // Only the destination window may answer a companion copy prompt.
     // A separate ticket per request prevents a late Escape reaching the next job.
     enum Reply {
         Pending,
@@ -564,6 +564,10 @@ pub mod native {
             })
         }
 
+        pub(crate) fn finished(&self) -> bool {
+            matches!(*self.reply.lock().unwrap(), Reply::Finished(_))
+        }
+
         pub(crate) fn finish(&self, stage: Stage) {
             *self.reply.lock().unwrap() = Reply::Finished(stage);
             wake(self.destination);
@@ -601,12 +605,15 @@ pub mod native {
     fn ticket_cancellation_wakes_only_its_own_prompt_and_preserves_completion() {
         let ticket = Ticket::new(2, 0);
         let next = Ticket::new(1, 0);
+        assert!(!ticket.finished());
         let (tx, rx) = std::sync::mpsc::channel();
         *ticket.reply.lock().unwrap() = Reply::Active(tx);
         ticket.cancel();
         assert_eq!(rx.try_recv().unwrap(), Choice::Cancel);
         assert_eq!(ticket.poll(0), (Stage::Stopping, false));
+        assert!(!ticket.finished());
         ticket.finish(Stage::Failed);
+        assert!(ticket.finished());
         ticket.cancel();
         assert_eq!(ticket.poll(0), (Stage::Failed, true));
         assert_eq!(next.poll(0), (Stage::Running(0, 1), false));
@@ -641,6 +648,16 @@ pub mod native {
     pub(crate) struct DropTarget {
         pub path: PathBuf,
         ids: Vec<FileId>,
+    }
+
+    #[cfg(test)]
+    impl DropTarget {
+        pub(crate) fn test_visit() -> Arc<Self> {
+            Arc::new(Self {
+                path: PathBuf::new(),
+                ids: Vec::new(),
+            })
+        }
     }
 
     impl Scope {
@@ -898,8 +915,9 @@ pub mod native {
             paths: &[PathBuf],
             indices: Vec<usize>,
             dest: &Path,
-            peer: Option<Arc<DropTarget>>,
+            delivery: Option<(Arc<DropTarget>, Arc<Ticket>)>,
         ) {
+            let (peer, ticket) = delivery.unzip();
             if self.scope().is_none()
                 || self.public.is_none()
                 || folder != self.scope.base
@@ -909,6 +927,10 @@ pub mod native {
                     .iter()
                     .any(|&i| paths.get(i).is_none_or(|p| p == dest))
             {
+                self.drag_status("Drop cancelled");
+                if let Some(t) = ticket {
+                    t.finish(Stage::Failed);
+                }
                 return;
             }
             // A drag has its own source selection. Preserve the Ctrl+C shelf.
@@ -920,10 +942,20 @@ pub mod native {
                     frame,
                     target,
                     CopyRoute::Drop(peer.as_ref().map(|p| p.ids.clone())),
-                    None,
+                    ticket.clone(),
                 );
             }
+            self.finish_dispatch(saved, ticket);
+        }
+
+        fn finish_dispatch(&mut self, saved: Vec<PathBuf>, ticket: Option<Arc<Ticket>>) {
             self.files = saved;
+            // Staging or worker launch can fail before there is a job to poll.
+            if self.job.is_none() {
+                if let Some(t) = ticket {
+                    t.finish(self.stage.unwrap_or(Stage::Failed));
+                }
+            }
         }
 
         pub fn copy_from_peer(
@@ -932,9 +964,9 @@ pub mod native {
             desktop: &Path,
             source: Arc<DropTarget>,
             rows: Vec<PathBuf>,
-            target: Option<Arc<DropTarget>>,
-            ticket: Option<Arc<Ticket>>,
+            delivery: Option<(Arc<DropTarget>, Arc<Ticket>)>,
         ) {
+            let (target, ticket) = delivery.unzip();
             if self.scope().is_none()
                 || self.public.is_none()
                 || desktop != self.scope.base
@@ -962,12 +994,7 @@ pub mod native {
                     ticket.clone(),
                 );
             }
-            if self.job.is_none() {
-                if let Some(t) = ticket {
-                    t.finish(self.stage.unwrap_or(Stage::Failed));
-                }
-            }
-            self.files = saved;
+            self.finish_dispatch(saved, ticket);
         }
 
         pub fn paste(&mut self, frame: H, dest: &Path) {

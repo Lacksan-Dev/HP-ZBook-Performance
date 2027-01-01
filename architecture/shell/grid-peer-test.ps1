@@ -72,7 +72,12 @@ function Wait-PeerCount([int]$n){
         [Threading.Thread]::Sleep(5)
     }
 }
+function Wait-PeerLabel($window,$label){
+    $frames=@{Rust=$window}
+    Wait-Status $label
+}
 function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-Peer},$release={Post-Grid 0x202 0 $blank}){
+    $feedbackName=if($workload -eq 'GridKeys'){'GridKeyFeedback'}else{$workload+'Feedback'}
     $dst=Join-Path $targetDir 'Alpha.bin'
     $shell=New-Object -ComObject Shell.Application
     $item=$shell.NameSpace($sourceRoot).ParseName('Alpha.bin')
@@ -82,12 +87,19 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
         $order=if($trial%2){'Rust','ShellCOM'}else{'ShellCOM','Rust'}
         foreach($side in $order){
             $timer=[Diagnostics.Stopwatch]::new()
-            $feedback=$workload -eq 'GridKeys' -and $side -eq 'Rust'
+            $feedback=$side -eq 'Rust'
             $observed=[Diagnostics.Stopwatch]::new()
             $status='failed'
             try{
-                if($side -eq 'Rust'){& $hover}
-                if($feedback){$observed.Start()}
+                if($feedback){
+                    if($workload -ne 'GridKeys'){
+                        # Clear the prior label before posting another release.
+                        Send-Key $list 36
+                        Wait-PeerLabel $peer '1 item'
+                    }
+                    & $hover
+                    $observed.Start()
+                }
                 $timer.Start()
                 if($side -eq 'Rust'){& $release}
                 else{$folder.CopyHere($item,0x414)}
@@ -97,7 +109,7 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
                 }
                 $timer.Stop()
                 if($feedback){
-                    Wait-KeyLabel $peer '1 copied'
+                    Wait-PeerLabel $peer '1 copied'
                     $observed.Stop()
                 }
                 if($side -eq 'Rust'){Wait-Status '1 copied'}
@@ -110,13 +122,16 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
                 $timer.Stop()
                 if($feedback){
                     $observed.Stop()
-                    $Rows.Add([pscustomobject]@{operation='GridKeyFeedback';variant=$side;trial=$trial;ms=$observed.Elapsed.TotalMilliseconds;status=$status})
+                    $Rows.Add([pscustomobject]@{operation=$feedbackName;variant=$side;trial=$trial;ms=$observed.Elapsed.TotalMilliseconds;status=$status})
                 }
                 $Rows.Add([pscustomobject]@{operation=$workload;variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
             }
         }
     }
     $null=[Runtime.InteropServices.Marshal]::ReleaseComObject($folder)
+    $a=@($Rows|Where-Object {$_.operation -eq $feedbackName -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 10){throw 'Incomplete destination feedback trials'}
+    Write-Host "FEEDBACK $feedbackName Rust n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
     foreach($side in 'Rust','ShellCOM'){
         $a=@($Rows|Where-Object {$_.operation -eq $workload -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
         if($a.Count -ne 10){throw 'Incomplete peer pairs'}
@@ -233,6 +248,21 @@ try{
     if([IO.File]::Exists($dst)){throw 'Cancelled copy wrote a file'}
     if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]5)){throw 'Gate setup failed'}
     Measure-Peer 'GridPeer' $targetDir
+    # Hold a desktop drop before the first write. The receiving file list
+    # must be able to cancel it without a desktop keystroke.
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr](-1))){throw 'Drop gate setup failed'}
+    Hover-Peer
+    Post-Grid 0x202 0 $blank
+    Wait-Probe 5
+    Wait-PeerLabel $peer 'Copying 0/1'
+    Send-Key $list 27
+    Wait-PeerLabel $peer 'Stopping copy'
+    Wait-Status 'Stopping copy'
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]5)){throw 'Drop gate release failed'}
+    Wait-PeerLabel $peer 'Stopped, 0 copied'
+    Wait-Status 'Stopped, 0 copied'
+    if([IO.File]::Exists($dst)){throw 'Cancelled drop wrote a file'}
+    Write-Host 'PEER destination progress and cancellation passed'
     Hover-Peer
     Post-Grid 0x202 0 $blank
     Wait-Status '1 copied'

@@ -33,11 +33,7 @@ function Hover-Bridge {
     Post-Bridge 0x200 1 $space
     Wait-Status 'Copy between folders'
 }
-function Wait-KeyLabel($window,$label){
-    $frames=@{Rust=$window}
-    Wait-Status $label
-}
-function Answer-KeyConflict([int]$choice){
+function Answer-PeerConflict([int]$choice){
     # Reuse the checked dialog helper with the destination as the only owner.
     $frames=@{Rust=$peer}
     Answer-Conflict $choice
@@ -47,7 +43,7 @@ function Prepare-KeyPaste {
     Send-Key $grid 36
     Wait-Status '2 items'
     Send-Key $list 36
-    Wait-KeyLabel $peer '1 item'
+    Wait-PeerLabel $peer '1 item'
 }
 # Identical Rust keyboard path on the same runner. Change only whether
 # the worker and desktop post completion wake-ups to the UI loops.
@@ -67,7 +63,7 @@ function Measure-KeyFeedback {
                     if($timer.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Feedback byte timeout $side"}
                     [Threading.Thread]::Sleep(1)
                 }
-                Wait-KeyLabel $peer '1 copied'
+                Wait-PeerLabel $peer '1 copied'
                 $timer.Stop()
                 Wait-Status '1 copied'
                 Wait-PeerCount 2
@@ -138,18 +134,27 @@ try{
     Measure-Peer 'GridBridge' $inbox $outgoing {Hover-Bridge} {Post-Bridge 0x202 0 $space}
 
     Send-GridChord $list 0x56
-    Wait-KeyLabel $peer 'Copy from another folder first'
+    Wait-PeerLabel $peer 'Copy from another folder first'
     [Nav]::SelectFile($sender,[intptr]::Zero)
     Send-GridChord $sender 0x43
-    Wait-KeyLabel $sourceFrame '1 ready to paste'
+    Wait-PeerLabel $sourceFrame '1 ready to paste'
     Send-GridChord $sender 0x56
-    Wait-KeyLabel $sourceFrame 'Paste in the other window'
+    Wait-PeerLabel $sourceFrame 'Paste in the other window'
     Measure-Peer 'GridKeys' $inbox $outgoing {Prepare-KeyPaste} {Send-GridChord $list 0x56}
     Measure-KeyFeedback
     Hover-Bridge
     Post-Bridge 0x202 0 $space
     Wait-Status '1 copied'
+    Wait-PeerLabel $peer '1 copied'
     Wait-PeerCount 2
+    # A sibling drop must route its duplicate prompt to the destination.
+    Hover-Bridge
+    Post-Bridge 0x202 0 $space
+    Answer-PeerConflict 7
+    Wait-PeerLabel $peer '0 copied, 1 skipped'
+    Wait-Status '0 copied, 1 skipped'
+    if(!(Test-PeerBytes)){throw 'Skipped drop changed existing bytes'}
+    Write-Host 'BRIDGE destination conflict and skip passed'
     Send-GridChord $grid 0x5a
     Wait-Status 'Copy undone'
     Wait-PeerCount 1
@@ -177,29 +182,29 @@ try{
         [Threading.Thread]::Sleep(5)
     }
     Send-GridChord $sender 0x41
-    Wait-KeyLabel $sourceFrame '2 selected'
+    Wait-PeerLabel $sourceFrame '2 selected'
     Send-GridChord $sender 0x43
-    Wait-KeyLabel $sourceFrame '2 ready to paste'
+    Wait-PeerLabel $sourceFrame '2 ready to paste'
     [Nav]::SelectFile($sender,[intptr]::Zero)
 
     # HeldCopy pauses the probe worker before its first write. Escape in
     # the source list leaves the destination's active job untouched.
     Send-GridChord $list 0x56
     Wait-Probe 5
-    Wait-KeyLabel $peer 'Copying 0/2'
+    Wait-PeerLabel $peer 'Copying 0/2'
     Send-Key $sender 27
-    Wait-KeyLabel $sourceFrame '2 items'
-    Wait-KeyLabel $peer 'Copying 0/2'
+    Wait-PeerLabel $sourceFrame '2 items'
+    Wait-PeerLabel $peer 'Copying 0/2'
     Send-Key $list 27
-    Wait-KeyLabel $peer 'Stopping copy'
+    Wait-PeerLabel $peer 'Stopping copy'
     Wait-Status 'Stopping copy'
     if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]5)){throw 'Keyboard gate release failed'}
-    Wait-KeyLabel $peer 'Stopped, 0 copied'
+    Wait-PeerLabel $peer 'Stopped, 0 copied'
     Wait-Status 'Stopped, 0 copied'
     if([IO.Directory]::GetFileSystemEntries($child).Length){throw 'Cancelled paste wrote files'}
 
     Send-GridChord $list 0x56
-    Wait-KeyLabel $peer '2 copied'
+    Wait-PeerLabel $peer '2 copied'
     Wait-Status '2 copied'
     Wait-PeerCount 2
     if(!(Test-DropBytes)){throw 'Keyboard snapshot byte mismatch'}
@@ -207,8 +212,8 @@ try{
     # Skip both duplicates through the destination-owned native dialog.
     # The preceding paste must still be undoable after a zero-write skip.
     Send-GridChord $list 0x56
-    Answer-KeyConflict 7
-    Wait-KeyLabel $peer '0 copied, 2 skipped'
+    Answer-PeerConflict 7
+    Wait-PeerLabel $peer '0 copied, 2 skipped'
     Wait-Status '0 copied, 2 skipped'
     if(!(Test-DropBytes)){throw 'Conflict modified output'}
     Send-GridChord $grid 0x5a
@@ -233,7 +238,7 @@ try{
     $sourceFrame=[intptr]::Zero
     Send-GridChord $list 0x56
     Wait-Status 'Copy selection expired'
-    Wait-KeyLabel $peer 'Copy selection expired'
+    Wait-PeerLabel $peer 'Copy selection expired'
     Write-Host 'FEEDBACK PASS destination progress, isolated Escape, cancellation, retry, owned conflict, skip, history and expiration'
     if([IO.Directory]::GetFileSystemEntries($child).Length){throw 'Closed source copied files'}
     Write-Host 'KEYCOPY PASS empty and same-window refusal, snapshot, nested paste, undo, redo and closed source refusal'

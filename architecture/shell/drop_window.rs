@@ -32,11 +32,61 @@ extern "system" {
 
 #[derive(Clone)]
 struct Surface {
+    frame: H,
     list: H,
     blank_top: i32,
     target: Arc<DropTarget>,
 }
-type Link = Arc<Mutex<Option<Surface>>>;
+// Both input paths reserve the same destination. Keep the visit check and
+// reservation atomic with respect to navigation and window teardown.
+type Delivery = (Arc<DropTarget>, Arc<Ticket>);
+#[derive(Default)]
+struct State {
+    surface: Option<Surface>,
+    delivery: Option<Delivery>,
+}
+type Link = Arc<Mutex<State>>;
+
+impl State {
+    fn reserve(&mut self, dest: &Arc<DropTarget>, ticket: &Arc<Ticket>) -> bool {
+        if self
+            .delivery
+            .as_ref()
+            .is_some_and(|(_, active)| !active.finished())
+        {
+            return false;
+        }
+        self.delivery = Some((dest.clone(), ticket.clone()));
+        true
+    }
+
+    fn release(&mut self, ticket: &Arc<Ticket>) {
+        if self
+            .delivery
+            .as_ref()
+            .is_some_and(|(_, active)| Arc::ptr_eq(active, ticket))
+        {
+            self.delivery = None;
+        }
+    }
+}
+
+#[test]
+fn late_completion_cannot_displace_a_new_drop() {
+    let mut state = State::default();
+    let dest = DropTarget::test_visit();
+    let first = Ticket::new(1, 0);
+    let next = Ticket::new(2, 0);
+    assert!(state.reserve(&dest, &first));
+    first.cancel();
+    assert!(!state.reserve(&dest, &next));
+    first.finish(Stage::Failed);
+    assert!(state.reserve(&dest, &next));
+    state.release(&first);
+    assert!(Arc::ptr_eq(&state.delivery.as_ref().unwrap().1, &next));
+    state.release(&next);
+    assert!(state.delivery.is_none());
+}
 
 // This private selection is shared only by a single grid's companions.
 // The source visit stays bound across selection changes, never across navigation.
@@ -52,7 +102,7 @@ pub struct Receiver {
     pub slot: i32,
     keys: Keys,
     pub notice: Option<Stage>,
-    paste: Option<(Arc<DropTarget>, Arc<Ticket>)>,
+    timer: bool,
     pub anchor: Arc<DropTarget>,
     outbound: Outbound,
     pub scope: Scope,
@@ -63,8 +113,12 @@ pub struct Receiver {
 const PASTE_TIMER: usize = 7;
 
 impl Receiver {
+    fn delivery(&self) -> Option<Delivery> {
+        self.link.lock().ok()?.delivery.clone()
+    }
+
     pub fn cancel_paste(&self) -> bool {
-        if let Some((_, ticket)) = &self.paste {
+        if let Some((_, ticket)) = self.delivery() {
             ticket.cancel();
             return true;
         }
@@ -72,15 +126,23 @@ impl Receiver {
     }
 
     pub unsafe fn status(&mut self, frame: H) -> Option<Stage> {
-        let Some((dest, ticket)) = &self.paste else {
+        let Some((dest, ticket)) = self.delivery() else {
             return self.notice;
         };
         let same_visit = self
             .current
             .as_ref()
-            .is_some_and(|now| Arc::ptr_eq(now, dest));
+            .is_some_and(|now| Arc::ptr_eq(now, &dest));
         if !same_visit {
             ticket.cancel();
+        }
+        // A drop arrives from the desktop thread. Only this UI thread
+        // installs timers and opens prompts. Keep locks out of modal loops.
+        if !self.timer && !ticket.finished() {
+            self.timer = crate::SetTimer(frame, PASTE_TIMER, 50, 0) != 0;
+            if !self.timer {
+                ticket.cancel();
+            }
         }
         let (stage, finished) = ticket.poll(frame);
         if finished {
@@ -88,8 +150,13 @@ impl Receiver {
             extern "system" {
                 fn KillTimer(frame: H, id: usize) -> i32;
             }
-            KillTimer(frame, PASTE_TIMER);
-            self.paste = None;
+            if self.timer {
+                KillTimer(frame, PASTE_TIMER);
+                self.timer = false;
+            }
+            if let Ok(mut state) = self.link.lock() {
+                state.release(&ticket);
+            }
             self.notice = same_visit.then_some(stage);
         }
         same_visit.then_some(stage)
@@ -105,9 +172,9 @@ impl Receiver {
         paths: &[PathBuf],
     ) -> Stage {
         // A new key can arrive between desktop completion and our timer tick.
-        if self.paste.is_some() {
+        if self.delivery().is_some() {
             let current = self.status(frame);
-            if self.paste.is_some() {
+            if self.delivery().is_some() {
                 return current.unwrap_or(Stage::Stopping);
             }
         }
@@ -143,11 +210,14 @@ impl Receiver {
         if Arc::ptr_eq(&selection.source, dest) {
             return Stage::Drag("Paste in the other window");
         }
-        if crate::SetTimer(frame, PASTE_TIMER, 50, 0) == 0 {
+        let ticket = Ticket::new(selection.rows.len(), frame);
+        if !self
+            .link
+            .lock()
+            .is_ok_and(|mut state| state.reserve(dest, &ticket))
+        {
             return Stage::Failed;
         }
-        let ticket = Ticket::new(selection.rows.len(), frame);
-        self.paste = Some((dest.clone(), ticket.clone()));
         if !self
             .outbound
             .send(Request::Paste(selection, dest.clone(), ticket.clone()))
@@ -159,7 +229,7 @@ impl Receiver {
 
     // Called on the receiving UI thread only. Refuse rows, scrollbars,
     // transient loads and views outside the original icon's subtree.
-    pub unsafe fn publish(&self, list: H, folder: &Path, ready: bool) {
+    pub unsafe fn publish(&self, frame: H, list: H, folder: &Path, ready: bool) {
         let mut surface = None;
         if let Some(target) = self.current.as_ref().filter(|t| ready && folder == t.path) {
             let count = SendMessageW(list, 0x18b, 0, 0); // LB_GETCOUNT
@@ -170,6 +240,7 @@ impl Receiver {
                         != -1)
             {
                 surface = Some(Surface {
+                    frame,
                     list,
                     blank_top: rect[3].max(0),
                     target: target.clone(),
@@ -177,19 +248,19 @@ impl Receiver {
             }
         }
         if let Ok(mut slot) = self.link.lock() {
-            *slot = surface;
+            slot.surface = surface;
         }
     }
     pub fn clear(&self) {
         if let Ok(mut slot) = self.link.lock() {
-            *slot = None;
+            slot.surface = None;
         }
     }
 }
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.cancel_paste();
         self.clear();
+        self.cancel_paste();
     }
 }
 
@@ -240,7 +311,7 @@ impl Peer {
             let receiver = Receiver {
                 keys,
                 notice: None,
-                paste: None,
+                timer: false,
                 slot,
                 current: Some(anchor.clone()),
                 anchor,
@@ -284,7 +355,7 @@ impl Peer {
     }
 
     unsafe fn hit_screen(&self, mut pt: Point) -> Option<Arc<DropTarget>> {
-        let snapshot = self.link.lock().ok()?.clone()?;
+        let snapshot = self.link.lock().ok()?.surface.clone()?;
         let mut rect = [0i32; 4];
         // No locks held across calls into the window manager.
         let mut pid = 0;
@@ -295,7 +366,7 @@ impl Peer {
             || GetClientRect(snapshot.list, rect.as_mut_ptr()) == 0
             || !(0..rect[2]).contains(&pt.x)
             || !(snapshot.blank_top..rect[3]).contains(&pt.y)
-            || !self.link.lock().ok()?.as_ref().is_some_and(|now| {
+            || !self.link.lock().ok()?.surface.as_ref().is_some_and(|now| {
                 now.list == snapshot.list
                     && now.blank_top == snapshot.blank_top
                     && Arc::ptr_eq(&now.target, &snapshot.target)
@@ -507,11 +578,48 @@ unsafe fn background(grid: H, mut pt: Point) -> bool {
 }
 
 impl Peer {
+    // A desktop target needs no ticket. A companion target must accept
+    // delivery or the drop is refused, never redirected to the desktop.
+    pub unsafe fn route_drop(
+        peers: &[Peer],
+        target: Option<Arc<DropTarget>>,
+        count: usize,
+    ) -> Result<Option<Delivery>, ()> {
+        let Some(dest) = target else { return Ok(None) };
+        let (link, frame) = peers
+            .iter()
+            .find_map(|p| {
+                let state = p.link.lock().ok()?;
+                let v = state.surface.as_ref()?;
+                Arc::ptr_eq(&v.target, &dest).then_some((&p.link, v.frame))
+            })
+            .ok_or(())?;
+        let ticket = Ticket::new(count, frame);
+        {
+            let mut state = link.lock().map_err(|_| ())?;
+            if !state
+                .surface
+                .as_ref()
+                .is_some_and(|v| v.frame == frame && Arc::ptr_eq(&v.target, &dest))
+                || !state.reserve(&dest, &ticket)
+            {
+                return Err(());
+            }
+        }
+        if crate::PostMessageW(frame, 0, 0, 0) == 0 {
+            ticket.finish(Stage::Failed);
+            link.lock().map_err(|_| ())?.release(&ticket);
+            return Err(());
+        }
+        Ok(Some((dest, ticket)))
+    }
+
     fn showing(&self, expected: &Arc<DropTarget>) -> bool {
-        self.link
-            .lock()
-            .ok()
-            .is_some_and(|s| s.as_ref().is_some_and(|v| Arc::ptr_eq(&v.target, expected)))
+        self.link.lock().ok().is_some_and(|s| {
+            s.surface
+                .as_ref()
+                .is_some_and(|v| Arc::ptr_eq(&v.target, expected))
+        })
     }
 
     pub unsafe fn receive(
@@ -551,8 +659,7 @@ impl Peer {
                         folder,
                         selection.source.clone(),
                         selection.rows.clone(),
-                        Some(dest),
-                        Some(ticket),
+                        Some((dest, ticket)),
                     );
                 } else {
                     ticket.finish(Stage::Drag("Copy selection expired"));
@@ -583,8 +690,10 @@ impl Peer {
                     });
                 if let Some(hover) = confirmed {
                     if self.showing(&source) {
-                        shelf.copy_from_peer(frame, folder, source, rows, hover.target, None);
-                        return;
+                        if let Ok(delivery) = Self::route_drop(peers, hover.target, rows.len()) {
+                            shelf.copy_from_peer(frame, folder, source, rows, delivery);
+                            return;
+                        }
                     }
                 }
             }

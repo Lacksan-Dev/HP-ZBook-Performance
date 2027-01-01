@@ -1096,7 +1096,7 @@ fn run_frame(
                 && address_request.is_none()
                 && GetFocus() != address;
             if let Some(r) = &receiver {
-                r.publish(list, history.current(), companion_ready);
+                r.publish(frame, list, history.current(), companion_ready);
             }
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
                 break;

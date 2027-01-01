@@ -254,13 +254,21 @@ mod native {
                         if !press.dragging {
                             view.select_icon(list, press.row);
                         } else if let Some(i) = next.filter(|_| confirmed) {
+                            let Ok(delivery) = crate::drop_window::Peer::route_drop(
+                                peers,
+                                press.peer_target,
+                                press.selection.len(),
+                            ) else {
+                                shelf.drag_status("Drop cancelled");
+                                return true;
+                            };
                             shelf.drop_icons(
                                 frame,
                                 folder,
                                 paths,
                                 press.selection,
                                 &paths[i],
-                                press.peer_target,
+                                delivery,
                             );
                         } else {
                             shelf.drag_status("Drop cancelled");
