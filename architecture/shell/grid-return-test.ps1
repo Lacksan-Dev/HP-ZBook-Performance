@@ -16,6 +16,26 @@ function Hover-Return {
     Post-Return 0x200 1 $space
     Wait-Status 'Copy to desktop'
 }
+# Shell copy can publish temporary entries. A matching count by itself
+# cannot establish that the final names have reached the accessible view.
+function Wait-ReturnGrid([int]$undoCount,[bool]$present){
+    $expected=@('Alpha.bin','HeldCopy')
+    foreach($i in 1..$undoCount){$expected+="Lacksan Undo $i"}
+    if($present){$expected+='Return.bin'}
+    $expected+='Shared'
+    Await-View Rust $personal $expected.Count
+    $wait=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        $bad=0
+        foreach($child in 1..$expected.Count){
+            try{$visible=[Nav]::RowName($grid,$child)}catch{$visible=$null}
+            if($visible -cne $expected[$child-1]){$bad=$child;break}
+        }
+        if(!$bad -and [Nav]::Ready($frames.Rust,$lists.Rust,("Lacksan | "+$personal),$expected.Count)){return}
+        [Threading.Thread]::Sleep(10)
+    }while($wait.ElapsedMilliseconds -lt 6000)
+    throw "Return grid mismatch at child $bad, expected $($expected.Count) entries, visible label $visible"
+}
 function Test-ReturnBytes {
     try{return [Convert]::ToBase64String([IO.File]::ReadAllBytes($outputFile)) -ceq $bytes['Alpha.bin']}
     catch [IO.IOException]{return $false}
@@ -57,10 +77,9 @@ foreach($trial in 0..10){
             }
             $timer.Stop()
             if($side -eq 'Rust'){Wait-Status '1 copied'}
-            Await-View Rust $personal 6
-            if([Nav]::RowName($grid,5) -cne $name){throw 'Return icon identity'}
+            Wait-ReturnGrid 2 $true
             [IO.File]::Move($outputFile,(Join-Path $Base "Return-$side-$trial.bin"))
-            Await-View Rust $personal 5
+            Wait-ReturnGrid 2 $false
             $status='ok'
         }finally{
             $timer.Stop()
@@ -84,11 +103,11 @@ Wait-Status 'Copy undone'
 if([IO.File]::Exists($outputFile)){throw 'Return undo left a copy'}
 Send-GridChord $grid 0x59
 Wait-Status 'Copy restored'
-Await-View Rust $personal 7
+Wait-ReturnGrid 3 $true
 Wait-Selection $grid 5
 if(!(Test-ReturnBytes)){throw 'Return redo bytes'}
 [IO.File]::Move($outputFile,(Join-Path $Base 'Return-redo.bin'))
-Await-View Rust $personal 6
+Wait-ReturnGrid 3 $false
 Send-Key $grid 36
 Wait-Selection $grid 0
 Wait-Status '6 items'
