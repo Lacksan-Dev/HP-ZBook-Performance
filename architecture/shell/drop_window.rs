@@ -2,7 +2,7 @@
 // The UI threads exchange a target snapshot, never paths from messages.
 use crate::{
     transfer::{
-        native::{DropTarget, Scope},
+        native::{DropTarget, Scope, Ticket},
         Stage,
     },
     virtual_list::View,
@@ -52,6 +52,7 @@ pub struct Receiver {
     pub slot: i32,
     keys: Keys,
     pub notice: Option<Stage>,
+    paste: Option<(Arc<DropTarget>, Arc<Ticket>)>,
     pub anchor: Arc<DropTarget>,
     outbound: Outbound,
     pub scope: Scope,
@@ -59,15 +60,57 @@ pub struct Receiver {
     link: Link,
 }
 
+const PASTE_TIMER: usize = 7;
+
 impl Receiver {
+    pub fn cancel_paste(&self) -> bool {
+        if let Some((_, ticket)) = &self.paste {
+            ticket.cancel();
+            return true;
+        }
+        false
+    }
+
+    pub unsafe fn status(&mut self, frame: H) -> Option<Stage> {
+        let Some((dest, ticket)) = &self.paste else {
+            return self.notice;
+        };
+        let same_visit = self
+            .current
+            .as_ref()
+            .is_some_and(|now| Arc::ptr_eq(now, dest));
+        if !same_visit {
+            ticket.cancel();
+        }
+        let (stage, finished) = ticket.poll(frame);
+        if finished {
+            #[link(name = "user32")]
+            extern "system" {
+                fn KillTimer(frame: H, id: usize) -> i32;
+            }
+            KillTimer(frame, PASTE_TIMER);
+            self.paste = None;
+            self.notice = same_visit.then_some(stage);
+        }
+        same_visit.then_some(stage)
+    }
+
     pub unsafe fn command(
-        &self,
+        &mut self,
+        frame: H,
         copy: bool,
         ready: bool,
         list: H,
         view: &View,
         paths: &[PathBuf],
     ) -> Stage {
+        // A new key can arrive between desktop completion and our timer tick.
+        if self.paste.is_some() {
+            let current = self.status(frame);
+            if self.paste.is_some() {
+                return current.unwrap_or(Stage::Stopping);
+            }
+        }
         let target = self
             .current
             .as_ref()
@@ -100,11 +143,18 @@ impl Receiver {
         if Arc::ptr_eq(&selection.source, dest) {
             return Stage::Drag("Paste in the other window");
         }
-        if self.outbound.send(Request::Paste(selection, dest.clone())) {
-            Stage::Drag("Check desktop for copy status")
-        } else {
-            Stage::Failed
+        if crate::SetTimer(frame, PASTE_TIMER, 50, 0) == 0 {
+            return Stage::Failed;
         }
+        let ticket = Ticket::new(selection.rows.len());
+        self.paste = Some((dest.clone(), ticket.clone()));
+        if !self
+            .outbound
+            .send(Request::Paste(selection, dest.clone(), ticket.clone()))
+        {
+            ticket.finish(Stage::Failed);
+        }
+        Stage::Drag("Paste requested")
     }
 
     // Called on the receiving UI thread only. Refuse rows, scrollbars,
@@ -138,6 +188,7 @@ impl Receiver {
 }
 impl Drop for Receiver {
     fn drop(&mut self) {
+        self.cancel_paste();
         self.clear();
     }
 }
@@ -189,6 +240,7 @@ impl Peer {
             let receiver = Receiver {
                 keys,
                 notice: None,
+                paste: None,
                 slot,
                 current: Some(anchor.clone()),
                 anchor,
@@ -259,7 +311,7 @@ impl Peer {
 // Coalesce mouse moves, but preserve a queued release or paste.
 pub const RETURN: u32 = 0x8000 + 51;
 enum Request {
-    Paste(Arc<Selection>, Arc<DropTarget>),
+    Paste(Arc<Selection>, Arc<DropTarget>, Arc<Ticket>),
     Hover(Point, Arc<()>),
     Cancel,
     Drop(Point, Arc<()>, Arc<DropTarget>, Vec<PathBuf>),
@@ -475,7 +527,10 @@ impl Peer {
             return;
         };
         let previous = self.hover.take();
-        if !ready {
+        if !ready || shelf.scope().is_none() {
+            if let Request::Paste(_, _, ticket) = request {
+                ticket.finish(Stage::Drag("Desktop unavailable"));
+            }
             return;
         }
         let other = |pt| {
@@ -485,7 +540,7 @@ impl Peer {
                 .find_map(|p| p.hit_screen(pt))
         };
         match request {
-            Request::Paste(selection, dest) => {
+            Request::Paste(selection, dest, ticket) => {
                 if self.showing(&dest)
                     && peers
                         .iter()
@@ -497,8 +552,10 @@ impl Peer {
                         selection.source.clone(),
                         selection.rows.clone(),
                         Some(dest),
+                        Some(ticket),
                     );
                 } else {
+                    ticket.finish(Stage::Drag("Copy selection expired"));
                     shelf.drag_status("Copy selection expired");
                 }
                 return;
@@ -526,7 +583,7 @@ impl Peer {
                     });
                 if let Some(hover) = confirmed {
                     if self.showing(&source) {
-                        shelf.copy_from_peer(frame, folder, source, rows, hover.target);
+                        shelf.copy_from_peer(frame, folder, source, rows, hover.target, None);
                         return;
                     }
                 }

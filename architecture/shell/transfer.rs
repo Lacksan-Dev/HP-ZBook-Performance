@@ -170,6 +170,30 @@ struct Progress {
     receipt: std::sync::Mutex<Option<undo::Receipt>>,
 }
 
+impl Progress {
+    fn status(&self, count: usize) -> Stage {
+        let children = self.children.load(Ordering::Relaxed);
+        if self.stop.load(Ordering::Relaxed) {
+            Stage::Stopping
+        } else if children > 0 {
+            Stage::Folder(children)
+        } else {
+            Stage::Running(self.processed.load(Ordering::Relaxed), count)
+        }
+    }
+}
+
+#[test]
+fn copy_feedback_prioritizes_cancellation_over_folder_and_file_counts() {
+    let state = Progress::default();
+    state.processed.store(2, Ordering::Relaxed);
+    assert_eq!(state.status(5), Stage::Running(2, 5));
+    state.children.store(9, Ordering::Relaxed);
+    assert_eq!(state.status(5), Stage::Folder(9));
+    state.stop.store(true, Ordering::Relaxed);
+    assert_eq!(state.status(5), Stage::Stopping);
+}
+
 fn ordinary(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -488,7 +512,78 @@ pub mod native {
         }
     }
 
+    // Only the destination window may answer a keyboard paste's prompt.
+    // A separate ticket per request prevents a late Escape reaching the next job.
+    enum Reply {
+        Pending,
+        Active(std::sync::mpsc::Sender<Choice>),
+        Finished(Stage),
+    }
+
+    pub(crate) struct Ticket {
+        progress: Arc<Progress>,
+        count: usize,
+        reply: std::sync::Mutex<Reply>,
+    }
+
+    impl Ticket {
+        pub(crate) fn new(count: usize) -> Arc<Self> {
+            Arc::new(Self {
+                progress: Arc::default(),
+                count,
+                reply: std::sync::Mutex::new(Reply::Pending),
+            })
+        }
+
+        pub(crate) fn finish(&self, stage: Stage) {
+            *self.reply.lock().unwrap() = Reply::Finished(stage);
+        }
+
+        pub(crate) fn cancel(&self) {
+            self.progress.stop.store(true, Ordering::Release);
+            if let Reply::Active(tx) = &*self.reply.lock().unwrap() {
+                let _ = tx.send(Choice::Cancel);
+            }
+        }
+
+        // Clone the sender before opening a modal dialog. The desktop must
+        // remain able to cancel or shut down while that dialog is open.
+        pub(crate) fn poll(&self, frame: H) -> (Stage, bool) {
+            let tx = match &*self.reply.lock().unwrap() {
+                Reply::Finished(stage) => return (*stage, true),
+                Reply::Pending => return (self.progress.status(self.count), false),
+                Reply::Active(tx) => tx.clone(),
+            };
+            if self.progress.waiting.swap(false, Ordering::Acquire)
+                && !self.progress.stop.load(Ordering::Acquire)
+            {
+                let choice = decision(frame);
+                let _ = tx.send(choice);
+                unsafe {
+                    crate::PostMessageW(frame, crate::folder_watch::READY, 0, 0);
+                }
+            }
+            (self.progress.status(self.count), false)
+        }
+    }
+
+    #[test]
+    fn ticket_cancellation_wakes_only_its_own_prompt_and_preserves_completion() {
+        let ticket = Ticket::new(2);
+        let next = Ticket::new(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        *ticket.reply.lock().unwrap() = Reply::Active(tx);
+        ticket.cancel();
+        assert_eq!(rx.try_recv().unwrap(), Choice::Cancel);
+        assert_eq!(ticket.poll(0), (Stage::Stopping, false));
+        ticket.finish(Stage::Failed);
+        ticket.cancel();
+        assert_eq!(ticket.poll(0), (Stage::Failed, true));
+        assert_eq!(next.poll(0), (Stage::Running(0, 1), false));
+    }
+
     struct Job {
+        ticket: Option<Arc<Ticket>>,
         count: usize,
         reply: std::sync::mpsc::Sender<Choice>,
         progress: Arc<Progress>,
@@ -792,6 +887,7 @@ pub mod native {
                     frame,
                     target,
                     CopyRoute::Drop(peer.as_ref().map(|p| p.ids.clone())),
+                    None,
                 );
             }
             self.files = saved;
@@ -804,6 +900,7 @@ pub mod native {
             source: Arc<DropTarget>,
             rows: Vec<PathBuf>,
             target: Option<Arc<DropTarget>>,
+            ticket: Option<Arc<Ticket>>,
         ) {
             if self.scope().is_none()
                 || self.public.is_none()
@@ -814,6 +911,9 @@ pub mod native {
                     .is_some_and(|dest| !independent_folders(&source.ids, &dest.ids))
             {
                 self.drag_status("Drop cancelled");
+                if let Some(t) = ticket {
+                    t.finish(Stage::Failed);
+                }
                 return;
             }
             let saved = std::mem::take(&mut self.files);
@@ -822,16 +922,32 @@ pub mod native {
             });
             if matches!(self.stage, Some(Stage::Ready(_))) {
                 let dest = target.as_ref().map_or(desktop, |d| d.path.as_path());
-                self.start_copy(frame, dest, CopyRoute::FromPeer(source, target.clone()));
+                self.start_copy(
+                    frame,
+                    dest,
+                    CopyRoute::FromPeer(source, target.clone()),
+                    ticket.clone(),
+                );
+            }
+            if self.job.is_none() {
+                if let Some(t) = ticket {
+                    t.finish(self.stage.unwrap_or(Stage::Failed));
+                }
             }
             self.files = saved;
         }
 
         pub fn paste(&mut self, frame: H, dest: &Path) {
-            self.start_copy(frame, dest, CopyRoute::Paste);
+            self.start_copy(frame, dest, CopyRoute::Paste, None);
         }
 
-        fn start_copy(&mut self, frame: H, dest: &Path, route: CopyRoute) {
+        fn start_copy(
+            &mut self,
+            frame: H,
+            dest: &Path,
+            route: CopyRoute,
+            ticket: Option<Arc<Ticket>>,
+        ) {
             if self.job.is_some() || self.recovery.is_some() {
                 return;
             }
@@ -847,7 +963,10 @@ pub mod native {
             let files = self.files.clone();
             let root = self.scope.root.clone();
             let public = self.public.as_ref().map(|source| source.root.clone());
-            let progress = Arc::new(Progress::default());
+            let progress = ticket
+                .as_ref()
+                .map(|t| t.progress.clone())
+                .unwrap_or_default();
             let shared = progress.clone();
             // Refuse to start without a way to poll the worker. One fixed-rate
             // timer bounds UI traffic independently of file or chunk count.
@@ -978,7 +1097,15 @@ pub mod native {
             });
             match worker {
                 Ok(worker) => {
+                    if let Some(t) = &ticket {
+                        *t.reply.lock().unwrap() = Reply::Active(reply.clone());
+                        // Escape can race the worker launch before its sender is published.
+                        if progress.stop.load(Ordering::Acquire) {
+                            t.cancel();
+                        }
+                    }
                     self.job = Some(Job {
+                        ticket,
                         count: self.files.len(),
                         track: true,
                         progress,
@@ -997,7 +1124,8 @@ pub mod native {
                 return task.track.then(|| Stage::Recovery(task.gate.label()));
             }
             if let Some(job) = &self.job {
-                if job.progress.waiting.swap(false, Ordering::Acquire)
+                if job.ticket.is_none()
+                    && job.progress.waiting.swap(false, Ordering::Acquire)
                     && !job.progress.stop.load(Ordering::Relaxed)
                 {
                     let choice = decision(frame);
@@ -1008,21 +1136,14 @@ pub mod native {
                     }
                 }
                 if !job.worker.is_finished() {
-                    let children = job.progress.children.load(Ordering::Relaxed);
-                    return Some(if job.progress.stop.load(Ordering::Relaxed) {
-                        Stage::Stopping
-                    } else if children > 0 {
-                        Stage::Folder(children)
-                    } else {
-                        Stage::Running(job.progress.processed.load(Ordering::Relaxed), job.count)
-                    });
+                    return Some(job.progress.status(job.count));
                 }
                 unsafe {
                     KillTimer(frame, TIMER);
                 }
                 let job = self.job.take().unwrap();
                 let result = job.worker.join();
-                self.stage = Some(match result {
+                let stage = match result {
                     Ok(Ok((report, receipt))) => {
                         if job.track {
                             self.history.record_copy(report, receipt);
@@ -1033,7 +1154,11 @@ pub mod native {
                         self.history.clear();
                         Stage::Failed
                     }
-                });
+                };
+                if let Some(t) = job.ticket {
+                    t.finish(stage);
+                }
+                self.stage = Some(stage);
             }
             self.stage
         }

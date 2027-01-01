@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 $personal=Join-Path $Base 'Personal'
 $outgoing=Join-Path $personal 'Outgoing'
 $inbox=Join-Path $personal 'Inbox'
-$child=Join-Path $inbox 'Child'
+$child=Join-Path $inbox 'HeldCopy'
 $sourceFile=Join-Path $outgoing 'Alpha.bin'
 $dst=Join-Path $inbox 'Alpha.bin'
 foreach($dir in $outgoing,$child,(Join-Path $Base 'Public')){$null=[IO.Directory]::CreateDirectory($dir)}
@@ -37,10 +37,17 @@ function Wait-KeyLabel($window,$label){
     $frames=@{Rust=$window}
     Wait-Status $label
 }
+function Answer-KeyConflict([int]$choice){
+    # Reuse the checked dialog helper with the destination as the only owner.
+    $frames=@{Rust=$peer}
+    Answer-Conflict $choice
+}
 function Prepare-KeyPaste {
     # Clear the previous completion label before timing the next request.
     Send-Key $grid 36
     Wait-Status '2 items'
+    Send-Key $list 36
+    Wait-KeyLabel $peer '1 item'
 }
 $app=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('--copy-lab "'+$Base+'" --fixture-grid') -PassThru
 $peer=$sourceFrame=[intptr]::Zero
@@ -79,7 +86,7 @@ try{
     # Return to the exact same directory and screen coordinates. Only the
     # visit identity changes, so a path-only check would incorrectly copy.
     Hover-Bridge
-    Enter-PeerFolder 'Child'
+    Enter-PeerFolder 'HeldCopy'
     $targetDir=$child
     Wait-PeerCount 0
     Send-Key $list 0x25 $true
@@ -119,7 +126,7 @@ try{
 
     # Copy two rows into a nested destination. Narrow the selection *after*
     # Ctrl+C so the test catches implementations that resample at paste time.
-    Enter-PeerFolder 'Child'
+    Enter-PeerFolder 'HeldCopy'
     $targetDir=$child
     $dest=$child # Test-DropBytes uses the drag fixture's destination variable.
     Wait-PeerCount 0
@@ -134,10 +141,36 @@ try{
     Send-GridChord $sender 0x43
     Wait-KeyLabel $sourceFrame '2 ready to paste'
     [Nav]::SelectFile($sender,[intptr]::Zero)
+
+    # HeldCopy pauses the probe worker before its first write. Escape in
+    # the source list leaves the destination's active job untouched.
     Send-GridChord $list 0x56
+    Wait-Probe 5
+    Wait-KeyLabel $peer 'Copying 0/2'
+    Send-Key $sender 27
+    Wait-KeyLabel $sourceFrame '2 items'
+    Wait-KeyLabel $peer 'Copying 0/2'
+    Send-Key $list 27
+    Wait-KeyLabel $peer 'Stopping copy'
+    Wait-Status 'Stopping copy'
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]5)){throw 'Keyboard gate release failed'}
+    Wait-KeyLabel $peer 'Stopped, 0 copied'
+    Wait-Status 'Stopped, 0 copied'
+    if([IO.Directory]::GetFileSystemEntries($child).Length){throw 'Cancelled paste wrote files'}
+
+    Send-GridChord $list 0x56
+    Wait-KeyLabel $peer '2 copied'
     Wait-Status '2 copied'
     Wait-PeerCount 2
     if(!(Test-DropBytes)){throw 'Keyboard snapshot byte mismatch'}
+
+    # Skip both duplicates through the destination-owned native dialog.
+    # The preceding paste must still be undoable after a zero-write skip.
+    Send-GridChord $list 0x56
+    Answer-KeyConflict 7
+    Wait-KeyLabel $peer '0 copied, 2 skipped'
+    Wait-Status '0 copied, 2 skipped'
+    if(!(Test-DropBytes)){throw 'Conflict modified output'}
     Send-GridChord $grid 0x5a
     Wait-Status 'Copy undone'
     Wait-PeerCount 0
@@ -160,6 +193,8 @@ try{
     $sourceFrame=[intptr]::Zero
     Send-GridChord $list 0x56
     Wait-Status 'Copy selection expired'
+    Wait-KeyLabel $peer 'Copy selection expired'
+    Write-Host 'FEEDBACK PASS destination progress, isolated Escape, cancellation, retry, owned conflict, skip, history and expiration'
     if([IO.Directory]::GetFileSystemEntries($child).Length){throw 'Closed source copied files'}
     Write-Host 'KEYCOPY PASS empty and same-window refusal, snapshot, nested paste, undo, redo and closed source refusal'
 }finally{

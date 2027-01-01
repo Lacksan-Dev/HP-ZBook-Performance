@@ -1078,7 +1078,7 @@ fn run_frame(
             let transfer = shelf
                 .as_mut()
                 .and_then(|s| s.poll(frame))
-                .or_else(|| receiver.as_ref().and_then(|r| r.notice));
+                .or_else(|| receiver.as_mut().and_then(|r| r.status(frame)));
             let status = match (status, transfer) {
                 (Status::Items(_) | Status::Selected(_), Some(stage)) => Status::Transfer(stage),
                 _ => status,
@@ -1132,6 +1132,9 @@ fn run_frame(
                 ) {
                     continue;
                 }
+                if h == list && mode == 1 && event == 0x100 && msg[2] == 27 && r.cancel_paste() {
+                    continue;
+                }
                 // Native edits and their IME own all text shortcuts. A paste
                 // keeps the list published until the desktop checks its visit.
                 if h == list && mode == 1 && event == 0x100 && matches!(msg[2], 0x43 | 0x56) {
@@ -1142,6 +1145,7 @@ fn run_frame(
                     if ctrl {
                         if msg[3] & (1 << 30) == 0 {
                             r.notice = Some(r.command(
+                                frame,
                                 msg[2] == 0x43,
                                 companion_ready,
                                 list,

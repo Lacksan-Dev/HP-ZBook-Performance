@@ -82,9 +82,12 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
         $order=if($trial%2){'Rust','ShellCOM'}else{'ShellCOM','Rust'}
         foreach($side in $order){
             $timer=[Diagnostics.Stopwatch]::new()
+            $feedback=$workload -eq 'GridKeys' -and $side -eq 'Rust'
+            $observed=[Diagnostics.Stopwatch]::new()
             $status='failed'
             try{
                 if($side -eq 'Rust'){& $hover}
+                if($feedback){$observed.Start()}
                 $timer.Start()
                 if($side -eq 'Rust'){& $release}
                 else{$folder.CopyHere($item,0x414)}
@@ -93,6 +96,10 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
                     [Threading.Thread]::Sleep(1)
                 }
                 $timer.Stop()
+                if($feedback){
+                    Wait-KeyLabel $peer '1 copied'
+                    $observed.Stop()
+                }
                 if($side -eq 'Rust'){Wait-Status '1 copied'}
                 Wait-PeerCount 2
                 if([IO.Directory]::GetFileSystemEntries($targetDir).Length -ne 2){throw 'Unexpected output'}
@@ -101,6 +108,10 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
                 $status='ok'
             }finally{
                 $timer.Stop()
+                if($feedback){
+                    $observed.Stop()
+                    $Rows.Add([pscustomobject]@{operation='GridKeyFeedback';variant=$side;trial=$trial;ms=$observed.Elapsed.TotalMilliseconds;status=$status})
+                }
                 $Rows.Add([pscustomobject]@{operation=$workload;variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
             }
         }
