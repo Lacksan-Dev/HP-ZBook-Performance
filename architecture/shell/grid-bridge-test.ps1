@@ -207,6 +207,7 @@ try{
     Wait-PeerLabel $peer '2 copied'
     Wait-Status '2 copied'
     Wait-PeerCount 2
+    Wait-PeerReveal @('Alpha.bin','Beta.bin')
     if(!(Test-DropBytes)){throw 'Keyboard snapshot byte mismatch'}
 
     # Skip both duplicates through the destination-owned native dialog.
@@ -227,6 +228,53 @@ try{
     Send-GridChord $grid 0x5a
     Wait-Status 'Copy undone'
     Wait-PeerCount 0
+
+    # Place outputs below the initial viewport. A gesture during a held
+    # transfer wins, while a subsequent keep-both selects the numbered roots.
+    $padding=0..63|ForEach-Object {'000-{0:D2}.txt' -f $_}
+    foreach($name in $padding){[IO.File]::WriteAllText((Join-Path $child $name),'pad')}
+    Wait-PeerCount 64
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr](-1))){throw 'Reveal gate failed'}
+    Send-GridChord $list 0x56
+    Wait-Probe 5
+    Send-Key $list 36
+    Wait-PeerReveal @($padding[0])
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]5)){throw 'Reveal release failed'}
+    Wait-PeerLabel $peer '2 copied'
+    Wait-PeerCount 66
+    Wait-PeerReveal @($padding[0])
+    foreach($name in 'Alpha.bin','Beta.bin'){
+        if([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $child $name))) -cne $bytes[$name]){throw 'Override changed bytes'}
+    }
+    Send-GridChord $list 0x56
+    Answer-PeerConflict 6
+    Wait-PeerCount 68
+    Wait-PeerLabel $peer '2 copied'
+    Wait-PeerReveal @('Alpha (2).bin','Beta (2).bin')
+    foreach($stem in 'Alpha','Beta'){
+        $duplicate=Join-Path $child "$stem (2).bin"
+        if([Convert]::ToBase64String([IO.File]::ReadAllBytes($duplicate)) -cne $bytes["$stem.bin"]){throw 'Keep-both reveal mismatch'}
+    }
+    # Recheck scrolling without a modal prompt or focus transfer.
+    Send-GridChord $grid 0x5a
+    Wait-Status 'Copy undone'
+    Wait-PeerCount 66
+    foreach($name in 'Alpha.bin','Beta.bin'){[IO.File]::Move((Join-Path $child $name),(Join-Path $Base "override-$name"))}
+    Wait-PeerCount 64
+    Send-Key $list 36
+    Wait-PeerReveal @($padding[0])
+    $before=[PeerGrid]::Focus($peer)
+    Send-GridChord $list 0x56
+    Wait-PeerLabel $peer '2 copied'
+    Wait-PeerCount 66
+    Wait-PeerReveal @('Alpha.bin','Beta.bin')
+    if([PeerGrid]::Focus($peer) -ne $before){throw 'Reveal moved keyboard focus'}
+    Send-GridChord $grid 0x5a
+    Wait-Status 'Copy undone'
+    Wait-PeerCount 64
+    foreach($name in $padding){[IO.File]::Move((Join-Path $child $name),(Join-Path $Base $name))}
+    Wait-PeerCount 0
+    Write-Host 'REVEAL PASS held input wins, numbered roots, scrolling, multi-selection, caret, anchor, focus and undo'
 
     # Closing the source must invalidate its staged selection.
     if(![Nav]::PostMessage($sourceFrame,0x10,[intptr]::Zero,[intptr]::Zero)){throw 'Close source failed'}

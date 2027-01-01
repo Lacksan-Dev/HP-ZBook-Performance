@@ -1,6 +1,7 @@
 // A private, per-frame copy shelf. The opt-in root is a trusted disposable
 // fixture, not a security boundary against concurrent directory substitution.
 use std::{
+    ffi::OsString,
     fs, io,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -161,6 +162,9 @@ impl Stage {
 
 #[derive(Default)]
 struct Progress {
+    // Only companion deliveries collect final top-level names. A later
+    // gesture can take the buffer early to suppress automatic selection.
+    outputs: std::sync::Mutex<Option<Vec<OsString>>>,
     stop: AtomicBool,
     processed: AtomicUsize,
     children: AtomicUsize,
@@ -170,7 +174,41 @@ struct Progress {
     receipt: std::sync::Mutex<Option<undo::Receipt>>,
 }
 
+// Ordinary companion lists are sorted single-root snapshots. Wait for
+// every published name, even if the watcher delivers intermediate batches.
+pub(crate) fn output_rows(paths: &[PathBuf], names: &[OsString]) -> Option<Vec<usize>> {
+    if names.is_empty() || names.len() > paths.len() {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(names.len());
+    for name in names {
+        rows.push(
+            paths
+                .binary_search_by(|p| p.file_name().cmp(&Some(name.as_os_str())))
+                .ok()?,
+        );
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    (rows.len() == names.len()).then_some(rows)
+}
+
 impl Progress {
+    fn collecting() -> Self {
+        Self {
+            outputs: std::sync::Mutex::new(Some(Vec::new())),
+            ..Self::default()
+        }
+    }
+
+    fn published(&self, path: &Path) {
+        if let Some(names) = self.outputs.lock().unwrap().as_mut() {
+            if let Some(name) = path.file_name() {
+                names.push(name.to_owned());
+            }
+        }
+    }
+
     fn status(&self, count: usize) -> Stage {
         let children = self.children.load(Ordering::Relaxed);
         if self.stop.load(Ordering::Relaxed) {
@@ -558,10 +596,14 @@ pub mod native {
             };
             Arc::new(Self {
                 destination,
-                progress: Arc::default(),
+                progress: Arc::new(Progress::collecting()),
                 count,
                 reply: std::sync::Mutex::new(Reply::Pending),
             })
+        }
+
+        pub(crate) fn take_outputs(&self) -> Option<Vec<OsString>> {
+            self.progress.outputs.lock().unwrap().take()
         }
 
         pub(crate) fn finished(&self) -> bool {
@@ -1494,6 +1536,53 @@ mod tests {
         assert_eq!(r.skipped, 1);
         assert_eq!(fs::read(dest.join("a")).unwrap(), b"winner");
     }
+    #[test]
+    fn reveal_uses_committed_roots_and_waits_for_all_rows() {
+        let f = Fixture::new();
+        let dir = folder(&f);
+        let to = f.0.join("out");
+        let file = f.0.join("東京.bin");
+        fs::write(&file, b"new").unwrap();
+        fs::write(to.join("東京.bin"), b"old").unwrap();
+        let progress = Progress::collecting();
+        let report = paste(&f.0, &[file, dir], &to, &progress, copy_new, || {
+            Choice::KeepBoth
+        })
+        .unwrap();
+        assert_eq!(report.copied, 2);
+        let names = progress.outputs.lock().unwrap().take().unwrap();
+        assert_eq!(names, ["東京 (2).bin", "Bundle"].map(OsString::from));
+        let mut rows = vec![to.join("Bundle"), to.join("東京.bin")];
+        assert_eq!(output_rows(&rows, &names), None);
+        rows.push(to.join("東京 (2).bin"));
+        rows.sort();
+        assert_eq!(output_rows(&rows, &names), Some(vec![0, 1]));
+        assert_eq!(output_rows(&rows, &[]), None);
+        assert_eq!(
+            output_rows(&rows, &["Bundle".into(), "Bundle".into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn reveal_ignores_skips_failures_and_later_writes_after_input() {
+        let f = Fixture::new();
+        let to = f.0.join("out");
+        let files = ["missing", "taken", "new"].map(|s| f.0.join(s));
+        fs::write(&files[1], b"old").unwrap();
+        fs::write(to.join("taken"), b"existing").unwrap();
+        fs::write(&files[2], b"new").unwrap();
+        let progress = Progress::collecting();
+        let r = batch(&f.0, &files, &to, &progress, copy_new).unwrap();
+        assert_eq!((r.copied, r.skipped, r.failed), (1, 1, 1));
+        assert_eq!(
+            progress.outputs.lock().unwrap().take().unwrap(),
+            [OsString::from("new")]
+        );
+        progress.published(&to.join("later"));
+        assert!(progress.outputs.lock().unwrap().is_none());
+    }
+
     #[test]
     fn stop_retains_completed_files_and_prevents_next_write() {
         let f = Fixture::new();

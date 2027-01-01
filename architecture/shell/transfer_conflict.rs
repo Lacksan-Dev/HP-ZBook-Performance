@@ -96,7 +96,11 @@ impl<'a, F: FnMut() -> Choice> Conflicts<'a, F> {
             if !occupied(&candidate)? {
                 match create(&candidate) {
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-                    result => return result,
+                    Ok(()) => {
+                        progress.published(&candidate);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             self.resolve(progress)?;

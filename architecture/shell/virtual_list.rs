@@ -651,6 +651,18 @@ impl View {
     pub unsafe fn mark_all(&self, list: H, on: bool) {
         self.mark(list, usize::MAX, on);
     }
+    // Update the control's selection and caret without activating its frame.
+    pub unsafe fn reveal(&self, list: H, rows: &[usize], len: usize) {
+        let Some(&first) = rows.first() else { return };
+        if self.active {
+            self.select_icon(list, first);
+            SendMessageW(list, LVM_ENSUREVISIBLE, first, 0);
+        } else {
+            self.mark_all(list, false);
+        }
+        self.restore(list, rows, len);
+    }
+
     pub unsafe fn restore(&self, list: H, rows: &[usize], len: usize) {
         let Some((&first, rest)) = rows.split_first() else {
             return;

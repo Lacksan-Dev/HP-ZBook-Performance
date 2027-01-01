@@ -60,6 +60,14 @@ Hosted `GridBridge` rows in `navigation.csv` compare one 4 KiB file between the 
 
 The Rust-only `GridPeerFeedback`, `GridNestedFeedback` and `GridBridgeFeedback` samples extend the corresponding byte timers through observation of the receiving window’s completion label. Each trial clears the old label before release. The label check includes polling and excludes physical input and paint. Separate checks pause a desktop drop before its first write, cancel at the destination and retry, then verify that skipping a duplicate sibling drop preserves undo.
 
+### Reveal copied items
+
+A companion receiving a drop or keyboard paste selects the successfully created top-level files and folders. The first in display order scrolls into view and becomes the Shift anchor. The shell leaves keyboard focus in place. Keep both selects the actual numbered names. Skipped items and staged descendants stay out of the selection. This is a name-based convenience for trusted disposable folders, with no file identity guarantee after an external replacement.
+
+Completion and the watched list can arrive in either order. The destination waits for all names in one snapshot of the same folder visit. It discards the request on new input, another delivery or a visit change, and ignores snapshots arriving five seconds or more after completion. A batch with zero outputs leaves the selection alone.
+
+In `navigation.csv`, Rust-only `GridPeerReveal`, `GridNestedReveal`, `GridBridgeReveal` and `GridKeysReveal` extend each feedback timer through observation of the exact selection, caret, anchor and visible first row. They include polling and list refresh. They exclude physical input and final paint. A separate two-file test checks a newer selection during a paused worker, numbered conflicts, scrolling past 64 entries, focus and undo.
+
 ### Keyboard copy between companions
 
 In the disposable grid, open two different Personal folders with Ctrl+Enter. In the first ordinary file list, select rows and press Ctrl+C. Check the count in the status label. Switch to the other folder window and press Ctrl+V. Keep the desktop grid open and available for writes and Ctrl+Z or Ctrl+Y. The destination status label reports keyboard paste progress and the final result. Press Escape in its file list to stop the batch. Completed files remain. The destination owns the native conflict dialog. Choose Yes to keep both, No to skip or Cancel to stop. The decision covers the batch. Closing the destination or switching to another folder requests cancellation. Both folders stay bound to their visits through paste dispatch. Navigating the source or closing it invalidates the selection. Changing the highlighted rows preserves the staged paths. File contents are read at copy time.

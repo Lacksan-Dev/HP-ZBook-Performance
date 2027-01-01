@@ -1085,9 +1085,9 @@ fn run_frame(
             };
             let status = renaming.notice.map(Status::Rename).unwrap_or(status);
             region.update(frame, status_label, status);
-            let companion_ready = receiver.is_some()
+            let companion_view = receiver.is_some()
                 && mode == 1
-                && list == files
+                && (list == files || view.active)
                 && !loading
                 && !awaiting_first
                 && !unavailable
@@ -1095,7 +1095,11 @@ fn run_frame(
                 && pending.is_none()
                 && address_request.is_none()
                 && GetFocus() != address;
-            if let Some(r) = &receiver {
+            let companion_ready = companion_view && list == files;
+            if let Some(r) = &mut receiver {
+                if companion_view && GetCapture() == 0 {
+                    r.reveal_outputs(list, &view, &paths, live);
+                }
                 r.publish(frame, list, history.current(), companion_ready);
             }
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
@@ -1114,6 +1118,12 @@ fn run_frame(
             #[cfg(load_probe)]
             let event = if probe_key { 0x100 } else { event };
             if let Some(r) = &mut receiver {
+                if matches!(
+                    event,
+                    0x100 | 0x104 | 0x201 | 0x203 | 0x204 | 0x20a | 0xa1 | keyboard::native::CLICK
+                ) {
+                    r.user_input();
+                }
                 if matches!(
                     event,
                     0x100 | 0x104 | 0x201 | 0x203 | keyboard::native::CLICK

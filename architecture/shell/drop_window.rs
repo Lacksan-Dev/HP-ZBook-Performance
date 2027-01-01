@@ -98,7 +98,15 @@ struct Selection {
 #[derive(Clone, Default)]
 pub struct Keys(Arc<Mutex<Option<Arc<Selection>>>>);
 
+struct Reveal {
+    visit: Arc<DropTarget>,
+    names: Vec<std::ffi::OsString>,
+    since: std::time::Instant,
+    attempted: bool,
+}
+
 pub struct Receiver {
+    reveal: Option<Reveal>,
     pub slot: i32,
     keys: Keys,
     pub notice: Option<Stage>,
@@ -117,6 +125,39 @@ impl Receiver {
         self.link.lock().ok()?.delivery.clone()
     }
 
+    pub fn user_input(&mut self) {
+        self.reveal = None;
+        if let Some((_, ticket)) = self.delivery() {
+            ticket.take_outputs();
+        }
+    }
+
+    // Worker completion and directory notification may arrive in either
+    // order. Retry only on a fresh listing, never from a polling timer.
+    pub unsafe fn reveal_outputs(&mut self, list: H, view: &View, paths: &[PathBuf], live: bool) {
+        let Some(pending) = &mut self.reveal else {
+            return;
+        };
+        if !self
+            .current
+            .as_ref()
+            .is_some_and(|now| Arc::ptr_eq(now, &pending.visit))
+            || pending.since.elapsed().as_secs() >= 5
+        {
+            self.reveal = None;
+            return;
+        }
+        if pending.attempted && !live {
+            return;
+        }
+        pending.attempted = true;
+        let Some(rows) = crate::transfer::output_rows(paths, &pending.names) else {
+            return;
+        };
+        self.reveal = None;
+        view.reveal(list, &rows, paths.len());
+    }
+
     pub fn cancel_paste(&self) -> bool {
         if let Some((_, ticket)) = self.delivery() {
             ticket.cancel();
@@ -129,6 +170,7 @@ impl Receiver {
         let Some((dest, ticket)) = self.delivery() else {
             return self.notice;
         };
+        self.reveal = None;
         let same_visit = self
             .current
             .as_ref()
@@ -156,6 +198,16 @@ impl Receiver {
             }
             if let Ok(mut state) = self.link.lock() {
                 state.release(&ticket);
+                if same_visit && state.delivery.is_none() && matches!(stage, Stage::Done(_)) {
+                    if let Some(names) = ticket.take_outputs().filter(|names| !names.is_empty()) {
+                        self.reveal = Some(Reveal {
+                            visit: dest,
+                            names,
+                            since: std::time::Instant::now(),
+                            attempted: false,
+                        });
+                    }
+                }
             }
             self.notice = same_visit.then_some(stage);
         }
@@ -311,6 +363,7 @@ impl Peer {
             let receiver = Receiver {
                 keys,
                 notice: None,
+                reveal: None,
                 timer: false,
                 slot,
                 current: Some(anchor.clone()),

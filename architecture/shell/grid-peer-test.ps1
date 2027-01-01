@@ -14,6 +14,25 @@ public static class PeerGrid {
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point p);
     [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h,ref Point p);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    [StructLayout(LayoutKind.Sequential)] struct ThreadInfo {
+        public uint size,flags;
+        public IntPtr active,focus,capture,menu,move,caret;
+        public int left,top,right,bottom;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread,ref ThreadInfo info);
+    public static IntPtr Focus(IntPtr frame) {
+        uint process;
+        uint thread=GetWindowThreadProcessId(frame,out process);
+        ThreadInfo info=new ThreadInfo();
+        info.size=(uint)Marshal.SizeOf(typeof(ThreadInfo));
+        if(thread==0 || !GetGUIThreadInfo(thread,ref info))throw new Exception("Missing companion focus");
+        return info.focus;
+    }
+    public static int Height(IntPtr list) {
+        int[] rect=new int[4];
+        if(!GetClientRect(list,rect))throw new Exception("Missing list geometry");
+        return rect[3];
+    }
     public static IntPtr Find(string path,int process) {
         IntPtr h=FindWindow(null,"Lacksan | "+path);
         uint pid;
@@ -76,6 +95,26 @@ function Wait-PeerLabel($window,$label){
     $frames=@{Rust=$window}
     Wait-Status $label
 }
+function Wait-PeerReveal([string[]]$names){
+    $lists=@{Rust=$list}
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        $index=[Nav]::SendMessage($list,0x1a2,[intptr](-1),$names[0]).ToInt32()
+        if($index -ge 0 -and
+           [Nav]::List($list,0x190,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq $names.Length -and
+           [Nav]::List($list,0x19f,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq $index -and
+           [Nav]::List($list,0x19d,[intptr]::Zero,[intptr]::Zero).ToInt32() -eq $index){
+            $top=[Nav]::List($list,0x18e,[intptr]::Zero,[intptr]::Zero).ToInt32()
+            $height=[Nav]::List($list,0x1a1,[intptr]::Zero,[intptr]::Zero).ToInt32()
+            if($height -gt 0 -and $index -ge $top -and ($index-$top+1)*$height -le [PeerGrid]::Height($list)){
+                Assert-Marked $names
+                return
+            }
+        }
+        if($clock.ElapsedMilliseconds -gt 5000){throw "Reveal timeout for $names, first row $index"}
+        [Threading.Thread]::Sleep(1)
+    }while($true)
+}
 function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-Peer},$release={Post-Grid 0x202 0 $blank}){
     $feedbackName=if($workload -eq 'GridKeys'){'GridKeyFeedback'}else{$workload+'Feedback'}
     $dst=Join-Path $targetDir 'Alpha.bin'
@@ -89,6 +128,7 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
             $timer=[Diagnostics.Stopwatch]::new()
             $feedback=$side -eq 'Rust'
             $observed=[Diagnostics.Stopwatch]::new()
+            $reveal=[Diagnostics.Stopwatch]::new()
             $status='failed'
             try{
                 if($feedback){
@@ -98,6 +138,7 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
                         Wait-PeerLabel $peer '1 item'
                     }
                     & $hover
+                    $reveal.Start()
                     $observed.Start()
                 }
                 $timer.Start()
@@ -111,6 +152,8 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
                 if($feedback){
                     Wait-PeerLabel $peer '1 copied'
                     $observed.Stop()
+                    Wait-PeerReveal @('Alpha.bin')
+                    $reveal.Stop()
                 }
                 if($side -eq 'Rust'){Wait-Status '1 copied'}
                 Wait-PeerCount 2
@@ -122,6 +165,8 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
                 $timer.Stop()
                 if($feedback){
                     $observed.Stop()
+                    $reveal.Stop()
+                    $Rows.Add([pscustomobject]@{operation=($workload+'Reveal');variant=$side;trial=$trial;ms=$reveal.Elapsed.TotalMilliseconds;status=$status})
                     $Rows.Add([pscustomobject]@{operation=$feedbackName;variant=$side;trial=$trial;ms=$observed.Elapsed.TotalMilliseconds;status=$status})
                 }
                 $Rows.Add([pscustomobject]@{operation=$workload;variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
@@ -132,6 +177,9 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
     $a=@($Rows|Where-Object {$_.operation -eq $feedbackName -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
     if($a.Count -ne 10){throw 'Incomplete destination feedback trials'}
     Write-Host "FEEDBACK $feedbackName Rust n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    $a=@($Rows|Where-Object {$_.operation -eq ($workload+'Reveal') -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+    if($a.Count -ne 10){throw 'Incomplete destination selection trials'}
+    Write-Host "REVEAL $workload Rust n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
     foreach($side in 'Rust','ShellCOM'){
         $a=@($Rows|Where-Object {$_.operation -eq $workload -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
         if($a.Count -ne 10){throw 'Incomplete peer pairs'}
