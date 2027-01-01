@@ -656,11 +656,30 @@ impl View {
         let Some(&first) = rows.first() else { return };
         if self.active {
             self.select_icon(list, first);
+            self.restore(list, rows, len);
             SendMessageW(list, LVM_ENSUREVISIBLE, first, 0);
-        } else {
-            self.mark_all(list, false);
+            return;
         }
-        self.restore(list, rows, len);
+        // LB_SETSEL can move the caret as it marks noncontiguous rows.
+        // Establish the final caret and viewport after the last selection.
+        self.mark_all(list, false);
+        for &i in rows {
+            self.mark(list, i, true);
+        }
+        SendMessageW(list, 0x19e, first, 0); // LB_SETCARETINDEX
+        SendMessageW(list, 0x19c, first, 0); // LB_SETANCHORINDEX
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetClientRect(hwnd: H, rect: *mut i32) -> i32;
+        }
+        let mut client = [0; 4];
+        let mut row = [0i32; 4];
+        if GetClientRect(list, client.as_mut_ptr()) != 0
+            && SendMessageW(list, 0x198, first, row.as_mut_ptr() as H) != -1
+            && (row[1] < client[1] || row[3] > client[3])
+        {
+            SendMessageW(list, 0x197, first, 0); // LB_SETTOPINDEX
+        }
     }
 
     pub unsafe fn restore(&self, list: H, rows: &[usize], len: usize) {

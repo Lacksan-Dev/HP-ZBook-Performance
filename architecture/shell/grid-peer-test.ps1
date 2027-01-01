@@ -111,7 +111,12 @@ function Wait-PeerReveal([string[]]$names){
                 return
             }
         }
-        if($clock.ElapsedMilliseconds -gt 5000){throw "Reveal timeout for $names, first row $index"}
+        if($clock.ElapsedMilliseconds -gt 5000){
+            $state=foreach($message in 0x190,0x19f,0x19d,0x18e,0x1a1){
+                [Nav]::List($list,$message,[intptr]::Zero,[intptr]::Zero).ToInt32()
+            }
+            throw "Reveal timeout for $names, row $index, count/caret/anchor/top/height $state, client $([PeerGrid]::Height($list))"
+        }
         [Threading.Thread]::Sleep(1)
     }while($true)
 }
