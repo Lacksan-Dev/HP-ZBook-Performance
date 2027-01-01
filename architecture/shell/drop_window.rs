@@ -1,6 +1,9 @@
 // One read-only file-manager companion per writable fixture grid.
 // The two UI threads exchange a target snapshot, never paths from messages.
-use crate::{rename::FileId, transfer::native::Scope, History, SendMessageW, H};
+use crate::{
+    transfer::native::{DropTarget, Scope},
+    History, SendMessageW, H,
+};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -22,26 +25,27 @@ extern "system" {
     fn GetClientRect(hwnd: H, rect: *mut i32) -> i32;
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone)]
 struct Surface {
     list: H,
     blank_top: i32,
-    id: FileId,
+    target: Arc<DropTarget>,
 }
 type Link = Arc<Mutex<Option<Surface>>>;
 
 pub struct Receiver {
-    path: PathBuf,
-    id: FileId,
+    pub anchor: Arc<DropTarget>,
+    pub scope: Scope,
+    pub current: Option<Arc<DropTarget>>,
     link: Link,
 }
 
 impl Receiver {
     // Called on the receiving UI thread only. Refuse rows, scrollbars,
-    // transient loads and any view other than the original folder.
+    // transient loads and views outside the original icon's subtree.
     pub unsafe fn publish(&self, list: H, folder: &Path, ready: bool) {
         let mut surface = None;
-        if ready && folder == self.path {
+        if let Some(target) = self.current.as_ref().filter(|t| ready && folder == t.path) {
             let count = SendMessageW(list, 0x18b, 0, 0); // LB_GETCOUNT
             let mut rect = [0i32; 4];
             if count == 0
@@ -52,7 +56,7 @@ impl Receiver {
                 surface = Some(Surface {
                     list,
                     blank_top: rect[3].max(0),
-                    id: self.id,
+                    target: target.clone(),
                 });
             }
         }
@@ -92,13 +96,14 @@ impl Peer {
             .name("fixture-folder".into())
             .spawn(move || {
                 // File I/O stays off the drag thread. The writer will check
-                // this ID against the pinned handle before the first write.
-                let Some(id) = scope.drop_id(&folder) else {
+                // this identity against the pinned directory before the first write.
+                let Some(anchor) = scope.drop_target(&folder, None) else {
                     return;
                 };
                 let receiver = Receiver {
-                    path: folder.clone(),
-                    id,
+                    current: Some(anchor.clone()),
+                    anchor,
+                    scope,
                     link: shared,
                 };
                 crate::run_frame(
@@ -120,8 +125,8 @@ impl Peer {
         })
     }
 
-    pub unsafe fn hit(&self, grid: H, packed: usize) -> Option<FileId> {
-        let snapshot = (*self.link.lock().ok()?)?;
+    pub unsafe fn hit(&self, grid: H, packed: usize) -> Option<Arc<DropTarget>> {
+        let snapshot = self.link.lock().ok()?.clone()?;
         let mut pt = Point {
             x: packed as i16 as i32,
             y: (packed >> 16) as i16 as i32,
@@ -137,10 +142,14 @@ impl Peer {
             || GetClientRect(snapshot.list, rect.as_mut_ptr()) == 0
             || !(0..rect[2]).contains(&pt.x)
             || !(snapshot.blank_top..rect[3]).contains(&pt.y)
-            || *self.link.lock().ok()? != Some(snapshot)
+            || !self.link.lock().ok()?.as_ref().is_some_and(|now| {
+                now.list == snapshot.list
+                    && now.blank_top == snapshot.blank_top
+                    && Arc::ptr_eq(&now.target, &snapshot.target)
+            })
         {
             return None;
         }
-        Some(snapshot.id)
+        Some(snapshot.target)
     }
 }

@@ -390,12 +390,41 @@ pub mod native {
         base: PathBuf,
         pub(super) root: PathBuf,
     }
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct DropTarget {
+        pub path: PathBuf,
+        ids: Vec<FileId>,
+    }
+
     impl Scope {
-        pub(crate) fn drop_id(&self, path: &Path) -> Option<FileId> {
-            if path.parent() != Some(self.base.as_path()) {
+        // Initial open binds a direct Personal icon. Subsequent visits must
+        // share its path prefix and its original on-disk identity.
+        pub(crate) fn drop_target(
+            &self,
+            path: &Path,
+            anchor: Option<&DropTarget>,
+        ) -> Option<Arc<DropTarget>> {
+            match anchor {
+                Some(a) if !path.starts_with(&a.path) => return None,
+                None if path.parent() != Some(self.base.as_path()) => return None,
+                _ => {}
+            }
+            let relative = path.strip_prefix(&self.base).ok()?;
+            // Reject traversal before joining to a verbatim Windows path.
+            if relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            {
                 return None;
             }
-            undo::Receipt::drop_id(&self.root, &self.root.join(path.file_name()?))
+            let ids = undo::Receipt::drop_ids(&self.root, &self.root.join(relative))?;
+            if anchor.is_some_and(|a| !ids.starts_with(&a.ids)) {
+                return None;
+            }
+            Some(Arc::new(DropTarget {
+                path: path.to_owned(),
+                ids,
+            }))
         }
         pub fn source(&self, path: &Path) -> Option<(PathBuf, bool)> {
             let relative = path.strip_prefix(&self.base).ok()?;
@@ -616,12 +645,13 @@ pub mod native {
             paths: &[PathBuf],
             indices: Vec<usize>,
             dest: &Path,
-            expected: Option<FileId>,
+            peer: Option<Arc<DropTarget>>,
         ) {
             if self.scope().is_none()
                 || self.public.is_none()
                 || folder != self.scope.base
                 || dest.parent() != Some(folder)
+                || peer.as_ref().is_some_and(|p| !p.path.starts_with(dest))
                 || indices
                     .iter()
                     .any(|&i| paths.get(i).is_none_or(|p| p == dest))
@@ -632,7 +662,8 @@ pub mod native {
             let saved = std::mem::take(&mut self.files);
             self.stage(folder, paths, indices.len(), || indices);
             if matches!(self.stage, Some(Stage::Ready(_))) {
-                self.start_copy(frame, dest, true, expected);
+                let target = peer.as_ref().map_or(dest, |p| p.path.as_path());
+                self.start_copy(frame, target, true, peer.as_ref().map(|p| p.ids.clone()));
             }
             self.files = saved;
         }
@@ -641,7 +672,13 @@ pub mod native {
             self.start_copy(frame, dest, false, None);
         }
 
-        fn start_copy(&mut self, frame: H, dest: &Path, dropping: bool, expected: Option<FileId>) {
+        fn start_copy(
+            &mut self,
+            frame: H,
+            dest: &Path,
+            dropping: bool,
+            expected: Option<Vec<FileId>>,
+        ) {
             if self.job.is_some() || self.recovery.is_some() {
                 return;
             }
@@ -674,8 +711,13 @@ pub mod native {
                 // Keep the drop directory pinned across conflict prompts and all writes.
                 let _pin = if dropping {
                     Some(
-                        undo::Receipt::pin_drop(&root, &dest, receipt.as_mut(), expected)
-                            .ok_or(io::ErrorKind::InvalidInput)?,
+                        undo::Receipt::pin_drop(
+                            &root,
+                            &dest,
+                            receipt.as_mut(),
+                            expected.as_deref(),
+                        )
+                        .ok_or(io::ErrorKind::InvalidInput)?,
                     )
                 } else {
                     None

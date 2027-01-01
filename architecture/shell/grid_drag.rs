@@ -47,6 +47,7 @@ pub use native::Drag;
 mod native {
     use super::*;
     use crate::{virtual_list::View, GetCapture, SendMessageW, SetFocus, SetTimer, Shelf, H};
+    use std::sync::Arc;
     #[link(name = "user32")]
     extern "system" {
         fn GetClientRect(h: H, rect: *mut i32) -> i32;
@@ -76,7 +77,7 @@ mod native {
         selection: Vec<usize>,
         dragging: bool,
         highlight: Option<usize>,
-        peer_id: Option<crate::rename::FileId>,
+        peer_target: Option<Arc<crate::transfer::native::DropTarget>>,
     }
 
     impl Press {
@@ -223,16 +224,17 @@ mod native {
                     // Re-hit-test after each step, including a stationary cursor.
                     let remote = if zone.is_none() && press.dragging {
                         peer.and_then(|p| {
-                            let id = p.hit(list, press.point)?;
+                            let destination = p.hit(list, press.point)?;
                             let row = paths.iter().position(|path| *path == p.path)?;
-                            Some((row, id))
+                            Some((row, destination))
                         })
                     } else {
                         None
                     };
                     let next = target(
                         remote
-                            .map(|(row, _)| row)
+                            .as_ref()
+                            .map(|(row, _)| *row)
                             .or_else(|| zone.and_then(|_| view.icon_at(list, press.point))),
                         folder,
                         paths,
@@ -240,8 +242,14 @@ mod native {
                         &press.selection,
                     );
                     if event == 0x202 {
-                        let confirmed = remote.map(|(_, id)| id) == press.peer_id
-                            && (remote.is_none() || press.highlight == next);
+                        // A new visit to the same path also needs a fresh hover.
+                        let confirmed = match (&remote, &press.peer_target) {
+                            (None, None) => true,
+                            (Some((_, now)), Some(before)) => {
+                                Arc::ptr_eq(now, before) && press.highlight == next
+                            }
+                            _ => false,
+                        };
                         press.clear(frame, view);
                         if !press.dragging {
                             view.select_icon(list, press.row);
@@ -252,7 +260,7 @@ mod native {
                                 paths,
                                 press.selection,
                                 &paths[i],
-                                press.peer_id,
+                                press.peer_target,
                             );
                         } else {
                             shelf.drag_status("Drop cancelled");
@@ -260,9 +268,9 @@ mod native {
                         return true;
                     }
                     if press.dragging {
-                        press.peer_id = remote.map(|(_, id)| id);
+                        press.peer_target = remote.map(|(_, target)| target);
                         press.mark(view, next);
-                        shelf.drag_status(if next.is_some() && remote.is_some() {
+                        shelf.drag_status(if next.is_some() && press.peer_target.is_some() {
                             "Copy to open folder"
                         } else if next.is_some() {
                             "Release to copy"
@@ -305,7 +313,7 @@ mod native {
                 selection,
                 dragging: false,
                 highlight: None,
-                peer_id: None,
+                peer_target: None,
             });
             true
         }

@@ -334,7 +334,7 @@ fn run_frame(
     session: Option<topology::Session>,
     prefs: &settings::Settings,
     mut shelf: Option<Shelf>,
-    receiver: Option<drop_window::Receiver>,
+    mut receiver: Option<drop_window::Receiver>,
 ) {
     unsafe {
         let scoped = area.is_some();
@@ -474,13 +474,27 @@ fn run_frame(
         let notify = move || {
             PostMessageW(frame, LOAD_READY, 0, 0);
         };
-        #[cfg(not(load_probe))]
-        let mut loader = folder_load::Loader::start(notify);
-        #[cfg(load_probe)]
-        let mut loader = folder_load::Loader::with_reader(notify, move |path, cancel| {
-            gate(frame, path, false);
-            folder_load::scan(path, cancel)
-        });
+        let mut loader = if let Some(r) = &receiver {
+            let scope = r.scope.clone();
+            let anchor = r.anchor.clone();
+            folder_load::Loader::with_reader(notify, move |path, cancel| {
+                #[cfg(load_probe)]
+                gate(frame, path, false);
+                let target = scope.drop_target(path, Some(&anchor));
+                let mut rows = folder_load::scan(path, cancel)?;
+                rows.drop_target = target;
+                Ok(rows)
+            })
+        } else {
+            #[cfg(not(load_probe))]
+            let loader = folder_load::Loader::start(notify);
+            #[cfg(load_probe)]
+            let loader = folder_load::Loader::with_reader(notify, move |path, cancel| {
+                gate(frame, path, false);
+                folder_load::scan(path, cancel)
+            });
+            loader
+        };
         let mut submitted: Option<String> = None;
         let mut following = false;
         let mut folder_ready = false;
@@ -694,7 +708,12 @@ fn run_frame(
                     ime::owns_key(address, edit, address) || address::read(address) != *s
                 });
                 match result {
-                    Ok(Some((next, entries))) if !changed => {
+                    Ok(Some((next, mut entries))) if !changed => {
+                        // Discard cancelled or superseded visits along with their
+                        // target. Watcher refreshes never rebind a replaced folder.
+                        if let Some(r) = &mut receiver {
+                            r.current = entries.drop_target.take();
+                        }
                         if next.current() != history.current() {
                             if let Some(s) = &mut shelf {
                                 s.forget_edits();

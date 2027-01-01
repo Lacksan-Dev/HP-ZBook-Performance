@@ -59,6 +59,113 @@ function Wait-PeerCount([int]$n){
         [Threading.Thread]::Sleep(5)
     }
 }
+function Measure-Peer($workload,$targetDir){
+    $dst=Join-Path $targetDir 'Alpha.bin'
+    $shell=New-Object -ComObject Shell.Application
+    $item=$shell.NameSpace($personal).ParseName('Alpha.bin')
+    $folder=$shell.NameSpace($targetDir)
+    if(!$item -or !$folder){throw 'Missing Shell fixture'}
+    foreach($trial in 0..10){
+        $order=if($trial%2){'Rust','ShellCOM'}else{'ShellCOM','Rust'}
+        foreach($side in $order){
+            $timer=[Diagnostics.Stopwatch]::new()
+            $status='failed'
+            try{
+                if($side -eq 'Rust'){Hover-Peer}
+                $timer.Start()
+                if($side -eq 'Rust'){Post-Grid 0x202 0 $blank}
+                else{$folder.CopyHere($item,0x414)}
+                while(!(Test-PeerBytes)){
+                    if($timer.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Peer byte timeout $side"}
+                    [Threading.Thread]::Sleep(1)
+                }
+                $timer.Stop()
+                if($side -eq 'Rust'){Wait-Status '1 copied'}
+                Wait-PeerCount 2
+                if([IO.Directory]::GetFileSystemEntries($targetDir).Length -ne 2){throw 'Unexpected output'}
+                [IO.File]::Move($dst,(Join-Path $Base "$workload-$side-$trial.bin"))
+                Wait-PeerCount 1
+                $status='ok'
+            }finally{
+                $timer.Stop()
+                $Rows.Add([pscustomobject]@{operation=$workload;variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+            }
+        }
+    }
+    $null=[Runtime.InteropServices.Marshal]::ReleaseComObject($folder)
+    foreach($side in 'Rust','ShellCOM'){
+        $a=@($Rows|Where-Object {$_.operation -eq $workload -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 10){throw 'Incomplete peer pairs'}
+        Write-Host "PEER $workload $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    }
+}
+function Enter-PeerFolder($name){
+    $index=[Nav]::SendMessage($list,0x1a2,[intptr](-1),$name)
+    if($index.ToInt32() -lt 0){throw "Missing companion folder $name"}
+    [Nav]::SelectFile($list,$index)
+    Send-Key $list 13
+}
+function Test-NestedPeer {
+    $anchor=$targetDir
+    $middle=Join-Path $anchor 'Branch'
+    $leaf=Join-Path $middle 'Leaf'
+    $null=[IO.Directory]::CreateDirectory($leaf)
+    [IO.File]::WriteAllText((Join-Path $leaf 'Marker.txt'),'nested')
+    Wait-PeerCount 2
+    # A release after navigation must never follow the pointer to a different folder.
+    Hover-Peer
+    Enter-PeerFolder 'Branch'
+    $targetDir=$middle
+    Wait-PeerCount 1
+    Post-Grid 0x202 0 $blank
+    Wait-Status 'Drop cancelled'
+    if([IO.File]::Exists($dst) -or [IO.File]::Exists((Join-Path $middle 'Alpha.bin'))){throw 'Drop crossed visits'}
+    Enter-PeerFolder 'Leaf'
+    $targetDir=$leaf
+    $dst=Join-Path $leaf 'Alpha.bin'
+    Wait-PeerCount 1
+    Measure-Peer 'GridNested' $leaf
+    Hover-Peer
+    Post-Grid 0x202 0 $blank
+    Wait-Status '1 copied'
+    Wait-PeerCount 2
+    Send-GridChord $grid 0x5a
+    Wait-Status 'Copy undone'
+    Wait-PeerCount 1
+    if([IO.File]::Exists($dst)){throw 'Nested undo left output'}
+    Await-View Rust $personal 5
+    Send-Key $grid 36
+    Wait-Selection $grid 0
+    Wait-Status '5 items'
+    # Leave the watched leaf. Move the original leaf into a different
+    # parent of the same name. A leaf-only identity check would accept it.
+    Send-Key $list 0x25 $true
+    $targetDir=$middle
+    Wait-PeerCount 1
+    Send-Key $list 0x25 $true
+    $targetDir=$anchor
+    Wait-PeerCount 2
+    $original=Join-Path $Base 'SavedBranch'
+    $savedLeaf=Join-Path $original 'Leaf'
+    [IO.Directory]::Move($middle,$original)
+    $null=[IO.Directory]::CreateDirectory($middle)
+    [IO.Directory]::Move($savedLeaf,$leaf)
+    Send-GridChord $grid 0x59
+    Wait-Status 'Folder changed'
+    if([IO.File]::Exists($dst)){throw 'Replaced parent accepted redo'}
+    [IO.Directory]::Move($leaf,$savedLeaf)
+    [IO.Directory]::Move($middle,(Join-Path $Base 'ReplacementBranch'))
+    [IO.Directory]::Move($original,$middle)
+    Send-GridChord $grid 0x59
+    Wait-Status 'Copy restored'
+    Wait-Selection $grid 1
+    if(!(Test-PeerBytes) -or [IO.File]::ReadAllText((Join-Path $leaf 'Marker.txt')) -cne 'nested'){throw 'Nested replay mismatch'}
+    Send-Key $grid 36
+    Wait-Selection $grid 0
+    Wait-Status '5 items'
+    Wait-PeerCount 2
+    Write-Host 'NESTED PASS stale release, live receiver, undo, replaced parent refusal, retry and anchor selection'
+}
 $app=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('--copy-lab "'+$Base+'" --fixture-grid') -PassThru
 try{
     $apps=@{Rust=$app}
@@ -101,38 +208,7 @@ try{
     Wait-Status 'Drop cancelled'
     if([IO.File]::Exists($dst)){throw 'Cancelled copy wrote a file'}
     if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]5)){throw 'Gate setup failed'}
-    $shell=New-Object -ComObject Shell.Application
-    $item=$shell.NameSpace($personal).ParseName('Alpha.bin')
-    $folder=$shell.NameSpace($targetDir)
-    if(!$item -or !$folder){throw 'Missing Shell fixture'}
-    foreach($trial in 0..10){
-        $order=if($trial%2){'Rust','ShellCOM'}else{'ShellCOM','Rust'}
-        foreach($side in $order){
-            $timer=[Diagnostics.Stopwatch]::new()
-            $status='failed'
-            try{
-                if($side -eq 'Rust'){Hover-Peer}
-                $timer.Start()
-                if($side -eq 'Rust'){Post-Grid 0x202 0 $blank}
-                else{$folder.CopyHere($item,0x414)}
-                while(!(Test-PeerBytes)){
-                    if($timer.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Peer byte timeout $side"}
-                    [Threading.Thread]::Sleep(1)
-                }
-                $timer.Stop()
-                if($side -eq 'Rust'){Wait-Status '1 copied'}
-                Wait-PeerCount 2
-                if([IO.Directory]::GetFileSystemEntries($targetDir).Length -ne 2){throw 'Unexpected output'}
-                [IO.File]::Move($dst,(Join-Path $Base "$side-$trial.bin"))
-                Wait-PeerCount 1
-                $status='ok'
-            }finally{
-                $timer.Stop()
-                $Rows.Add([pscustomobject]@{operation='GridPeer';variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
-            }
-        }
-    }
-    $null=[Runtime.InteropServices.Marshal]::ReleaseComObject($folder)
+    Measure-Peer 'GridPeer' $targetDir
     Hover-Peer
     Post-Grid 0x202 0 $blank
     Wait-Status '1 copied'
@@ -151,6 +227,7 @@ try{
     Send-Key $grid 36
     Wait-Selection $grid 0
     Wait-Status '4 items'
+    Test-NestedPeer
     if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr](-1))){throw 'Gate reset failed'}
     Hover-Peer
     Post-Grid 0x202 0 $blank
@@ -165,11 +242,6 @@ try{
     Wait-Status 'Copy failed'
     if([IO.Directory]::GetFileSystemEntries($targetDir).Length -or [IO.Directory]::GetFileSystemEntries($refused).Length -or
        [Convert]::ToBase64String([IO.File]::ReadAllBytes($src)) -cne $bytes['Alpha.bin']){throw 'Unsafe peer copy'}
-    foreach($side in 'Rust','ShellCOM'){
-        $a=@($Rows|Where-Object {$_.operation -eq 'GridPeer' -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
-        if($a.Count -ne 10){throw 'Incomplete peer pairs'}
-        Write-Host "PEER $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
-    }
     Write-Host 'PEER PASS public refusal, row rejection, Escape, byte parity, live receiver, undo, redo and replacement refusal'
 }finally{
     if(!$app.HasExited -and $peer){$null=[Nav]::PostMessage($peer,0x10,[intptr]::Zero,[intptr]::Zero)}

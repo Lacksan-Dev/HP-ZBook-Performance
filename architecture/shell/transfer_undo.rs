@@ -137,6 +137,37 @@ fn same_payload<T>(a: &Manifest<T>, b: &Manifest<T>) -> bool {
             .all(|(name, (_, data))| b.get(name).is_some_and(|(_, other)| data == other))
 }
 
+// Acquire parent first and retain every handle through the operation.
+// Bound both handle pressure and repeated canonicalization on the worker.
+fn pin_chain<T, I: PartialEq>(
+    root: &Path,
+    path: &Path,
+    expected: Option<&[I]>,
+    mut open: impl FnMut(&Path) -> Option<(T, I)>,
+) -> Option<(Vec<T>, Vec<I>)> {
+    let relative = path.strip_prefix(root).ok()?;
+    let count = relative.components().count();
+    if !(1..=16).contains(&count) || expected.is_some_and(|ids| ids.len() != count) {
+        return None;
+    }
+    let mut current = root.to_owned();
+    let mut pins = Vec::with_capacity(count);
+    let mut ids = Vec::with_capacity(count);
+    for (index, part) in relative.components().enumerate() {
+        let std::path::Component::Normal(name) = part else {
+            return None;
+        };
+        current.push(name);
+        let (handle, id) = open(&current)?;
+        if expected.is_some_and(|chain| chain[index] != id) {
+            return None;
+        }
+        pins.push(handle);
+        ids.push(id);
+    }
+    Some((pins, ids))
+}
+
 #[cfg(windows)]
 pub(super) use native::Receipt;
 
@@ -300,7 +331,7 @@ mod native {
     #[derive(Default)]
     pub(crate) struct Receipt {
         entries: Vec<Entry>,
-        dropped_into: Option<(PathBuf, FileId)>,
+        dropped_into: Option<(PathBuf, Vec<FileId>)>,
         budget: Budget,
         recovery: Option<PathBuf>,
         parked: bool,
@@ -315,27 +346,24 @@ mod native {
             })
         }
 
-        pub(in crate::transfer) fn drop_id(root: &Path, path: &Path) -> Option<FileId> {
-            Some(directory_pin(root, path)?.1)
+        pub(in crate::transfer) fn drop_ids(root: &Path, path: &Path) -> Option<Vec<FileId>> {
+            Some(super::pin_chain(root, path, None, |p| directory_pin(root, p))?.1)
         }
 
         pub(in crate::transfer) fn pin_drop(
             root: &Path,
             target: &Path,
             receipt: Option<&mut Self>,
-            expected: Option<FileId>,
-        ) -> Option<File> {
-            if target.parent() != Some(root) {
+            expected: Option<&[FileId]>,
+        ) -> Option<Vec<File>> {
+            if expected.is_none() && target.parent() != Some(root) {
                 return None;
             }
-            let (pin, id) = directory_pin(root, target)?;
-            if expected.is_some_and(|original| original != id) {
-                return None;
-            }
+            let (pins, ids) = super::pin_chain(root, target, expected, |p| directory_pin(root, p))?;
             if let Some(record) = receipt {
-                record.dropped_into = Some((target.to_owned(), id));
+                record.dropped_into = Some((target.to_owned(), ids));
             }
-            Some(pin)
+            Some(pins)
         }
 
         pub(in crate::transfer) fn capture(
@@ -413,20 +441,21 @@ mod native {
                 (Direction::Redo, false) => return Err("Nothing to redo"),
                 _ => {}
             }
-            // A grid drop belongs to the current desktop's journal. Replay
-            // only inside the original direct child, never a same-name replacement.
+            // The desktop owns replay. Restore focus to its top-level icon
+            // even when the companion was several folders deeper.
             let _pin;
             let mut drop_name = None;
             let folder = if let Some((target, expected)) = &self.dropped_into {
-                if folder != root || target.parent() != Some(root) {
+                if folder != root {
                     return Err("Folder changed");
                 }
-                let (pin, id) = directory_pin(root, target).ok_or("Folder changed")?;
-                if id != *expected {
-                    return Err("Folder changed");
-                }
-                _pin = pin;
-                drop_name = Some(target.file_name().ok_or("Folder changed")?.to_owned());
+                _pin =
+                    Self::pin_drop(root, target, None, Some(expected)).ok_or("Folder changed")?;
+                drop_name = target
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|p| p.iter().next())
+                    .map(|n| n.to_owned());
                 target.as_path()
             } else {
                 folder
@@ -555,6 +584,46 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chain_checks_each_parent_and_stops_before_a_replaced_subtree() {
+        let root = Path::new("fixture");
+        let path = root.join("anchor/middle/end");
+        let mut opened = vec![];
+        let result = pin_chain(root, &path, Some(&[1, 2, 3]), |p| {
+            opened.push(p.to_owned());
+            Some(((), if opened.len() == 2 { 9 } else { 1 }))
+        });
+        assert!(result.is_none());
+        assert_eq!(opened, [root.join("anchor"), root.join("anchor/middle")]);
+        let (pins, ids) = pin_chain(root, &path, None, |p| {
+            Some((p.to_owned(), p.components().count()))
+        })
+        .unwrap();
+        assert_eq!(ids, [2, 3, 4]);
+        assert_eq!(pins.last(), Some(&path));
+        assert!(pin_chain(root, &path, Some(&ids), |p| Some((
+            (),
+            p.components().count()
+        )))
+        .is_some());
+    }
+
+    #[test]
+    fn chain_rejects_root_siblings_traversal_wrong_depth_and_overflow() {
+        let root = Path::new("fixture");
+        let deepest = root.join("x/".repeat(16));
+        assert!(pin_chain(root, &deepest, None, |_| Some(((), 1))).is_some());
+        for p in [
+            root.to_owned(),
+            PathBuf::from("fixture2/end"),
+            root.join("one/../two"),
+            deepest.join("x"),
+        ] {
+            assert!(pin_chain(root, &p, None, |_| Some(((), 1))).is_none());
+        }
+        assert!(pin_chain(root, &root.join("child"), Some(&[1, 2]), |_| Some(((), 1))).is_none());
+    }
 
     fn read_tree(folder: &Path) -> Option<Manifest<()>> {
         manifest(

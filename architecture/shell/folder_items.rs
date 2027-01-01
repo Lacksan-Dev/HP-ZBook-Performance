@@ -23,6 +23,9 @@ pub const GRID_LIMIT: usize = 512;
 
 #[derive(Default, Debug, PartialEq)]
 pub struct Listing {
+    // Only explicit companion navigation can bind a new drop destination.
+    #[cfg(windows)]
+    pub drop_target: Option<std::sync::Arc<crate::transfer::native::DropTarget>>,
     pub paths: Vec<PathBuf>,
     pub folders: HashSet<PathBuf>,
     pub public_unavailable: bool,
