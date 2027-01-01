@@ -84,6 +84,55 @@ function Measure-KeyFeedback {
         Write-Host "FEEDBACK $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
     }
 }
+# Keep the same worker, source, watched destination and completion wake-ups.
+# Only the copy-triggered request for a fresh snapshot varies between sides.
+function Measure-RevealRefresh {
+    foreach($trial in 0..20){
+        $order=if($trial%2){'Immediate','Notify'}else{'Notify','Immediate'}
+        foreach($side in $order){
+            $flag=if($side -eq 'Notify'){1}else{2}
+            $clock=[Diagnostics.Stopwatch]::new()
+            $labelMs=$null
+            $status='failed'
+            try{
+                if(![Nav]::SetProp($peer,'Lacksan.Reveal.NotifyOnly',[intptr]$flag)){throw 'Reveal policy failed'}
+                Prepare-KeyPaste
+                $focus=[PeerGrid]::Focus($peer)
+                $clock.Start()
+                Send-GridChord $list 0x56
+                while(!(Test-PeerBytes)){
+                    if($clock.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Refresh byte timeout $side"}
+                    [Threading.Thread]::Sleep(1)
+                }
+                Wait-PeerLabel $peer '1 copied'
+                $labelMs=$clock.Elapsed.TotalMilliseconds
+                Wait-PeerReveal @('Alpha.bin')
+                $clock.Stop()
+                Wait-Status '1 copied'
+                Wait-PeerCount 2
+                if([PeerGrid]::Focus($peer) -ne $focus){throw 'Refresh moved focus'}
+                if([IO.Directory]::GetFileSystemEntries($inbox).Length -ne 2 -or !(Test-PeerBytes)){throw 'Refresh parity failed'}
+                [IO.File]::Move($dst,(Join-Path $Base "Refresh-$side-$trial.bin"))
+                Wait-PeerCount 1
+                $status='ok'
+            }finally{
+                $clock.Stop()
+                $Rows.Add([pscustomobject]@{operation='GridRefreshLabel';variant=$side;trial=$trial;ms=$labelMs;status=$status})
+                $Rows.Add([pscustomobject]@{operation='GridRefreshReveal';variant=$side;trial=$trial;ms=$clock.Elapsed.TotalMilliseconds;status=$status})
+            }
+        }
+    }
+    if(![Nav]::SetProp($peer,'Lacksan.Reveal.NotifyOnly',[intptr]2)){throw 'Reveal policy reset failed'}
+    foreach($side in 'Immediate','Notify'){
+        $a=@($Rows|Where-Object {$_.operation -eq 'GridRefreshReveal' -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 20){throw 'Incomplete reveal pairs'}
+        Write-Host "REFRESH GridRefreshReveal $side n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
+    }
+}
+function Wait-PeerScan {
+    $frames=@{Rust=$peer}
+    Wait-Probe 15
+}
 $app=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('--copy-lab "'+$Base+'" --fixture-grid') -PassThru
 $peer=$sourceFrame=[intptr]::Zero
 try{
@@ -142,6 +191,7 @@ try{
     Wait-PeerLabel $sourceFrame 'Paste in the other window'
     Measure-Peer 'GridKeys' $inbox $outgoing {Prepare-KeyPaste} {Send-GridChord $list 0x56}
     Measure-KeyFeedback
+    Measure-RevealRefresh
     Hover-Bridge
     Post-Bridge 0x202 0 $space
     Wait-Status '1 copied'
@@ -276,6 +326,43 @@ try{
     Wait-PeerCount 0
     Write-Host 'REVEAL PASS held input wins, numbered roots, scrolling, multi-selection, caret, anchor, focus and undo'
 
+    # The navigation snapshot is available while the watcher's initial
+    # snapshot is held. The copy must retire it before the worker resumes.
+    Send-Key $list 0x25 $true
+    $targetDir=$inbox
+    Wait-PeerCount 2
+    $race=Join-Path $inbox 'RefreshRace'
+    $null=[IO.Directory]::CreateDirectory($race)
+    Wait-PeerCount 3
+    Enter-PeerFolder 'RefreshRace'
+    $targetDir=$race
+    $external=Join-Path $race '000-other.txt'
+    try{
+        Wait-PeerCount 0
+        Wait-PeerScan
+        Send-GridChord $list 0x56
+        Wait-PeerLabel $peer '2 copied'
+        Wait-Status '2 copied'
+        [IO.File]::WriteAllText($external,'external')
+        if([Nav]::GetProp($peer,'Lacksan.Probe.State').ToInt32() -ne 15){throw 'Scan gate lost'}
+        Wait-PeerCount 0
+    }finally{
+        if(![Nav]::SetProp($peer,'Lacksan.Probe.Release',[intptr]15)){throw 'Scan gate release failed'}
+    }
+    Wait-PeerCount 3
+    if([Nav]::GetProp($peer,'Lacksan.Probe.OldScan').ToInt32() -ne 2){throw 'Pre-copy read was accepted'}
+    Wait-PeerReveal @('Alpha.bin','Beta.bin')
+    foreach($name in 'Alpha.bin','Beta.bin'){
+        if([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $race $name))) -cne $bytes[$name]){throw 'Refresh race changed bytes'}
+    }
+    Send-GridChord $grid 0x5a
+    Wait-Status 'Copy undone'
+    Wait-PeerCount 1
+    if([IO.File]::ReadAllText($external) -cne 'external'){throw 'Undo changed independent data'}
+    [IO.File]::Move($external,(Join-Path $Base 'external.txt'))
+    Wait-PeerCount 0
+    Write-Host 'REFRESH PASS pre-copy read rejected, concurrent insertion, selection and undo'
+
     # Closing the source must invalidate its staged selection.
     if(![Nav]::PostMessage($sourceFrame,0x10,[intptr]::Zero,[intptr]::Zero)){throw 'Close source failed'}
     $limit.Restart()
@@ -288,7 +375,7 @@ try{
     Wait-Status 'Copy selection expired'
     Wait-PeerLabel $peer 'Copy selection expired'
     Write-Host 'FEEDBACK PASS destination progress, isolated Escape, cancellation, retry, owned conflict, skip, history and expiration'
-    if([IO.Directory]::GetFileSystemEntries($child).Length){throw 'Closed source copied files'}
+    if([IO.Directory]::GetFileSystemEntries($targetDir).Length){throw 'Closed source copied files'}
     Write-Host 'KEYCOPY PASS empty and same-window refusal, snapshot, nested paste, undo, redo and closed source refusal'
 }finally{
     foreach($window in $peer,$sourceFrame){

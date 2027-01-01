@@ -1098,7 +1098,22 @@ fn run_frame(
             let companion_ready = companion_view && list == files;
             if let Some(r) = &mut receiver {
                 if companion_view && GetCapture() == 0 {
-                    r.reveal_outputs(list, &view, &paths, live);
+                    r.reveal_outputs(list, &view, &paths, live, |path| {
+                        // Only the disposable probe can select the original policy.
+                        #[cfg(load_probe)]
+                        {
+                            #[link(name = "user32")]
+                            extern "system" {
+                                fn GetPropW(h: H, key: *const u16) -> H;
+                            }
+                            if GetPropW(frame, wide("Lacksan.Reveal.NotifyOnly").as_ptr()) == 1 {
+                                return;
+                            }
+                        }
+                        if let Some(watch) = &folders {
+                            watch.refresh_current(path);
+                        }
+                    });
                 }
                 r.publish(frame, list, history.current(), companion_ready);
             }

@@ -105,6 +105,52 @@ struct Reveal {
     attempted: bool,
 }
 
+impl Reveal {
+    fn resolve(
+        &mut self,
+        paths: &[PathBuf],
+        live: bool,
+        refresh: impl FnOnce(&Path),
+    ) -> Option<Vec<usize>> {
+        if self.attempted && !live {
+            return None;
+        }
+        let rows = crate::transfer::output_rows(paths, &self.names);
+        // One request per batch, even if unrelated changes keep producing
+        // partial snapshots. A listing that arrived first needs no extra I/O.
+        if !self.attempted && rows.is_none() {
+            refresh(&self.visit.path);
+        }
+        self.attempted = true;
+        rows
+    }
+}
+
+#[test]
+fn reveal_requests_one_refresh_only_when_the_listing_lags() {
+    let new = || Reveal {
+        visit: DropTarget::test_visit(),
+        names: vec!["a".into(), "b".into()],
+        since: std::time::Instant::now(),
+        attempted: false,
+    };
+    let full = [PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")];
+    let mut pending = new();
+    let mut requests = 0;
+    assert_eq!(pending.resolve(&full[..1], false, |_| requests += 1), None);
+    assert_eq!(pending.resolve(&full[..1], true, |_| requests += 1), None);
+    assert_eq!(pending.resolve(&full, false, |_| requests += 1), None);
+    assert_eq!(
+        pending.resolve(&full, true, |_| requests += 1),
+        Some(vec![0, 1])
+    );
+    assert_eq!(
+        new().resolve(&full, false, |_| requests += 1),
+        Some(vec![0, 1])
+    );
+    assert_eq!(requests, 1);
+}
+
 pub struct Receiver {
     reveal: Option<Reveal>,
     pub slot: i32,
@@ -134,7 +180,14 @@ impl Receiver {
 
     // Worker completion and directory notification may arrive in either
     // order. Retry only on a fresh listing, never from a polling timer.
-    pub unsafe fn reveal_outputs(&mut self, list: H, view: &View, paths: &[PathBuf], live: bool) {
+    pub unsafe fn reveal_outputs(
+        &mut self,
+        list: H,
+        view: &View,
+        paths: &[PathBuf],
+        live: bool,
+        refresh: impl FnOnce(&Path),
+    ) {
         let Some(pending) = &mut self.reveal else {
             return;
         };
@@ -147,11 +200,7 @@ impl Receiver {
             self.reveal = None;
             return;
         }
-        if pending.attempted && !live {
-            return;
-        }
-        pending.attempted = true;
-        let Some(rows) = crate::transfer::output_rows(paths, &pending.names) else {
+        let Some(rows) = pending.resolve(paths, live, refresh) else {
             return;
         };
         self.reveal = None;

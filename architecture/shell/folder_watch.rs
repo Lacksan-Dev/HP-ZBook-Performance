@@ -40,9 +40,22 @@ struct State {
 impl State {
     fn follow(&mut self, folder: Option<&Path>) {
         // Even A -> B -> A and F5 invalidate a slow read of the original A.
-        self.generation = self.generation.wrapping_add(1);
         self.folder = folder.map(Path::to_owned);
+        self.invalidate();
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.latest = None;
+    }
+
+    fn refresh_current(&mut self, expected: &Path) -> bool {
+        if self.folder.as_deref() != Some(expected) {
+            return false;
+        }
+        // Drop queued pre-copy listings and reject reads still in flight.
+        self.invalidate();
+        true
     }
     fn publish(&mut self, generation: u64, rows: Listing) -> bool {
         if self.generation != generation || self.folder.is_none() {
@@ -78,6 +91,19 @@ impl Watch {
         }
         self.0.changed.signal();
     }
+    // A completed batch can preempt the normal notification delay.
+    // Keep the subscription path and perform all enumeration on the worker.
+    pub fn refresh_current(&self, expected: &Path) {
+        let accepted = self
+            .0
+            .state
+            .lock()
+            .is_ok_and(|mut state| state.refresh_current(expected));
+        if accepted {
+            self.0.changed.signal();
+        }
+    }
+
     pub fn take(&self) -> Option<Listing> {
         self.0.state.lock().ok()?.latest.take()
     }
@@ -115,7 +141,9 @@ fn run(frame: H, shared: Arc<Shared>) {
         }
         let entries = folder_items::read(&path, || Ok(()));
         #[cfg(load_probe)]
-        if !held && path.ends_with("RefreshRace") {
+        let paused = !held && path.ends_with("RefreshRace");
+        #[cfg(load_probe)]
+        if paused {
             held = true;
             // Pause an old snapshot before its generation is checked.
             super::hold_probe(frame, 15);
@@ -134,6 +162,20 @@ fn run(frame: H, shared: Arc<Shared>) {
             };
             state.publish(generation, entries)
         };
+        #[cfg(load_probe)]
+        if paused {
+            #[link(name = "user32")]
+            extern "system" {
+                fn SetPropW(h: H, key: *const u16, value: H) -> i32;
+            }
+            unsafe {
+                SetPropW(
+                    frame,
+                    super::wide("Lacksan.Probe.OldScan").as_ptr(),
+                    if accepted { 1 } else { 2 },
+                );
+            }
+        }
         if accepted {
             unsafe {
                 PostMessageW(frame, READY, 0, 0);
@@ -213,6 +255,28 @@ mod tests {
             vec![PathBuf::from("fresh")]
         );
     }
+    #[test]
+    fn copy_refresh_retires_queued_and_in_flight_reads_only_for_the_current_folder() {
+        let mut s = State::default();
+        let path = Path::new("inbox");
+        assert!(!s.refresh_current(path));
+        s.follow(Some(path));
+        let old = s.generation;
+        assert!(s.publish(old, Ok(Rows::default())));
+        assert!(!s.refresh_current(Path::new("other")));
+        assert_eq!(old, s.generation);
+        assert!(s.latest.is_some());
+        assert!(s.refresh_current(path));
+        assert_eq!(s.folder.as_deref(), Some(path));
+        assert!(s.latest.is_none());
+        assert!(!s.publish(old, Ok(Rows::default())));
+        assert!(s.publish(s.generation, Ok(vec!["copied".into()].into())));
+        assert_eq!(
+            s.latest.take().unwrap().unwrap().paths,
+            [PathBuf::from("copied")]
+        );
+    }
+
     #[test]
     fn switching_views_discards_pending_snapshot() {
         let mut s = State::default();
