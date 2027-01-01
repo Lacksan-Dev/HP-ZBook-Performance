@@ -142,6 +142,7 @@ try{
     Send-GridChord $grid 0x59
     Wait-Status 'Copy restored'
     if(!(Test-DropBytes)){throw 'Drop redo bytes'}
+    & "$PSScriptRoot/grid-scroll-test.ps1" -Rows $Rows
     $out=Join-Path $localRoot 'Shelf'
     $null=[IO.Directory]::CreateDirectory($out)
     Visit-Transfer $out 0

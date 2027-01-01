@@ -11,6 +11,24 @@ fn moved(origin: usize, point: usize, limits: [i32; 2]) -> bool {
     })
 }
 
+// Signed client coordinates can be outside the control while it owns capture.
+// Keep a neutral middle even in a short window.
+fn edge(point: usize, width: i32, height: i32, spacing: i32) -> Option<i32> {
+    let x = point as i16 as i32;
+    let y = (point >> 16) as i16 as i32;
+    if !(0..width).contains(&x) || !(0..height).contains(&y) {
+        return None;
+    }
+    let band = (spacing / 4).clamp(8, 36).min(height / 4);
+    Some(if y < band {
+        -1
+    } else if y >= height - band {
+        1
+    } else {
+        0
+    })
+}
+
 fn target(
     row: Option<usize>,
     folder: &Path,
@@ -28,15 +46,29 @@ pub use native::Drag;
 #[cfg(windows)]
 mod native {
     use super::*;
-    use crate::{virtual_list::View, GetCapture, SetFocus, Shelf, H};
+    use crate::{virtual_list::View, GetCapture, SendMessageW, SetFocus, SetTimer, Shelf, H};
     #[link(name = "user32")]
     extern "system" {
+        fn GetClientRect(h: H, rect: *mut i32) -> i32;
+        fn KillTimer(h: H, id: usize) -> i32;
         fn SetCapture(h: H) -> H;
         fn ReleaseCapture() -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
     }
 
+    const SCROLL: usize = 6;
+    const STEP_MS: u32 = 80;
+
+    unsafe fn icon_top(grid: H) -> Option<i32> {
+        let mut rect = [1i32, 0, 0, 0]; // LVIR_ICON
+        (SendMessageW(grid, 0x100e, 0, rect.as_mut_ptr() as H) != 0).then_some(rect[1])
+    }
+
     struct Press {
+        point: usize,
+        direction: i32,
+        ticks: u8,
+        spacing: i32,
         grid: H,
         row: usize,
         start: usize,
@@ -59,7 +91,44 @@ mod native {
             }
             self.highlight = next;
         }
-        unsafe fn clear(&mut self, view: &View) {
+        unsafe fn steer(&mut self, frame: H, direction: i32) {
+            // Remember an exhausted edge until the pointer leaves its band.
+            if self.direction == direction {
+                return;
+            }
+            if self.direction != 0 {
+                KillTimer(frame, SCROLL);
+            }
+            self.direction = direction;
+            self.ticks = 0;
+            if direction != 0 && SetTimer(frame, SCROLL, STEP_MS, 0) != 0 {
+                self.ticks = 3;
+            }
+        }
+
+        unsafe fn tick(&mut self, frame: H) {
+            if self.ticks == 0 {
+                return;
+            }
+            if self.ticks > 1 {
+                self.ticks -= 1;
+                return;
+            }
+            // LVM_SCROLL in large-icon mode takes pixels. The native view
+            // clamps at either end. Stop polling once its origin stops moving.
+            if let Some(before) = icon_top(self.grid) {
+                let delta = self.direction * (self.spacing / 2);
+                SendMessageW(self.grid, 0x1014, 0, delta as H);
+                if icon_top(self.grid).is_some_and(|after| after != before) {
+                    return;
+                }
+            }
+            KillTimer(frame, SCROLL);
+            self.ticks = 0;
+        }
+
+        unsafe fn clear(&mut self, frame: H, view: &View) {
+            self.steer(frame, 0);
             self.mark(view, None);
             if GetCapture() == self.grid {
                 ReleaseCapture();
@@ -130,21 +199,35 @@ mod native {
                             | crate::keyboard::native::CLICK
                     )
                 {
-                    press.clear(view);
+                    press.clear(frame, view);
                     shelf.drag_status("Drop cancelled");
                     return escape;
                 }
-                if h == list && (event == 0x202 || (event == 0x200 && w & 1 != 0)) {
-                    press.dragging |= moved(press.start, l, press.limits);
+                let tick = h == frame && event == 0x113 && w == SCROLL;
+                if tick || (h == list && (event == 0x202 || (event == 0x200 && w & 1 != 0))) {
+                    if !tick {
+                        press.point = l;
+                        press.dragging |= moved(press.start, l, press.limits);
+                    }
+                    let mut client = [0i32; 4];
+                    GetClientRect(list, client.as_mut_ptr());
+                    let zone = edge(press.point, client[2], client[3], press.spacing);
+                    if press.dragging && event != 0x202 {
+                        press.steer(frame, zone.unwrap_or(0));
+                        if tick {
+                            press.tick(frame);
+                        }
+                    }
+                    // Re-hit-test after each step, including a stationary cursor.
                     let next = target(
-                        view.icon_at(list, l),
+                        zone.and_then(|_| view.icon_at(list, press.point)),
                         folder,
                         paths,
                         folders,
                         &press.selection,
                     );
                     if event == 0x202 {
-                        press.clear(view);
+                        press.clear(frame, view);
                         if !press.dragging {
                             view.select_icon(list, press.row);
                         } else if let Some(i) = next {
@@ -189,6 +272,10 @@ mod native {
                 grid: list,
                 row,
                 start: l,
+                point: l,
+                direction: 0,
+                ticks: 0,
+                spacing: ((SendMessageW(list, 0x1033, 0, 0) >> 16) as u16 as i32).max(16),
                 limits: [GetSystemMetrics(68), GetSystemMetrics(69)],
                 selection,
                 dragging: false,
@@ -202,6 +289,25 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_outside_the_grid_never_scrolls_or_drops() {
+        for p in [0xffff, 0xffff0000, 80, 100 << 16] {
+            assert_eq!(edge(p, 80, 100, 80), None);
+        }
+        assert_eq!(edge(0, 0, 0, 80), None);
+    }
+    #[test]
+    fn edge_bands_scale_with_icon_pitch_and_leave_a_neutral_zone() {
+        let band = |y: usize, h, spacing| edge(y << 16, 80, h, spacing);
+        assert_eq!(band(19, 100, 80), Some(-1));
+        assert_eq!(band(20, 100, 80), Some(0));
+        assert_eq!(band(79, 100, 80), Some(0));
+        assert_eq!(band(80, 100, 80), Some(1));
+        assert_eq!(band(79, 100, 120), Some(1));
+        assert_eq!(band(2, 8, 120), Some(0));
+        assert_eq!(band(6, 8, 120), Some(1));
+        assert_eq!(band(0, 1, 80), Some(0));
+    }
     #[test]
     fn signed_client_points_respect_both_drag_thresholds() {
         let point = |x: i16, y: i16| x as u16 as usize | ((y as u16 as usize) << 16);

@@ -40,7 +40,9 @@ The hosted `GridCopy` trials in `navigation.csv` compare a prepared eight-file s
 
 ### Copy by dragging desktop icons
 
-In the same disposable grid, drag a file, folder or selected group with the left button onto an unselected Personal folder. A highlight and the status label identify valid targets. Releasing copies the items. Escape cancels the gesture. Public destinations, empty space and selected folders reject drops. Modified clicks retain native selection behavior. Dragging leaves the private Ctrl+C shelf intact. This version handles visible icons in one preview window only.
+In the same disposable grid, drag a file, folder or selected group with the left button onto an unselected Personal folder. A highlight and the status label identify valid targets. Releasing copies the items. Escape cancels the gesture. Public destinations, empty space and selected folders reject drops. Modified clicks retain native selection behavior. Dragging leaves the private Ctrl+C shelf intact. Hold the pointer just inside the top or bottom edge to scroll within one preview window. The edge band scales with icon spacing. After three 80 ms ticks the grid moves half a row per tick, checking the folder under the pointer again after each step. Move inward to pause. Releasing outside the grid cancels the drag.
+
+Hosted `GridScroll` rows in `navigation.csv` measure a posted edge move through the first change in the native scrollbar on a 128-icon fixture. These Rust-only timings include deliberate dwell and polling. One warm-up and ten trials exercise reversal. The probe also checks pause, Escape and copying to the last folder with byte parity.
 
 The copy worker validates and pins the destination, uses the existing conflict dialog and records eligible copies in the desktop undo history. Stay on the grid for Ctrl+Z and Ctrl+Y. Replay checks the destination path and file ID and refuses a replacement folder. The same trusted-fixture assumptions, history limits and path-based source semantics apply as for keyboard copying.
 
