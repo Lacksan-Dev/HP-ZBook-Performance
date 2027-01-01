@@ -44,11 +44,19 @@ In the same disposable grid, drag a file, folder or selected group with the left
 
 ### Copy into a companion file manager
 
-In the same fixture grid select one direct Personal folder and press **Ctrl+Enter**. Move the two windows so both lists are visible. Drag from the desktop to blank space below the companion’s rows. Check for “Copy to open folder” and the highlighted desktop folder before releasing. Use Escape to cancel and the source grid for undo or redo. Close the companion before opening another. Ordinary Enter still navigates in place.
+In the same fixture grid select one direct Personal folder and press **Ctrl+Enter**. Move the two windows so both lists are visible. Drag from the desktop to blank space below the companion’s rows. Check for “Copy to open folder” and the highlighted desktop folder before releasing. Use Escape to cancel and the source grid for undo or redo. Repeat Ctrl+Enter on a different Personal folder to open a second companion. Ordinary Enter still navigates in place.
 
-The second window uses the existing file manager without a write shelf. Navigate into a subfolder in the companion to copy there. The desktop highlights the original icon and the companion address shows the destination. Only blank space in the ordinary list accepts drops, up to 16 folders below Personal. Other apps, rows, Public folders, virtual lists and folders outside the original icon’s subtree are excluded.
+Each companion uses the existing file manager without a write shelf. Navigate into a subfolder in the companion to copy there. The desktop highlights the original icon and the companion address shows the destination. Only blank space in the ordinary list accepts drops, up to 16 folders below Personal. Other apps, rows, Public folders, virtual lists and folders outside the original icon’s subtree are excluded.
 
 The navigation worker records the Windows file IDs along the path. A drop requires the same visit at hover and release. The copy and replay workers reopen and hold every folder in order, rejecting changed ancestors even when the leaf ID matches. Redo restores the desktop selection to the original icon. The depth limit bounds open handles per operation. This remains a trusted disposable fixture with path-based sources. Closing the desktop ends the preview.
+
+### Copy directly between two folder windows
+
+In the disposable fixture, drag a row or selection from one companion to empty space below the other list. Keep the desktop on its grid. Wait for “Copy between folders” on the desktop before releasing. The desktop owns conflicts, Ctrl+Z and Ctrl+Y. Escape cancels. Closing either window or navigating away and back before release invalidates the hover. A release that arrives before hover confirmation cancels safely.
+
+The worker checks that the two Personal folder icons have distinct IDs and pins both directory chains through the copy. Only the destination enters the undo record. Child names still resolve at copy time. The two-window limit bounds UI threads and keeps the drop target unambiguous.
+
+Hosted `GridBridge` rows in `navigation.csv` compare one 4 KiB file between the same two watched folders. One warm-up and ten alternating pairs time posted release or Shell.Application CopyHere through exact byte parity. The test checks live list counts, cancellation, revisiting the destination, undo, redo and source preservation outside timing. This comparison excludes physical input and Explorer rendering.
 
 ### Copy back to the desktop
 

@@ -1,4 +1,4 @@
-# Two real preview windows in one disposable process. Only fixture controls receive
+# Real preview windows in one disposable process. Only fixture controls receive
 # posted drag messages. Resolve points from native window geometry.
 param($Base,$Rows)
 $ErrorActionPreference='Stop'
@@ -72,10 +72,10 @@ function Wait-PeerCount([int]$n){
         [Threading.Thread]::Sleep(5)
     }
 }
-function Measure-Peer($workload,$targetDir){
+function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-Peer},$release={Post-Grid 0x202 0 $blank}){
     $dst=Join-Path $targetDir 'Alpha.bin'
     $shell=New-Object -ComObject Shell.Application
-    $item=$shell.NameSpace($personal).ParseName('Alpha.bin')
+    $item=$shell.NameSpace($sourceRoot).ParseName('Alpha.bin')
     $folder=$shell.NameSpace($targetDir)
     if(!$item -or !$folder){throw 'Missing Shell fixture'}
     foreach($trial in 0..10){
@@ -84,9 +84,9 @@ function Measure-Peer($workload,$targetDir){
             $timer=[Diagnostics.Stopwatch]::new()
             $status='failed'
             try{
-                if($side -eq 'Rust'){Hover-Peer}
+                if($side -eq 'Rust'){& $hover}
                 $timer.Start()
-                if($side -eq 'Rust'){Post-Grid 0x202 0 $blank}
+                if($side -eq 'Rust'){& $release}
                 else{$folder.CopyHere($item,0x414)}
                 while(!(Test-PeerBytes)){
                     if($timer.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Peer byte timeout $side"}
@@ -242,6 +242,7 @@ try{
     Wait-Status '4 items'
     Test-NestedPeer
     & "$PSScriptRoot/grid-return-test.ps1" -Rows $Rows
+    & "$PSScriptRoot/grid-bridge-test.ps1" -Rows $Rows
     if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr](-1))){throw 'Gate reset failed'}
     Hover-Peer
     Post-Grid 0x202 0 $blank

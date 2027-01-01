@@ -36,6 +36,21 @@ fn return_sources(base: &Path, source: &Path, rows: &[PathBuf]) -> bool {
             .all(|p| p.parent() == Some(source) && p.file_name().is_some())
 }
 
+// Each chain starts at the direct Personal child. Compare file IDs so
+// alternate spellings of the same anchor cannot bypass this check.
+fn independent_folders<T: Eq>(from: &[T], to: &[T]) -> bool {
+    matches!((from.first(), to.first()), (Some(a), Some(b)) if a != b)
+}
+
+#[test]
+fn peer_copy_requires_two_distinct_bound_anchors() {
+    assert!(independent_folders(&[1, 2], &[3, 4]));
+    assert!(!independent_folders(&[1, 2], &[1, 3]));
+    assert!(!independent_folders(&[1], &[1, 2]));
+    assert!(!independent_folders(&[], &[2]));
+    assert!(!independent_folders(&[1], &[]));
+}
+
 #[test]
 fn return_selection_is_bounded_and_confined_to_one_personal_folder() {
     let base = Path::new("Personal");
@@ -491,7 +506,7 @@ pub mod native {
     enum CopyRoute {
         Paste,
         Drop(Option<Vec<FileId>>),
-        Return(Arc<DropTarget>),
+        FromPeer(Arc<DropTarget>, Option<Arc<DropTarget>>),
     }
 
     pub struct Shelf {
@@ -718,17 +733,21 @@ pub mod native {
             self.files = saved;
         }
 
-        pub fn return_to_grid(
+        pub fn copy_from_peer(
             &mut self,
             frame: H,
             desktop: &Path,
             source: Arc<DropTarget>,
             rows: Vec<PathBuf>,
+            target: Option<Arc<DropTarget>>,
         ) {
             if self.scope().is_none()
                 || self.public.is_none()
                 || desktop != self.scope.base
                 || !return_sources(desktop, &source.path, &rows)
+                || target
+                    .as_ref()
+                    .is_some_and(|dest| !independent_folders(&source.ids, &dest.ids))
             {
                 self.drag_status("Drop cancelled");
                 return;
@@ -738,7 +757,8 @@ pub mod native {
                 (0..rows.len()).collect()
             });
             if matches!(self.stage, Some(Stage::Ready(_))) {
-                self.start_copy(frame, desktop, CopyRoute::Return(source));
+                let dest = target.as_ref().map_or(desktop, |d| d.path.as_path());
+                self.start_copy(frame, dest, CopyRoute::FromPeer(source, target.clone()));
             }
             self.files = saved;
         }
@@ -777,9 +797,8 @@ pub mod native {
                 // One ordered record for the whole selection. Only this worker
                 // touches it. Leave the lock free during I/O and conflict prompts.
                 let mut receipt = undo::Receipt::new(files.len());
-                // Keep the companion path pinned across prompts and writes.
-                // A return creates ordinary desktop entries, so only forward
-                // drops store a nested destination in the undo receipt.
+                // Pin both companion chains through prompts and writes.
+                // Undo tracks only the destination, never the source.
                 let _pin = match route {
                     CopyRoute::Paste => None,
                     CopyRoute::Drop(expected) => Some(
@@ -791,16 +810,27 @@ pub mod native {
                         )
                         .ok_or(io::ErrorKind::InvalidInput)?,
                     ),
-                    CopyRoute::Return(source) => {
+                    CopyRoute::FromPeer(source, target) => {
                         let parent = files[0].parent().ok_or(io::ErrorKind::InvalidInput)?;
                         #[cfg(load_probe)]
                         if parent.file_name().is_some_and(|n| n == "HeldReturn") {
                             crate::hold_probe(frame, 13);
                         }
-                        Some(
+                        let mut pins =
                             undo::Receipt::pin_drop(&root, parent, None, Some(&source.ids))
+                                .ok_or(io::ErrorKind::InvalidInput)?;
+                        if let Some(target) = target {
+                            pins.extend(
+                                undo::Receipt::pin_drop(
+                                    &root,
+                                    &dest,
+                                    receipt.as_mut(),
+                                    Some(&target.ids),
+                                )
                                 .ok_or(io::ErrorKind::InvalidInput)?,
-                        )
+                            );
+                        }
+                        Some(pins)
                     }
                 };
                 *shared.receipt.lock().unwrap() = receipt;

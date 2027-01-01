@@ -156,7 +156,7 @@ mod native {
             folder: &Path,
             paths: &[PathBuf],
             folders: &HashSet<PathBuf>,
-            peer: Option<&crate::drop_window::Peer>,
+            peers: &[crate::drop_window::Peer],
             shelf: &mut Shelf,
         ) -> bool {
             #[cfg(load_probe)]
@@ -223,7 +223,7 @@ mod native {
                     }
                     // Re-hit-test after each step, including a stationary cursor.
                     let remote = if zone.is_none() && press.dragging {
-                        peer.and_then(|p| {
+                        peers.iter().find_map(|p| {
                             let destination = p.hit(list, press.point)?;
                             let row = paths.iter().position(|path| *path == p.path)?;
                             Some((row, destination))

@@ -1,11 +1,12 @@
-// One file-manager companion per writable fixture grid. Only the grid writes.
-// The two UI threads exchange a target snapshot, never paths from messages.
+// Two companions per writable fixture grid. Only the grid writes.
+// The UI threads exchange a target snapshot, never paths from messages.
 use crate::{
     transfer::native::{DropTarget, Scope},
     virtual_list::View,
     History, SendMessageW, H,
 };
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{Builder, JoinHandle},
@@ -35,6 +36,7 @@ struct Surface {
 type Link = Arc<Mutex<Option<Surface>>>;
 
 pub struct Receiver {
+    pub slot: i32,
     pub anchor: Arc<DropTarget>,
     outbound: Outbound,
     pub scope: Scope,
@@ -79,6 +81,8 @@ impl Drop for Receiver {
 }
 
 pub struct Peer {
+    slot: i32,
+    hover: Cell<Option<Hover>>,
     pub path: PathBuf,
     link: Link,
     worker: JoinHandle<()>,
@@ -90,7 +94,19 @@ impl Peer {
         !self.worker.is_finished()
     }
 
-    pub fn open(frame: H, home: &Path, path: &Path, scope: Scope) -> Option<Self> {
+    pub fn open(
+        peers: &mut Vec<Self>,
+        frame: H,
+        home: &Path,
+        path: &Path,
+        scope: Scope,
+    ) -> &'static str {
+        if peers.iter().any(|p| p.path == path) {
+            return "Folder already open";
+        }
+        let Some(slot) = (0..2).find(|i| peers.iter().all(|p| p.slot != *i)) else {
+            return "Close a companion first";
+        };
         let link = Link::default();
         let shared = link.clone();
         let inbox = Inbox::default();
@@ -101,53 +117,62 @@ impl Peer {
         };
         let home = home.to_owned();
         let folder = path.to_owned();
-        let worker = Builder::new()
-            .name("fixture-folder".into())
-            .spawn(move || {
-                // File I/O stays off the drag thread. The writer will check
-                // this identity against the pinned directory before the first write.
-                let Some(anchor) = scope.drop_target(&folder, None) else {
-                    return;
-                };
-                let receiver = Receiver {
-                    current: Some(anchor.clone()),
-                    anchor,
-                    scope,
-                    link: shared,
-                    outbound,
-                };
-                crate::run_frame(
-                    &home,
-                    History::new(folder),
-                    None,
-                    None,
-                    None,
-                    &crate::settings::Settings::load(None),
-                    None,
-                    Some(receiver),
-                );
-            })
-            .ok()?;
-        Some(Self {
+        let Ok(worker) = Builder::new().name("fixture-folder".into()).spawn(move || {
+            // File I/O stays off the drag thread. The writer will check
+            // this identity against the pinned directory before the first write.
+            let Some(anchor) = scope.drop_target(&folder, None) else {
+                return;
+            };
+            let receiver = Receiver {
+                slot,
+                current: Some(anchor.clone()),
+                anchor,
+                scope,
+                link: shared,
+                outbound,
+            };
+            crate::run_frame(
+                &home,
+                History::new(folder),
+                None,
+                None,
+                None,
+                &crate::settings::Settings::load(None),
+                None,
+                Some(receiver),
+            );
+        }) else {
+            return "Open failed";
+        };
+        peers.push(Self {
             path: path.to_owned(),
+            slot,
+            hover: Cell::default(),
             link,
             worker,
             inbox,
-        })
+        });
+        "Opening companion"
     }
 
     pub unsafe fn hit(&self, grid: H, packed: usize) -> Option<Arc<DropTarget>> {
-        let snapshot = self.link.lock().ok()?.clone()?;
         let mut pt = Point {
             x: packed as i16 as i32,
             y: (packed >> 16) as i16 as i32,
         };
+        if ClientToScreen(grid, &mut pt) == 0 {
+            return None;
+        }
+        self.hit_screen(pt)
+    }
+
+    unsafe fn hit_screen(&self, mut pt: Point) -> Option<Arc<DropTarget>> {
+        let snapshot = self.link.lock().ok()?.clone()?;
         let mut rect = [0i32; 4];
         // No locks held across calls into the window manager.
         let mut pid = 0;
         if crate::GetWindowThreadProcessId(snapshot.list, &mut pid) == 0
             || pid != std::process::id()
-            || ClientToScreen(grid, &mut pt) == 0
             || WindowFromPoint(pt) != snapshot.list
             || ScreenToClient(snapshot.list, &mut pt) == 0
             || GetClientRect(snapshot.list, rect.as_mut_ptr()) == 0
@@ -169,13 +194,21 @@ impl Peer {
 // Coalesce mouse moves, but never replace a queued button release.
 pub const RETURN: u32 = 0x8000 + 51;
 enum Request {
-    Hover(Point),
+    Hover(Point, Arc<()>),
     Cancel,
-    Drop(Point, Arc<DropTarget>, Vec<PathBuf>),
+    Drop(Point, Arc<()>, Arc<DropTarget>, Vec<PathBuf>),
 }
 type Inbox = Arc<Mutex<Option<Request>>>;
 
+// A coalesced move or cancellation must never reuse another drag's hover.
+// Only the desktop thread owns this state. None inside Hover means desktop.
+struct Hover {
+    gesture: Arc<()>,
+    target: Option<Arc<DropTarget>>,
+}
+
 struct Press {
+    gesture: Arc<()>,
     list: H,
     start: usize,
     row: usize,
@@ -282,7 +315,7 @@ impl Receiver {
                         view.mark_all(list, false);
                         view.restore(list, &[press.row], paths.len());
                     } else if mapped {
-                        out.send(Request::Drop(pt, press.source, press.rows));
+                        out.send(Request::Drop(pt, press.gesture, press.source, press.rows));
                     } else {
                         out.send(Request::Cancel);
                     }
@@ -290,7 +323,7 @@ impl Receiver {
                 }
                 press.dragging |= crate::grid_drag::moved(press.start, l, press.limits);
                 if press.dragging && mapped {
-                    out.send(Request::Hover(pt));
+                    out.send(Request::Hover(pt, press.gesture.clone()));
                 }
                 out.press = Some(press);
                 return true;
@@ -324,6 +357,7 @@ impl Receiver {
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default();
         out.press = Some(Press {
+            gesture: Arc::new(()),
             list,
             start: l,
             row,
@@ -355,32 +389,60 @@ unsafe fn background(grid: H, mut pt: Point) -> bool {
 impl Peer {
     pub unsafe fn receive(
         &self,
+        peers: &[Peer],
         frame: H,
         grid: H,
         folder: &Path,
         shelf: &mut crate::Shelf,
         ready: bool,
     ) {
-        let request = self.inbox.lock().ok().and_then(|mut slot| slot.take());
+        let Some(request) = self.inbox.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        let previous = self.hover.take();
         if !ready {
             return;
         }
+        let other = |pt| {
+            peers
+                .iter()
+                .filter(|p| p.slot != self.slot)
+                .find_map(|p| p.hit_screen(pt))
+        };
         match request {
-            Some(Request::Hover(pt)) => shelf.drag_status(if background(grid, pt) {
-                "Copy to desktop"
-            } else {
-                "Choose empty desktop space"
-            }),
-            Some(Request::Drop(pt, source, rows))
-                if background(grid, pt)
-                    && self.link.lock().ok().is_some_and(|s| {
-                        s.as_ref().is_some_and(|v| Arc::ptr_eq(&v.target, &source))
-                    }) =>
-            {
-                shelf.return_to_grid(frame, folder, source, rows);
+            Request::Hover(pt, gesture) => {
+                let target = other(pt);
+                let status = if target.is_some() {
+                    "Copy between folders"
+                } else if background(grid, pt) {
+                    "Copy to desktop"
+                } else {
+                    shelf.drag_status("Choose empty desktop or folder space");
+                    return;
+                };
+                self.hover.set(Some(Hover { gesture, target }));
+                shelf.drag_status(status);
+                return;
             }
-            Some(_) => shelf.drag_status("Drop cancelled"),
-            None => {}
+            Request::Drop(pt, gesture, source, rows) => {
+                let confirmed = previous
+                    .filter(|h| Arc::ptr_eq(&h.gesture, &gesture))
+                    .filter(|h| match &h.target {
+                        Some(dest) => other(pt).is_some_and(|now| Arc::ptr_eq(dest, &now)),
+                        None => background(grid, pt),
+                    });
+                if let Some(hover) = confirmed {
+                    let current = self.link.lock().ok().is_some_and(|s| {
+                        s.as_ref().is_some_and(|v| Arc::ptr_eq(&v.target, &source))
+                    });
+                    if current {
+                        shelf.copy_from_peer(frame, folder, source, rows, hover.target);
+                        return;
+                    }
+                }
+            }
+            Request::Cancel => {}
         }
+        shelf.drag_status("Drop cancelled");
     }
 }

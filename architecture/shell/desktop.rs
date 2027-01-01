@@ -338,7 +338,7 @@ fn run_frame(
 ) {
     unsafe {
         let scoped = area.is_some();
-        let mut peer: Option<drop_window::Peer> = None;
+        let mut peers = Vec::<drop_window::Peer>::new();
         let mut pending = None;
         let mut renaming = rename::native::Editor::default();
         let mut restored_selection: Option<Vec<PathBuf>> = None;
@@ -363,8 +363,12 @@ fn run_frame(
             "STATIC",
             "Lacksan Shell",
             0x12cf0000,
-            area.map_or(if receiver.is_some() { 260 } else { 60 }, |a| a.x + 10),
-            area.map_or(60, |a| a.y + 10),
+            area.map_or(receiver.as_ref().map_or(60, |r| 260 + r.slot * 32), |a| {
+                a.x + 10
+            }),
+            area.map_or(receiver.as_ref().map_or(60, |r| 60 + r.slot * 32), |a| {
+                a.y + 10
+            }),
             area.map_or(860, |a| a.w.min(860)),
             area.map_or(580, |a| a.h.min(580)),
             0,
@@ -1219,11 +1223,12 @@ fn run_frame(
                     && s.scope().is_some()
                     && folder_items::desktop(history.current()).is_some();
                 if h == frame && event == drop_window::RETURN {
-                    if let Some(p) = &peer {
-                        if ready && GetCapture() == 0 {
-                            renaming.notice = None;
-                        }
+                    if ready && GetCapture() == 0 {
+                        renaming.notice = None;
+                    }
+                    for p in &peers {
                         p.receive(
+                            &peers,
                             frame,
                             list,
                             history.current(),
@@ -1245,7 +1250,7 @@ fn run_frame(
                     history.current(),
                     &paths,
                     &directory_hints,
-                    peer.as_ref(),
+                    &peers,
                     s,
                 ) {
                     continue;
@@ -1265,15 +1270,16 @@ fn run_frame(
                                 && p.parent() == Some(history.current())
                                 && directory_hints.contains(*p)
                         });
-                        if peer.as_ref().is_some_and(drop_window::Peer::running) {
-                            s.drag_status("Close the open companion");
-                        } else if let (Some(folder), Some(scope)) = (selected, s.scope()) {
-                            peer = drop_window::Peer::open(frame, home, folder, scope.clone());
-                            s.drag_status(if peer.is_some() {
-                                "Opening companion"
-                            } else {
-                                "Open failed"
-                            });
+                        peers.retain(drop_window::Peer::running);
+                        if let (Some(folder), Some(scope)) = (selected, s.scope()) {
+                            let status = drop_window::Peer::open(
+                                &mut peers,
+                                frame,
+                                home,
+                                folder,
+                                scope.clone(),
+                            );
+                            s.drag_status(status);
                         } else {
                             s.drag_status("Choose a personal folder");
                         }
