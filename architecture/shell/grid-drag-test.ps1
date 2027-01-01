@@ -152,3 +152,5 @@ try{
     if([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $out 'Alpha.bin'))) -cne $bytes['Alpha.bin']){throw 'Drag replaced private shelf'}
     Write-Host 'DRAG PASS highlight, public refusal, Escape, mixed copy, skip, undo, replacement refusal, redo and shelf'
 }finally{Close-Host $app}
+
+& "$PSScriptRoot/grid-peer-test.ps1" -Base (Join-Path $Lab 'Peer') -Rows $Rows

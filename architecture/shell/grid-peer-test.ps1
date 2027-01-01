@@ -1,0 +1,177 @@
+# Two real preview windows in one disposable process. Only the grid receives
+# posted drag messages. Resolve points from native window geometry.
+param($Base,$Rows)
+$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PeerGrid {
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int x,y; }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls,string title);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr z,int x,int y,int w,int height,uint flags);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h,[Out] int[] r);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point p);
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h,ref Point p);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    public static IntPtr Find(string path,int process) {
+        IntPtr h=FindWindow(null,"Lacksan | "+path);
+        uint pid;
+        return h!=IntPtr.Zero && GetWindowThreadProcessId(h,out pid)!=0 && pid==process ? h : IntPtr.Zero;
+    }
+    public static void Arrange(IntPtr source,IntPtr target) {
+        if(!SetWindowPos(target,IntPtr.Zero,260,10,720,480,16) ||
+           !SetWindowPos(source,IntPtr.Zero,0,10,700,480,16))throw new Exception("Fixture layout failed");
+    }
+    public static int Map(IntPtr grid,IntPtr list,bool row) {
+        int[] rect=new int[4];
+        if(!GetClientRect(list,rect))throw new Exception("Missing receiver");
+        Point p=new Point{x=rect[2]-40,y=row?4:rect[3]/2};
+        if(!ClientToScreen(list,ref p) || WindowFromPoint(p)!=list || !ScreenToClient(grid,ref p))
+            throw new Exception("Receiver obscured");
+        return (p.x&65535) | (p.y<<16);
+    }
+}
+'@
+$personal=Join-Path $Base 'Personal'
+$publicDir=Join-Path $Base 'Public'
+$targetDir=Join-Path $personal 'HeldCopy'
+$refused=Join-Path $publicDir 'Shared'
+foreach($p in $targetDir,$refused){$null=[IO.Directory]::CreateDirectory($p)}
+$src=Join-Path $personal 'Alpha.bin'
+$dst=Join-Path $targetDir 'Alpha.bin'
+[IO.File]::Copy((Join-Path $reference 'Alpha.bin'),$src)
+[IO.File]::WriteAllText((Join-Path $targetDir 'Marker.txt'),'marker')
+function Hover-Peer {
+    Post-Grid 0x201 1 $origin
+    Post-Grid 0x200 1 $blank
+    Wait-Status 'Copy to open folder'
+    if([Nav]::List($grid,0x102c,[intptr]1,[intptr]8).ToInt32() -ne 8){throw 'Companion highlight missing'}
+}
+function Test-PeerBytes {
+    try{return [Convert]::ToBase64String([IO.File]::ReadAllBytes($dst)) -ceq $bytes['Alpha.bin']}
+    catch [IO.IOException]{return $false}
+}
+function Wait-PeerCount([int]$n){
+    $limit=[Diagnostics.Stopwatch]::StartNew()
+    while(![Nav]::Ready($peer,$list,("Lacksan | "+$targetDir),$n)){
+        if($limit.ElapsedMilliseconds -gt 6000){throw "Companion list count expected $n"}
+        [Threading.Thread]::Sleep(5)
+    }
+}
+$app=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('--copy-lab "'+$Base+'" --fixture-grid') -PassThru
+try{
+    $apps=@{Rust=$app}
+    $limit=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        [Threading.Thread]::Sleep(10)
+        $app.Refresh()
+        if($app.HasExited -or $limit.ElapsedMilliseconds -gt 8000){throw 'Peer source unavailable'}
+    }while($app.MainWindowHandle -eq [intptr]::Zero)
+    $frames=@{Rust=$app.MainWindowHandle}
+    $lists=@{Rust=[Nav]::GetDlgItem($frames.Rust,15)}
+    $grid=Await-Control $frames.Rust 14
+    Await-View Rust $personal 3
+    Send-Key $grid 35
+    Wait-Selection $grid 2
+    Send-GridChord $grid 13
+    Wait-Status 'Choose a personal folder'
+    Send-Key $grid 37
+    Wait-Selection $grid 1
+    Send-GridChord $grid 13
+    $limit.Restart()
+    do{
+        [Threading.Thread]::Sleep(10)
+        $peer=[PeerGrid]::Find($targetDir,$app.Id)
+        if($limit.ElapsedMilliseconds -gt 8000){throw 'Missing companion frame'}
+    }while($peer -eq [intptr]::Zero)
+    $list=Await-Control $peer 15
+    [PeerGrid]::Arrange($frames.Rust,$peer)
+    Wait-PeerCount 1
+    $origin=Icon-Point 0 'Alpha.bin'
+    $blank=[PeerGrid]::Map($grid,$list,$false)
+    $row=[PeerGrid]::Map($grid,$list,$true)
+    Post-Grid 0x201 1 $origin
+    Post-Grid 0x200 1 $row
+    Wait-Status 'Choose a personal folder'
+    Post-Grid 0x202 0 $row
+    Wait-Status 'Drop cancelled'
+    Hover-Peer
+    Send-Key $grid 27
+    Wait-Status 'Drop cancelled'
+    if([IO.File]::Exists($dst)){throw 'Cancelled copy wrote a file'}
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]5)){throw 'Gate setup failed'}
+    $shell=New-Object -ComObject Shell.Application
+    $item=$shell.NameSpace($personal).ParseName('Alpha.bin')
+    $folder=$shell.NameSpace($targetDir)
+    if(!$item -or !$folder){throw 'Missing Shell fixture'}
+    foreach($trial in 0..10){
+        $order=if($trial%2){'Rust','ShellCOM'}else{'ShellCOM','Rust'}
+        foreach($side in $order){
+            $timer=[Diagnostics.Stopwatch]::new()
+            $status='failed'
+            try{
+                if($side -eq 'Rust'){Hover-Peer}
+                $timer.Start()
+                if($side -eq 'Rust'){Post-Grid 0x202 0 $blank}
+                else{$folder.CopyHere($item,0x414)}
+                while(!(Test-PeerBytes)){
+                    if($timer.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Peer byte timeout $side"}
+                    [Threading.Thread]::Sleep(1)
+                }
+                $timer.Stop()
+                if($side -eq 'Rust'){Wait-Status '1 copied'}
+                Wait-PeerCount 2
+                if([IO.Directory]::GetFileSystemEntries($targetDir).Length -ne 2){throw 'Unexpected output'}
+                [IO.File]::Move($dst,(Join-Path $Base "$side-$trial.bin"))
+                Wait-PeerCount 1
+                $status='ok'
+            }finally{
+                $timer.Stop()
+                $Rows.Add([pscustomobject]@{operation='GridPeer';variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+            }
+        }
+    }
+    $null=[Runtime.InteropServices.Marshal]::ReleaseComObject($folder)
+    Hover-Peer
+    Post-Grid 0x202 0 $blank
+    Wait-Status '1 copied'
+    Wait-PeerCount 2
+    Send-GridChord $grid 0x5a
+    Wait-Status 'Copy undone'
+    Wait-PeerCount 1
+    if([IO.File]::Exists($dst)){throw 'Peer undo left output'}
+    Send-GridChord $grid 0x59
+    Wait-Status 'Copy restored'
+    Wait-PeerCount 2
+    if(!(Test-PeerBytes)){throw 'Peer redo bytes'}
+    [IO.File]::Move($dst,(Join-Path $Base 'redo.bin'))
+    Wait-PeerCount 1
+    Await-View Rust $personal 4
+    Send-Key $grid 36
+    Wait-Selection $grid 0
+    Wait-Status '4 items'
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr](-1))){throw 'Gate reset failed'}
+    Hover-Peer
+    Post-Grid 0x202 0 $blank
+    $limit.Restart()
+    while([Nav]::GetProp($frames.Rust,'Lacksan.Probe.State').ToInt32() -ne 5){
+        if($limit.ElapsedMilliseconds -gt 4000){throw 'Missing pre-pin gate'}
+        [Threading.Thread]::Sleep(1)
+    }
+    [IO.Directory]::Move($targetDir,(Join-Path $Base 'Original'))
+    $null=[IO.Directory]::CreateDirectory($targetDir)
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]5)){throw 'Gate release failed'}
+    Wait-Status 'Copy failed'
+    if([IO.Directory]::GetFileSystemEntries($targetDir).Length -or [IO.Directory]::GetFileSystemEntries($refused).Length -or
+       [Convert]::ToBase64String([IO.File]::ReadAllBytes($src)) -cne $bytes['Alpha.bin']){throw 'Unsafe peer copy'}
+    foreach($side in 'Rust','ShellCOM'){
+        $a=@($Rows|Where-Object {$_.operation -eq 'GridPeer' -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 10){throw 'Incomplete peer pairs'}
+        Write-Host "PEER $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    }
+    Write-Host 'PEER PASS public refusal, row rejection, Escape, byte parity, live receiver, undo, redo and replacement refusal'
+}finally{
+    if(!$app.HasExited -and $peer){$null=[Nav]::PostMessage($peer,0x10,[intptr]::Zero,[intptr]::Zero)}
+    Close-Host $app
+}

@@ -3,6 +3,7 @@ mod address;
 mod appearance;
 mod directory_events;
 mod display;
+mod drop_window;
 mod folder_items;
 mod folder_load;
 mod folder_watch;
@@ -313,7 +314,16 @@ fn main() {
     } else {
         None
     };
-    run_frame(&home, History::new(start), None, None, None, &prefs, shelf);
+    run_frame(
+        &home,
+        History::new(start),
+        None,
+        None,
+        None,
+        &prefs,
+        shelf,
+        None,
+    );
 }
 
 fn run_frame(
@@ -324,9 +334,11 @@ fn run_frame(
     session: Option<topology::Session>,
     prefs: &settings::Settings,
     mut shelf: Option<Shelf>,
+    receiver: Option<drop_window::Receiver>,
 ) {
     unsafe {
         let scoped = area.is_some();
+        let mut peer: Option<drop_window::Peer> = None;
         let mut pending = None;
         let mut renaming = rename::native::Editor::default();
         let mut restored_selection: Option<Vec<PathBuf>> = None;
@@ -351,7 +363,7 @@ fn run_frame(
             "STATIC",
             "Lacksan Shell",
             0x12cf0000,
-            area.map_or(60, |a| a.x + 10),
+            area.map_or(if receiver.is_some() { 260 } else { 60 }, |a| a.x + 10),
             area.map_or(60, |a| a.y + 10),
             area.map_or(860, |a| a.w.min(860)),
             area.map_or(580, |a| a.h.min(580)),
@@ -1046,18 +1058,41 @@ fn run_frame(
             };
             let status = renaming.notice.map(Status::Rename).unwrap_or(status);
             region.update(frame, status_label, status);
+            if let Some(r) = &receiver {
+                r.publish(
+                    list,
+                    history.current(),
+                    mode == 1
+                        && list == files
+                        && !loading
+                        && !awaiting_first
+                        && !unavailable
+                        && !destination_failed
+                        && pending.is_none()
+                        && address_request.is_none()
+                        && GetFocus() != address,
+                );
+            }
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
                 break;
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            if let Some(r) = &receiver {
+                if matches!(
+                    event,
+                    0x100 | 0x104 | 0x201 | 0x203 | keyboard::native::CLICK | 0x10
+                ) {
+                    r.clear();
+                }
+            }
             // Exercise the normal selection and copy handlers without global
             // key injection. Only the disposable probe accepts this message.
             #[cfg(load_probe)]
             let probe_key = event == 0x8085
                 && h == list
                 && shelf.is_some()
-                && matches!(msg[2], 0x41 | 0x43 | 0x56);
+                && matches!(msg[2], 0x41 | 0x43 | 0x56 | 13);
             #[cfg(load_probe)]
             let event = if probe_key { 0x100 } else { event };
             if h == frame && event == 0x113 && region.timer(frame, status_label, msg[2]) {
@@ -1166,8 +1201,39 @@ fn run_frame(
                     history.current(),
                     &paths,
                     &directory_hints,
+                    peer.as_ref(),
                     s,
                 ) {
+                    continue;
+                }
+                let chord = h == list
+                    && event == 0x100
+                    && msg[2] == 13
+                    && GetKeyState(0x11) < 0
+                    && GetKeyState(0x12) >= 0
+                    && GetKeyState(0x10) >= 0;
+                #[cfg(load_probe)]
+                let chord = chord || (probe_key && msg[2] == 13);
+                if chord && folder_items::desktop(history.current()).is_some() {
+                    if ready && GetCapture() == 0 && msg[3] & (1 << 30) == 0 {
+                        let selected = paths.get(view.selected(list, true)).filter(|p| {
+                            view.count(list) == 1
+                                && p.parent() == Some(history.current())
+                                && directory_hints.contains(*p)
+                        });
+                        if peer.as_ref().is_some_and(drop_window::Peer::running) {
+                            s.drag_status("Close the open companion");
+                        } else if let (Some(folder), Some(scope)) = (selected, s.scope()) {
+                            peer = drop_window::Peer::open(home, folder, scope.clone());
+                            s.drag_status(if peer.is_some() {
+                                "Opening companion"
+                            } else {
+                                "Open failed"
+                            });
+                        } else {
+                            s.drag_status("Choose a personal folder");
+                        }
+                    }
                     continue;
                 }
             }

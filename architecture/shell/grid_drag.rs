@@ -1,4 +1,4 @@
-// Copy within a single opt-in fixture grid. Never exchange shell data objects.
+// Copy from an opt-in fixture grid. Never exchange shell data objects.
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -76,6 +76,7 @@ mod native {
         selection: Vec<usize>,
         dragging: bool,
         highlight: Option<usize>,
+        peer_id: Option<crate::rename::FileId>,
     }
 
     impl Press {
@@ -154,6 +155,7 @@ mod native {
             folder: &Path,
             paths: &[PathBuf],
             folders: &HashSet<PathBuf>,
+            peer: Option<&crate::drop_window::Peer>,
             shelf: &mut Shelf,
         ) -> bool {
             #[cfg(load_probe)]
@@ -219,27 +221,50 @@ mod native {
                         }
                     }
                     // Re-hit-test after each step, including a stationary cursor.
+                    let remote = if zone.is_none() && press.dragging {
+                        peer.and_then(|p| {
+                            let id = p.hit(list, press.point)?;
+                            let row = paths.iter().position(|path| *path == p.path)?;
+                            Some((row, id))
+                        })
+                    } else {
+                        None
+                    };
                     let next = target(
-                        zone.and_then(|_| view.icon_at(list, press.point)),
+                        remote
+                            .map(|(row, _)| row)
+                            .or_else(|| zone.and_then(|_| view.icon_at(list, press.point))),
                         folder,
                         paths,
                         folders,
                         &press.selection,
                     );
                     if event == 0x202 {
+                        let confirmed = remote.map(|(_, id)| id) == press.peer_id
+                            && (remote.is_none() || press.highlight == next);
                         press.clear(frame, view);
                         if !press.dragging {
                             view.select_icon(list, press.row);
-                        } else if let Some(i) = next {
-                            shelf.drop_icons(frame, folder, paths, press.selection, &paths[i]);
+                        } else if let Some(i) = next.filter(|_| confirmed) {
+                            shelf.drop_icons(
+                                frame,
+                                folder,
+                                paths,
+                                press.selection,
+                                &paths[i],
+                                press.peer_id,
+                            );
                         } else {
                             shelf.drag_status("Drop cancelled");
                         }
                         return true;
                     }
                     if press.dragging {
+                        press.peer_id = remote.map(|(_, id)| id);
                         press.mark(view, next);
-                        shelf.drag_status(if next.is_some() {
+                        shelf.drag_status(if next.is_some() && remote.is_some() {
+                            "Copy to open folder"
+                        } else if next.is_some() {
                             "Release to copy"
                         } else {
                             "Choose a personal folder"
@@ -280,6 +305,7 @@ mod native {
                 selection,
                 dragging: false,
                 highlight: None,
+                peer_id: None,
             });
             true
         }

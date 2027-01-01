@@ -391,6 +391,12 @@ pub mod native {
         pub(super) root: PathBuf,
     }
     impl Scope {
+        pub(crate) fn drop_id(&self, path: &Path) -> Option<FileId> {
+            if path.parent() != Some(self.base.as_path()) {
+                return None;
+            }
+            undo::Receipt::drop_id(&self.root, &self.root.join(path.file_name()?))
+        }
         pub fn source(&self, path: &Path) -> Option<(PathBuf, bool)> {
             let relative = path.strip_prefix(&self.base).ok()?;
             if relative.as_os_str().is_empty()
@@ -610,6 +616,7 @@ pub mod native {
             paths: &[PathBuf],
             indices: Vec<usize>,
             dest: &Path,
+            expected: Option<FileId>,
         ) {
             if self.scope().is_none()
                 || self.public.is_none()
@@ -625,16 +632,16 @@ pub mod native {
             let saved = std::mem::take(&mut self.files);
             self.stage(folder, paths, indices.len(), || indices);
             if matches!(self.stage, Some(Stage::Ready(_))) {
-                self.start_copy(frame, dest, true);
+                self.start_copy(frame, dest, true, expected);
             }
             self.files = saved;
         }
 
         pub fn paste(&mut self, frame: H, dest: &Path) {
-            self.start_copy(frame, dest, false);
+            self.start_copy(frame, dest, false, None);
         }
 
-        fn start_copy(&mut self, frame: H, dest: &Path, dropping: bool) {
+        fn start_copy(&mut self, frame: H, dest: &Path, dropping: bool, expected: Option<FileId>) {
             if self.job.is_some() || self.recovery.is_some() {
                 return;
             }
@@ -667,7 +674,7 @@ pub mod native {
                 // Keep the drop directory pinned across conflict prompts and all writes.
                 let _pin = if dropping {
                     Some(
-                        undo::Receipt::pin_drop(&root, &dest, receipt.as_mut())
+                        undo::Receipt::pin_drop(&root, &dest, receipt.as_mut(), expected)
                             .ok_or(io::ErrorKind::InvalidInput)?,
                     )
                 } else {

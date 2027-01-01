@@ -124,6 +124,7 @@ pub fn run(home: &Path, start: &Path, mut areas: Vec<placement::Screen>, prefs: 
                         Some(session),
                         prefs,
                         None,
+                        None,
                     )
                 })
                 .ok()?;

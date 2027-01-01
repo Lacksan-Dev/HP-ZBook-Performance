@@ -315,15 +315,23 @@ mod native {
             })
         }
 
+        pub(in crate::transfer) fn drop_id(root: &Path, path: &Path) -> Option<FileId> {
+            Some(directory_pin(root, path)?.1)
+        }
+
         pub(in crate::transfer) fn pin_drop(
             root: &Path,
             target: &Path,
             receipt: Option<&mut Self>,
+            expected: Option<FileId>,
         ) -> Option<File> {
             if target.parent() != Some(root) {
                 return None;
             }
             let (pin, id) = directory_pin(root, target)?;
+            if expected.is_some_and(|original| original != id) {
+                return None;
+            }
             if let Some(record) = receipt {
                 record.dropped_into = Some((target.to_owned(), id));
             }
