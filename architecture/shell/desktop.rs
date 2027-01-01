@@ -339,6 +339,7 @@ fn run_frame(
     unsafe {
         let scoped = area.is_some();
         let mut peers = Vec::<drop_window::Peer>::new();
+        let companion_keys = drop_window::Keys::default();
         let mut pending = None;
         let mut renaming = rename::native::Editor::default();
         let mut restored_selection: Option<Vec<PathBuf>> = None;
@@ -1074,7 +1075,10 @@ fn run_frame(
                 )
                 .with_selection(view.count(list)),
             };
-            let transfer = shelf.as_mut().and_then(|s| s.poll(frame));
+            let transfer = shelf
+                .as_mut()
+                .and_then(|s| s.poll(frame))
+                .or_else(|| receiver.as_ref().and_then(|r| r.notice));
             let status = match (status, transfer) {
                 (Status::Items(_) | Status::Selected(_), Some(stage)) => Status::Transfer(stage),
                 _ => status,
@@ -1099,7 +1103,23 @@ fn run_frame(
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
+            // Exercise the normal selection and copy handlers without global
+            // key injection. Only the disposable probe accepts this message.
+            #[cfg(load_probe)]
+            let probe_key = event == 0x8085
+                && h == list
+                && (shelf.is_some()
+                    || (receiver.is_some() && matches!(msg[2], 0x41 | 0x43 | 0x56)))
+                && matches!(msg[2], 0x41 | 0x43 | 0x56 | 13);
+            #[cfg(load_probe)]
+            let event = if probe_key { 0x100 } else { event };
             if let Some(r) = &mut receiver {
+                if matches!(
+                    event,
+                    0x100 | 0x104 | 0x201 | 0x203 | keyboard::native::CLICK
+                ) {
+                    r.notice = None;
+                }
                 if r.drag_out(
                     companion_ready,
                     list,
@@ -1112,6 +1132,26 @@ fn run_frame(
                 ) {
                     continue;
                 }
+                // Native edits and their IME own all text shortcuts. A paste
+                // keeps the list published until the desktop checks its visit.
+                if h == list && mode == 1 && event == 0x100 && matches!(msg[2], 0x43 | 0x56) {
+                    let ctrl =
+                        GetKeyState(0x11) < 0 && GetKeyState(0x12) >= 0 && GetKeyState(0x10) >= 0;
+                    #[cfg(load_probe)]
+                    let ctrl = ctrl || probe_key;
+                    if ctrl {
+                        if msg[3] & (1 << 30) == 0 {
+                            r.notice = Some(r.command(
+                                msg[2] == 0x43,
+                                companion_ready,
+                                list,
+                                &view,
+                                &paths,
+                            ));
+                        }
+                        continue;
+                    }
+                }
                 if matches!(
                     event,
                     0x100 | 0x104 | 0x201 | 0x203 | keyboard::native::CLICK | 0x10
@@ -1119,15 +1159,6 @@ fn run_frame(
                     r.clear();
                 }
             }
-            // Exercise the normal selection and copy handlers without global
-            // key injection. Only the disposable probe accepts this message.
-            #[cfg(load_probe)]
-            let probe_key = event == 0x8085
-                && h == list
-                && shelf.is_some()
-                && matches!(msg[2], 0x41 | 0x43 | 0x56 | 13);
-            #[cfg(load_probe)]
-            let event = if probe_key { 0x100 } else { event };
             if h == frame && event == 0x113 && region.timer(frame, status_label, msg[2]) {
                 continue;
             }
@@ -1278,6 +1309,7 @@ fn run_frame(
                                 home,
                                 folder,
                                 scope.clone(),
+                                companion_keys.clone(),
                             );
                             s.drag_status(status);
                         } else {

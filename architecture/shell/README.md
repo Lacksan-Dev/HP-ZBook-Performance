@@ -58,6 +58,16 @@ The worker checks that the two Personal folder icons have distinct IDs and pins 
 
 Hosted `GridBridge` rows in `navigation.csv` compare one 4 KiB file between the same two watched folders. One warm-up and ten alternating pairs time posted release or Shell.Application CopyHere through exact byte parity. The test checks live list counts, cancellation, revisiting the destination, undo, redo and source preservation outside timing. This comparison excludes physical input and Explorer rendering.
 
+### Keyboard copy between companions
+
+In the disposable grid, open two different Personal folders with Ctrl+Enter. In the first ordinary file list, select rows and press Ctrl+C. Check the count in the status label. Switch to the other folder window and press Ctrl+V. The desktop grid must remain open and available. It shows progress and handles conflicts, Ctrl+Z and Ctrl+Y. Both folders stay bound to their visits through paste dispatch. Navigating the source or closing it invalidates the selection. Changing the highlighted rows preserves the staged paths. File contents are read at copy time.
+
+The pair shares a private selection separate from the desktop copy shelf and Windows clipboard. An unsuccessful copy command clears the previous selection. Text fields keep their native shortcuts. Public locations, virtual lists and pasting into the same companion are excluded. Close the fixture process to discard the selection.
+
+Hosted `GridKeys` trials reuse the `GridBridge` fixture, alternating one posted Ctrl+V or Shell.Application CopyHere through readable 4 KiB byte parity. Staging, focus changes, status and live view checks are outside the timer. The probe sends a private chord message only to the fixture control. Nested two-file paste, changed selection, undo, redo and closed-source refusal run separately.
+
+For the existing eight-file `GridCopy` workload, `navigation.csv` also records Rust-only probe durations in milliseconds per trial. `GridCopySpawn` measures thread creation through worker entry. `GridCopyWorker` covers worker entry through receipt collection. It includes `GridCopyCopyFile` (cumulative tracked Windows copy calls) and `GridCopyReceipt` (cumulative undo capture and verification). The independent byte-parity observer can finish before the final receipt. Compare phases within each trial and keep them separate from the paired end-to-end copy timings.
+
 ### Copy back to the desktop
 
 In that same companion, drag a row or selected group from the ordinary file list to blank space on the paired desktop. Wait for “Copy to desktop” before releasing. Dropping on an icon cancels. Escape cancels before release. The desktop handles conflicts, shows progress and keeps the same Ctrl+Z and Ctrl+Y history for both directions. Its Ctrl+C selection stays separate. Files go to Personal. This path uses neither the system clipboard nor external drag objects.

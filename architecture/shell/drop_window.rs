@@ -1,7 +1,10 @@
 // Two companions per writable fixture grid. Only the grid writes.
 // The UI threads exchange a target snapshot, never paths from messages.
 use crate::{
-    transfer::native::{DropTarget, Scope},
+    transfer::{
+        native::{DropTarget, Scope},
+        Stage,
+    },
     virtual_list::View,
     History, SendMessageW, H,
 };
@@ -35,8 +38,20 @@ struct Surface {
 }
 type Link = Arc<Mutex<Option<Surface>>>;
 
+// This private selection is shared only by a single grid's companions.
+// The source visit stays bound across selection changes, never across navigation.
+struct Selection {
+    source: Arc<DropTarget>,
+    rows: Vec<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+pub struct Keys(Arc<Mutex<Option<Arc<Selection>>>>);
+
 pub struct Receiver {
     pub slot: i32,
+    keys: Keys,
+    pub notice: Option<Stage>,
     pub anchor: Arc<DropTarget>,
     outbound: Outbound,
     pub scope: Scope,
@@ -45,6 +60,53 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    pub unsafe fn command(
+        &self,
+        copy: bool,
+        ready: bool,
+        list: H,
+        view: &View,
+        paths: &[PathBuf],
+    ) -> Stage {
+        let target = self
+            .current
+            .as_ref()
+            .filter(|_| ready && crate::GetCapture() == 0);
+        if copy {
+            let selection = target
+                .ok_or(Stage::Drag("Choose a personal folder"))
+                .and_then(|source| {
+                    let rows = crate::transfer::peer_rows(paths, view.count(list), || {
+                        view.indices(list, paths.len())
+                    })?;
+                    Ok(Arc::new(Selection {
+                        source: source.clone(),
+                        rows,
+                    }))
+                });
+            let Ok(mut slot) = self.keys.0.lock() else {
+                return Stage::Failed;
+            };
+            // A rejected Ctrl+C clears old data rather than reusing it on paste.
+            *slot = selection.as_ref().ok().cloned();
+            return selection.map_or_else(|e| e, |s| Stage::Ready(s.rows.len()));
+        }
+        let Some(dest) = target else {
+            return Stage::Drag("Choose a personal folder");
+        };
+        let Some(selection) = self.keys.0.lock().ok().and_then(|s| s.clone()) else {
+            return Stage::Drag("Copy from another folder first");
+        };
+        if Arc::ptr_eq(&selection.source, dest) {
+            return Stage::Drag("Paste in the other window");
+        }
+        if self.outbound.send(Request::Paste(selection, dest.clone())) {
+            Stage::Drag("Check desktop for copy status")
+        } else {
+            Stage::Failed
+        }
+    }
+
     // Called on the receiving UI thread only. Refuse rows, scrollbars,
     // transient loads and views outside the original icon's subtree.
     pub unsafe fn publish(&self, list: H, folder: &Path, ready: bool) {
@@ -100,6 +162,7 @@ impl Peer {
         home: &Path,
         path: &Path,
         scope: Scope,
+        keys: Keys,
     ) -> &'static str {
         if peers.iter().any(|p| p.path == path) {
             return "Folder already open";
@@ -124,6 +187,8 @@ impl Peer {
                 return;
             };
             let receiver = Receiver {
+                keys,
+                notice: None,
                 slot,
                 current: Some(anchor.clone()),
                 anchor,
@@ -191,9 +256,10 @@ impl Peer {
 }
 
 // No pointers or paths in window messages. At most one pending request.
-// Coalesce mouse moves, but never replace a queued button release.
+// Coalesce mouse moves, but preserve a queued release or paste.
 pub const RETURN: u32 = 0x8000 + 51;
 enum Request {
+    Paste(Arc<Selection>, Arc<DropTarget>),
     Hover(Point, Arc<()>),
     Cancel,
     Drop(Point, Arc<()>, Arc<DropTarget>, Vec<PathBuf>),
@@ -225,18 +291,20 @@ struct Outbound {
 }
 
 impl Outbound {
-    unsafe fn send(&self, request: Request) {
+    unsafe fn send(&self, request: Request) -> bool {
         let Ok(mut slot) = self.inbox.lock() else {
-            return;
+            return false;
         };
-        if matches!(*slot, Some(Request::Drop(..))) {
-            return;
+        if matches!(*slot, Some(Request::Drop(..) | Request::Paste(..))) {
+            return false;
         }
         let wake = slot.is_none();
         *slot = Some(request);
         if wake && crate::PostMessageW(self.frame, RETURN, 0, 0) == 0 {
             *slot = None;
+            return false;
         }
+        true
     }
 }
 
@@ -387,6 +455,13 @@ unsafe fn background(grid: H, mut pt: Point) -> bool {
 }
 
 impl Peer {
+    fn showing(&self, expected: &Arc<DropTarget>) -> bool {
+        self.link
+            .lock()
+            .ok()
+            .is_some_and(|s| s.as_ref().is_some_and(|v| Arc::ptr_eq(&v.target, expected)))
+    }
+
     pub unsafe fn receive(
         &self,
         peers: &[Peer],
@@ -410,6 +485,24 @@ impl Peer {
                 .find_map(|p| p.hit_screen(pt))
         };
         match request {
+            Request::Paste(selection, dest) => {
+                if self.showing(&dest)
+                    && peers
+                        .iter()
+                        .any(|p| p.slot != self.slot && p.showing(&selection.source))
+                {
+                    shelf.copy_from_peer(
+                        frame,
+                        folder,
+                        selection.source.clone(),
+                        selection.rows.clone(),
+                        Some(dest),
+                    );
+                } else {
+                    shelf.drag_status("Copy selection expired");
+                }
+                return;
+            }
             Request::Hover(pt, gesture) => {
                 let target = other(pt);
                 let status = if target.is_some() {
@@ -432,10 +525,7 @@ impl Peer {
                         None => background(grid, pt),
                     });
                 if let Some(hover) = confirmed {
-                    let current = self.link.lock().ok().is_some_and(|s| {
-                        s.as_ref().is_some_and(|v| Arc::ptr_eq(&v.target, &source))
-                    });
-                    if current {
+                    if self.showing(&source) {
                         shelf.copy_from_peer(frame, folder, source, rows, hover.target);
                         return;
                     }

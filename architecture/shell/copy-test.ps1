@@ -164,6 +164,13 @@ function Measure-Copy($kind,$prepared,$count){
             }else{Visit-Transfer $dest 0}
             $folder=$shell.NameSpace($dest)
             $status='failed'
+            $measurePhases=$side -eq 'Rust' -and $kind -eq 'GridCopy'
+            $phases='Spawn','CopyFile','Receipt','Worker'
+            if($measurePhases){
+                foreach($phase in $phases){
+                    if(![Nav]::SetProp($frames.Rust,"Lacksan.Copy.$phase",[intptr](-1))){throw 'Copy probe reset failed'}
+                }
+            }
             $timer=[Diagnostics.Stopwatch]::StartNew()
             try{
                 if($side -eq 'Rust'){
@@ -183,6 +190,13 @@ function Measure-Copy($kind,$prepared,$count){
                 }
                 $timer.Stop()
                 if($side -eq 'Rust'){Wait-Status "$count copied"}
+                if($measurePhases){
+                    foreach($phase in $phases){
+                        $us=[Nav]::GetProp($frames.Rust,"Lacksan.Copy.$phase").ToInt64()-1
+                        if($us -lt 0){throw "Missing copy phase $phase"}
+                        $Rows.Add([pscustomobject]@{operation="GridCopy$phase";variant=$side;trial=$trial;ms=($us/1000.0);status='ok'})
+                    }
+                }
                 if($keepBoth){Await-View Rust $dest 16}
                 else{Await-View Rust $dest $count}
                 $status='ok'

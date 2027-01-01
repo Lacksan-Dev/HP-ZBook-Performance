@@ -33,6 +33,15 @@ function Hover-Bridge {
     Post-Bridge 0x200 1 $space
     Wait-Status 'Copy between folders'
 }
+function Wait-KeyLabel($window,$label){
+    $frames=@{Rust=$window}
+    Wait-Status $label
+}
+function Prepare-KeyPaste {
+    # Clear the previous completion label before timing the next request.
+    Send-Key $grid 36
+    Wait-Status '2 items'
+}
 $app=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('--copy-lab "'+$Base+'" --fixture-grid') -PassThru
 $peer=$sourceFrame=[intptr]::Zero
 try{
@@ -81,6 +90,15 @@ try{
     if([IO.File]::Exists($dst) -or [IO.Directory]::GetFileSystemEntries($child).Length){throw 'Bridge crossed visits'}
 
     Measure-Peer 'GridBridge' $inbox $outgoing {Hover-Bridge} {Post-Bridge 0x202 0 $space}
+
+    Send-GridChord $list 0x56
+    Wait-KeyLabel $peer 'Copy from another folder first'
+    [Nav]::SelectFile($sender,[intptr]::Zero)
+    Send-GridChord $sender 0x43
+    Wait-KeyLabel $sourceFrame '1 ready to paste'
+    Send-GridChord $sender 0x56
+    Wait-KeyLabel $sourceFrame 'Paste in the other window'
+    Measure-Peer 'GridKeys' $inbox $outgoing {Prepare-KeyPaste} {Send-GridChord $list 0x56}
     Hover-Bridge
     Post-Bridge 0x202 0 $space
     Wait-Status '1 copied'
@@ -98,6 +116,52 @@ try{
     if(!(Test-PeerBytes) -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($sourceFile)) -cne $bytes['Alpha.bin']){
         throw 'Bridge replay changed bytes'
     }
+
+    # Copy two rows into a nested destination. Narrow the selection *after*
+    # Ctrl+C so the test catches implementations that resample at paste time.
+    Enter-PeerFolder 'Child'
+    $targetDir=$child
+    $dest=$child # Test-DropBytes uses the drag fixture's destination variable.
+    Wait-PeerCount 0
+    [IO.File]::Copy((Join-Path $reference 'Beta.bin'),(Join-Path $outgoing 'Beta.bin'))
+    $limit.Restart()
+    while(![Nav]::Ready($sourceFrame,$sender,("Lacksan | "+$outgoing),2)){
+        if($limit.ElapsedMilliseconds -gt 6000){throw 'Keyboard source refresh timeout'}
+        [Threading.Thread]::Sleep(5)
+    }
+    Send-GridChord $sender 0x41
+    Wait-KeyLabel $sourceFrame '2 selected'
+    Send-GridChord $sender 0x43
+    Wait-KeyLabel $sourceFrame '2 ready to paste'
+    [Nav]::SelectFile($sender,[intptr]::Zero)
+    Send-GridChord $list 0x56
+    Wait-Status '2 copied'
+    Wait-PeerCount 2
+    if(!(Test-DropBytes)){throw 'Keyboard snapshot byte mismatch'}
+    Send-GridChord $grid 0x5a
+    Wait-Status 'Copy undone'
+    Wait-PeerCount 0
+    if([IO.Directory]::GetFileSystemEntries($child).Length){throw 'Keyboard undo left output'}
+    Send-GridChord $grid 0x59
+    Wait-Status 'Copy restored'
+    Wait-PeerCount 2
+    if(!(Test-DropBytes)){throw 'Keyboard redo byte mismatch'}
+    Send-GridChord $grid 0x5a
+    Wait-Status 'Copy undone'
+    Wait-PeerCount 0
+
+    # Closing the source must invalidate its staged selection.
+    if(![Nav]::PostMessage($sourceFrame,0x10,[intptr]::Zero,[intptr]::Zero)){throw 'Close source failed'}
+    $limit.Restart()
+    while([Nav]::IsWindowVisible($sourceFrame)){
+        if($limit.ElapsedMilliseconds -gt 5000){throw 'Source remained open'}
+        [Threading.Thread]::Sleep(5)
+    }
+    $sourceFrame=[intptr]::Zero
+    Send-GridChord $list 0x56
+    Wait-Status 'Copy selection expired'
+    if([IO.Directory]::GetFileSystemEntries($child).Length){throw 'Closed source copied files'}
+    Write-Host 'KEYCOPY PASS empty and same-window refusal, snapshot, nested paste, undo, redo and closed source refusal'
 }finally{
     foreach($window in $peer,$sourceFrame){
         if(!$app.HasExited -and $window -ne [intptr]::Zero){$null=[Nav]::PostMessage($window,0x10,[intptr]::Zero,[intptr]::Zero)}

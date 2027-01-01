@@ -20,6 +20,48 @@ mod undo;
 
 const LIMIT: usize = 4096;
 
+// Freeze the exact keyboard selection before handing it to another UI thread.
+// A partial native selection read must never stage a smaller batch.
+pub(crate) fn peer_rows(
+    paths: &[PathBuf],
+    count: usize,
+    indices: impl FnOnce() -> Vec<usize>,
+) -> Result<Vec<PathBuf>, Stage> {
+    if count == 0 {
+        return Err(Stage::SelectFiles);
+    }
+    if count > LIMIT {
+        return Err(Stage::TooMany);
+    }
+    let indices = indices();
+    if indices.len() != count {
+        return Err(Stage::Failed);
+    }
+    indices
+        .into_iter()
+        .map(|i| paths.get(i).cloned().ok_or(Stage::Failed))
+        .collect()
+}
+
+#[test]
+fn keyboard_snapshot_checks_bounds_before_reading_and_refuses_partial_selection() {
+    let names = [PathBuf::from("one"), PathBuf::from("two")];
+    assert_eq!(
+        peer_rows(&names, 0, || unreachable!()),
+        Err(Stage::SelectFiles)
+    );
+    assert_eq!(
+        peer_rows(&names, LIMIT + 1, || unreachable!()),
+        Err(Stage::TooMany)
+    );
+    assert_eq!(peer_rows(&names, 2, || vec![1]), Err(Stage::Failed));
+    assert_eq!(peer_rows(&names, 1, || vec![2]), Err(Stage::Failed));
+    assert_eq!(
+        peer_rows(&names, 2, || vec![1, 0]).unwrap(),
+        [names[1].clone(), names[0].clone()]
+    );
+}
+
 // A companion can send only entries from its displayed directory. The
 // desktop owns the destination. Never accept an arbitrary path pair.
 fn return_sources(base: &Path, source: &Path, rows: &[PathBuf]) -> bool {
@@ -319,6 +361,28 @@ pub mod native {
 
     use crate::rename::{Direction, FileId, Journal};
     use std::sync::OnceLock;
+
+    // Probe-only elapsed microseconds. Publish after I/O so the per-file
+    // measurements require no window messages or file logging.
+    #[cfg(load_probe)]
+    fn publish_copy(frame: H, times: [std::time::Duration; 4]) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetPropW(frame: H, name: *const u16, value: H) -> i32;
+        }
+        for (name, time) in ["Spawn", "CopyFile", "Receipt", "Worker"]
+            .into_iter()
+            .zip(times)
+        {
+            unsafe {
+                SetPropW(
+                    frame,
+                    wide(format!("Lacksan.Copy.{name}")).as_ptr(),
+                    time.as_micros() as H + 1,
+                );
+            }
+        }
+    }
 
     struct CopyState<'a> {
         stop: &'a AtomicBool,
@@ -791,7 +855,15 @@ pub mod native {
                 return;
             }
             let (reply, answers) = std::sync::mpsc::channel();
+            #[cfg(load_probe)]
+            let submitted = std::time::Instant::now();
             let worker = std::thread::Builder::new().spawn(move || {
+                #[cfg(load_probe)]
+                let (started, mut copying, mut verifying) = (
+                    std::time::Instant::now(),
+                    std::time::Duration::ZERO,
+                    std::time::Duration::ZERO,
+                );
                 #[cfg(load_probe)]
                 crate::gate(frame, &dest, true);
                 // One ordered record for the whole selection. Only this worker
@@ -842,11 +914,24 @@ pub mod native {
                     };
                     if let Some(batch) = batch {
                         let id = OnceLock::new();
-                        if let Err(error) = copy_tracking(from, to, stop, Some(&id)) {
+                        #[cfg(load_probe)]
+                        let begin = std::time::Instant::now();
+                        let result = copy_tracking(from, to, stop, Some(&id));
+                        #[cfg(load_probe)]
+                        {
+                            copying += begin.elapsed();
+                        }
+                        if let Err(error) = result {
                             *shared.receipt.lock().unwrap() = Some(batch);
                             return Err(error);
                         }
+                        #[cfg(load_probe)]
+                        let begin = std::time::Instant::now();
                         let captured = id.get().and_then(|&id| batch.capture(&root, from, to, id));
+                        #[cfg(load_probe)]
+                        {
+                            verifying += begin.elapsed();
+                        }
                         *shared.receipt.lock().unwrap() = captured;
                     } else {
                         copy_new(from, to, stop)?;
@@ -874,6 +959,18 @@ pub mod native {
                     },
                 )?;
                 let receipt = shared.receipt.lock().unwrap().take();
+                #[cfg(load_probe)]
+                if files.len() == 8 {
+                    publish_copy(
+                        frame,
+                        [
+                            started.duration_since(submitted),
+                            copying,
+                            verifying,
+                            started.elapsed(),
+                        ],
+                    );
+                }
                 Ok((
                     report,
                     receipt.filter(|batch| batch.complete(files.len(), report)),
