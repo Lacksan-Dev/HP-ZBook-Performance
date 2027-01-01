@@ -3,7 +3,7 @@ param($Rows)
 $ErrorActionPreference='Stop'
 $anchor=$targetDir
 $outgoing=Join-Path $anchor 'Outgoing'
-$inbox=Join-Path $personal 'ZInbox'
+$inbox=Join-Path $personal 'Inbox'
 $child=Join-Path $inbox 'Child'
 $sourceFile=Join-Path $outgoing 'Alpha.bin'
 $dst=Join-Path $inbox 'Alpha.bin'
@@ -26,8 +26,12 @@ function Hover-Bridge {
 }
 $null=[IO.Directory]::CreateDirectory($child)
 Await-View Rust $personal 7
-Send-Key $grid 35
-Wait-Selection $grid 6
+# A live grid can reflow as the second folder arrives. Select its verified
+# accessible icon directly, independent of the native End key's layout.
+$destinationIcon=Icon-Point 2 'Inbox'
+Post-Grid 0x201 1 $destinationIcon
+Post-Grid 0x202 0 $destinationIcon
+Wait-Selection $grid 2
 Send-GridChord $grid 13
 $limit=[Diagnostics.Stopwatch]::StartNew()
 do{
@@ -73,7 +77,8 @@ try{
     Send-GridChord $grid 0x59
     Wait-Status 'Copy restored'
     Wait-PeerCount 2
-    Wait-Selection $grid 7
+    Wait-Selection $grid 2
+    if([Nav]::RowName($grid,3) -cne 'Inbox'){throw 'Bridge redo selected a different icon'}
     if(!(Test-PeerBytes) -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($sourceFile)) -cne $bytes['Alpha.bin']){
         throw 'Bridge replay changed bytes'
     }
