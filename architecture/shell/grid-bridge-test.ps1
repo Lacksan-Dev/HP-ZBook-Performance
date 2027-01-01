@@ -49,6 +49,45 @@ function Prepare-KeyPaste {
     Send-Key $list 36
     Wait-KeyLabel $peer '1 item'
 }
+# Identical Rust keyboard path on the same runner. Change only whether
+# the worker and desktop post completion wake-ups to the UI loops.
+function Measure-KeyFeedback {
+    foreach($trial in 0..10){
+        $order=if($trial%2){'Wake','Timer'}else{'Timer','Wake'}
+        foreach($side in $order){
+            $flag=if($side -eq 'Timer'){1}else{2}
+            $timer=[Diagnostics.Stopwatch]::new()
+            $status='failed'
+            try{
+                if(![Nav]::SetProp($peer,'Lacksan.Paste.TimerOnly',[intptr]$flag)){throw 'Feedback mode setup failed'}
+                Prepare-KeyPaste
+                $timer.Start()
+                Send-GridChord $list 0x56
+                while(!(Test-PeerBytes)){
+                    if($timer.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Feedback byte timeout $side"}
+                    [Threading.Thread]::Sleep(1)
+                }
+                Wait-KeyLabel $peer '1 copied'
+                $timer.Stop()
+                Wait-Status '1 copied'
+                Wait-PeerCount 2
+                if([IO.Directory]::GetFileSystemEntries($inbox).Length -ne 2){throw 'Unexpected feedback output'}
+                [IO.File]::Move($dst,(Join-Path $Base "Feedback-$side-$trial.bin"))
+                Wait-PeerCount 1
+                $status='ok'
+            }finally{
+                $timer.Stop()
+                $Rows.Add([pscustomobject]@{operation='GridKeyDelivery';variant=$side;trial=$trial;ms=$timer.Elapsed.TotalMilliseconds;status=$status})
+            }
+        }
+    }
+    if(![Nav]::SetProp($peer,'Lacksan.Paste.TimerOnly',[intptr]2)){throw 'Feedback mode reset failed'}
+    foreach($side in 'Wake','Timer'){
+        $a=@($Rows|Where-Object {$_.operation -eq 'GridKeyDelivery' -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
+        if($a.Count -ne 10){throw 'Incomplete feedback pairs'}
+        Write-Host "FEEDBACK $side n=10 median_ms=$(($a[4]+$a[5])/2) p95_ms=$($a[9])"
+    }
+}
 $app=Start-Process "$PSScriptRoot\probe.exe" -ArgumentList ('--copy-lab "'+$Base+'" --fixture-grid') -PassThru
 $peer=$sourceFrame=[intptr]::Zero
 try{
@@ -106,6 +145,7 @@ try{
     Send-GridChord $sender 0x56
     Wait-KeyLabel $sourceFrame 'Paste in the other window'
     Measure-Peer 'GridKeys' $inbox $outgoing {Prepare-KeyPaste} {Send-GridChord $list 0x56}
+    Measure-KeyFeedback
     Hover-Bridge
     Post-Bridge 0x202 0 $space
     Wait-Status '1 copied'

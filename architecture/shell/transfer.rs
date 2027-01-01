@@ -520,15 +520,44 @@ pub mod native {
         Finished(Stage),
     }
 
+    // WM_NULL is only a wake-up. The receiving UI reads its own state.
+    fn wake(frame: H) {
+        let mut pid = 0;
+        unsafe {
+            if frame != 0
+                && crate::GetWindowThreadProcessId(frame, &mut pid) != 0
+                && pid == std::process::id()
+            {
+                crate::PostMessageW(frame, 0, 0, 0);
+            }
+        }
+    }
+
     pub(crate) struct Ticket {
+        destination: H,
         progress: Arc<Progress>,
         count: usize,
         reply: std::sync::Mutex<Reply>,
     }
 
     impl Ticket {
-        pub(crate) fn new(count: usize) -> Arc<Self> {
+        pub(crate) fn new(count: usize, destination: H) -> Arc<Self> {
+            // Compare the same worker and controls with both wake-ups
+            // suppressed only in the disposable timing probe.
+            #[cfg(load_probe)]
+            let destination = unsafe {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn GetPropW(frame: H, key: *const u16) -> H;
+                }
+                if GetPropW(destination, wide("Lacksan.Paste.TimerOnly").as_ptr()) == 1 {
+                    0
+                } else {
+                    destination
+                }
+            };
             Arc::new(Self {
+                destination,
                 progress: Arc::default(),
                 count,
                 reply: std::sync::Mutex::new(Reply::Pending),
@@ -537,6 +566,7 @@ pub mod native {
 
         pub(crate) fn finish(&self, stage: Stage) {
             *self.reply.lock().unwrap() = Reply::Finished(stage);
+            wake(self.destination);
         }
 
         pub(crate) fn cancel(&self) {
@@ -569,8 +599,8 @@ pub mod native {
 
     #[test]
     fn ticket_cancellation_wakes_only_its_own_prompt_and_preserves_completion() {
-        let ticket = Ticket::new(2);
-        let next = Ticket::new(1);
+        let ticket = Ticket::new(2, 0);
+        let next = Ticket::new(1, 0);
         let (tx, rx) = std::sync::mpsc::channel();
         *ticket.reply.lock().unwrap() = Reply::Active(tx);
         ticket.cancel();
@@ -582,12 +612,15 @@ pub mod native {
         assert_eq!(next.poll(0), (Stage::Running(0, 1), false));
     }
 
+    type CopyResult = io::Result<(Report, Option<undo::Receipt>)>;
+
     struct Job {
         ticket: Option<Arc<Ticket>>,
         count: usize,
         reply: std::sync::mpsc::Sender<Choice>,
         progress: Arc<Progress>,
-        worker: JoinHandle<io::Result<(Report, Option<undo::Receipt>)>>,
+        worker: JoinHandle<()>,
+        done: std::sync::mpsc::Receiver<CopyResult>,
         track: bool,
     }
     impl Job {
@@ -974,9 +1007,11 @@ pub mod native {
                 return;
             }
             let (reply, answers) = std::sync::mpsc::channel();
+            let (publish, done) = std::sync::mpsc::channel();
+            let destination = ticket.as_ref().map_or(0, |t| t.destination);
             #[cfg(load_probe)]
             let submitted = std::time::Instant::now();
-            let worker = std::thread::Builder::new().spawn(move || {
+            let run = move || -> CopyResult {
                 #[cfg(load_probe)]
                 let (started, mut copying, mut verifying) = (
                     std::time::Instant::now(),
@@ -1070,10 +1105,8 @@ pub mod native {
                     probe_copy,
                     || {
                         shared.waiting.store(true, Ordering::Release);
-                        // Wake the frame immediately, with its timer as fallback.
-                        unsafe {
-                            crate::PostMessageW(frame, 0, 0, 0);
-                        }
+                        // The active UI owns the native prompt.
+                        wake(if destination != 0 { destination } else { frame });
                         answers.recv().unwrap_or(Choice::Cancel)
                     },
                 )?;
@@ -1094,6 +1127,13 @@ pub mod native {
                     report,
                     receipt.filter(|batch| batch.complete(files.len(), report)),
                 ))
+            };
+            let worker = std::thread::Builder::new().spawn(move || {
+                // Publish before waking. A notification before thread exit can
+                // arrive while JoinHandle::is_finished() is still false.
+                if publish.send(run()).is_ok() && destination != 0 {
+                    wake(frame);
+                }
             });
             match worker {
                 Ok(worker) => {
@@ -1110,6 +1150,7 @@ pub mod native {
                         track: true,
                         progress,
                         worker,
+                        done,
                         reply,
                     })
                 }
@@ -1135,14 +1176,16 @@ pub mod native {
                         crate::PostMessageW(frame, crate::folder_watch::READY, 0, 0);
                     }
                 }
-                if !job.worker.is_finished() {
-                    return Some(job.progress.status(job.count));
-                }
+                let result = match job.done.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        return Some(job.progress.status(job.count))
+                    }
+                    outcome => outcome,
+                };
                 unsafe {
                     KillTimer(frame, TIMER);
                 }
                 let job = self.job.take().unwrap();
-                let result = job.worker.join();
                 let stage = match result {
                     Ok(Ok((report, receipt))) => {
                         if job.track {

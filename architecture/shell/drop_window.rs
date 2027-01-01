@@ -146,7 +146,7 @@ impl Receiver {
         if crate::SetTimer(frame, PASTE_TIMER, 50, 0) == 0 {
             return Stage::Failed;
         }
-        let ticket = Ticket::new(selection.rows.len());
+        let ticket = Ticket::new(selection.rows.len(), frame);
         self.paste = Some((dest.clone(), ticket.clone()));
         if !self
             .outbound
