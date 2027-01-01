@@ -1,4 +1,4 @@
-# Two real preview windows in one disposable process. Only the grid receives
+# Two real preview windows in one disposable process. Only fixture controls receive
 # posted drag messages. Resolve points from native window geometry.
 param($Base,$Rows)
 $ErrorActionPreference='Stop'
@@ -22,6 +22,19 @@ public static class PeerGrid {
     public static void Arrange(IntPtr source,IntPtr target) {
         if(!SetWindowPos(target,IntPtr.Zero,260,10,720,480,16) ||
            !SetWindowPos(source,IntPtr.Zero,0,10,700,480,16))throw new Exception("Fixture layout failed");
+    }
+    public static int FirstRow(IntPtr list) {
+        int[] rect=new int[4];
+        if(!GetClientRect(list,rect))throw new Exception("Missing return list");
+        return (4<<16) | (rect[2]-40);
+    }
+    public static int ReturnPoint(IntPtr grid,IntPtr list,int icon) {
+        int[] rect=new int[4];
+        if(!GetClientRect(grid,rect))throw new Exception("Missing return grid");
+        Point p=icon==0 ? new Point{x=40,y=rect[3]-24} : new Point{x=icon&65535,y=icon>>16};
+        if(!ClientToScreen(grid,ref p) || WindowFromPoint(p)!=grid || !ScreenToClient(list,ref p))
+            throw new Exception("Return grid obscured");
+        return (p.x&65535) | (p.y<<16);
     }
     public static int Map(IntPtr grid,IntPtr list,bool row) {
         int[] rect=new int[4];
@@ -228,6 +241,7 @@ try{
     Wait-Selection $grid 0
     Wait-Status '4 items'
     Test-NestedPeer
+    & "$PSScriptRoot/grid-return-test.ps1" -Rows $Rows
     if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr](-1))){throw 'Gate reset failed'}
     Hover-Peer
     Post-Grid 0x202 0 $blank

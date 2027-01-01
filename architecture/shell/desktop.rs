@@ -1077,27 +1077,37 @@ fn run_frame(
             };
             let status = renaming.notice.map(Status::Rename).unwrap_or(status);
             region.update(frame, status_label, status);
+            let companion_ready = receiver.is_some()
+                && mode == 1
+                && list == files
+                && !loading
+                && !awaiting_first
+                && !unavailable
+                && !destination_failed
+                && pending.is_none()
+                && address_request.is_none()
+                && GetFocus() != address;
             if let Some(r) = &receiver {
-                r.publish(
-                    list,
-                    history.current(),
-                    mode == 1
-                        && list == files
-                        && !loading
-                        && !awaiting_first
-                        && !unavailable
-                        && !destination_failed
-                        && pending.is_none()
-                        && address_request.is_none()
-                        && GetFocus() != address,
-                );
+                r.publish(list, history.current(), companion_ready);
             }
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
                 break;
             }
             let h = msg[0] as H;
             let event = msg[1] as u32;
-            if let Some(r) = &receiver {
+            if let Some(r) = &mut receiver {
+                if r.drag_out(
+                    companion_ready,
+                    list,
+                    &view,
+                    &paths,
+                    h,
+                    event,
+                    msg[2],
+                    msg[3],
+                ) {
+                    continue;
+                }
                 if matches!(
                     event,
                     0x100 | 0x104 | 0x201 | 0x203 | keyboard::native::CLICK | 0x10
@@ -1208,6 +1218,21 @@ fn run_frame(
                     && !renaming.busy()
                     && s.scope().is_some()
                     && folder_items::desktop(history.current()).is_some();
+                if h == frame && event == drop_window::RETURN {
+                    if let Some(p) = &peer {
+                        if ready && GetCapture() == 0 {
+                            renaming.notice = None;
+                        }
+                        p.receive(
+                            frame,
+                            list,
+                            history.current(),
+                            s,
+                            ready && GetCapture() == 0,
+                        );
+                    }
+                    continue;
+                }
                 if drag.handle(
                     frame,
                     list,
@@ -1243,7 +1268,7 @@ fn run_frame(
                         if peer.as_ref().is_some_and(drop_window::Peer::running) {
                             s.drag_status("Close the open companion");
                         } else if let (Some(folder), Some(scope)) = (selected, s.scope()) {
-                            peer = drop_window::Peer::open(home, folder, scope.clone());
+                            peer = drop_window::Peer::open(frame, home, folder, scope.clone());
                             s.drag_status(if peer.is_some() {
                                 "Opening companion"
                             } else {

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn moved(origin: usize, point: usize, limits: [i32; 2]) -> bool {
+pub(crate) fn moved(origin: usize, point: usize, limits: [i32; 2]) -> bool {
     [0, 16].into_iter().zip(limits).any(|(shift, limit)| {
         let delta = (origin >> shift) as i16 as i32 - (point >> shift) as i16 as i32;
         delta.abs() >= limit.max(1)

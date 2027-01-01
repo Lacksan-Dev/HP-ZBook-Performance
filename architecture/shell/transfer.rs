@@ -20,6 +20,46 @@ mod undo;
 
 const LIMIT: usize = 4096;
 
+// A companion can send only entries from its displayed directory. The
+// desktop owns the destination. Never accept an arbitrary path pair.
+fn return_sources(base: &Path, source: &Path, rows: &[PathBuf]) -> bool {
+    let Ok(relative) = source.strip_prefix(base) else {
+        return false;
+    };
+    !relative.as_os_str().is_empty()
+        && relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        && (1..=LIMIT).contains(&rows.len())
+        && rows
+            .iter()
+            .all(|p| p.parent() == Some(source) && p.file_name().is_some())
+}
+
+#[test]
+fn return_selection_is_bounded_and_confined_to_one_personal_folder() {
+    let base = Path::new("Personal");
+    let dir = base.join("Inbox/Nested");
+    let file = dir.join("report");
+    assert!(return_sources(
+        base,
+        &dir,
+        &[file.clone(), dir.join("folder")]
+    ));
+    assert!(!return_sources(base, &dir, &[]));
+    assert!(!return_sources(
+        base,
+        &dir,
+        &[file.clone(), base.join("other")]
+    ));
+    assert!(!return_sources(base, &dir, &[dir.join("child/report")]));
+    assert!(!return_sources(base, base, &[base.join("report")]));
+    for bad in [PathBuf::from("Public"), base.join("../Public")] {
+        assert!(!return_sources(base, &bad, &[bad.join("report")]));
+    }
+    assert!(!return_sources(base, &dir, &vec![file; LIMIT + 1]));
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Report {
     copied: usize,
@@ -448,6 +488,12 @@ pub mod native {
         },
     }
 
+    enum CopyRoute {
+        Paste,
+        Drop(Option<Vec<FileId>>),
+        Return(Arc<DropTarget>),
+    }
+
     pub struct Shelf {
         public: Option<PublicSource>,
         scope: Scope,
@@ -663,22 +709,45 @@ pub mod native {
             self.stage(folder, paths, indices.len(), || indices);
             if matches!(self.stage, Some(Stage::Ready(_))) {
                 let target = peer.as_ref().map_or(dest, |p| p.path.as_path());
-                self.start_copy(frame, target, true, peer.as_ref().map(|p| p.ids.clone()));
+                self.start_copy(
+                    frame,
+                    target,
+                    CopyRoute::Drop(peer.as_ref().map(|p| p.ids.clone())),
+                );
+            }
+            self.files = saved;
+        }
+
+        pub fn return_to_grid(
+            &mut self,
+            frame: H,
+            desktop: &Path,
+            source: Arc<DropTarget>,
+            rows: Vec<PathBuf>,
+        ) {
+            if self.scope().is_none()
+                || self.public.is_none()
+                || desktop != self.scope.base
+                || !return_sources(desktop, &source.path, &rows)
+            {
+                self.drag_status("Drop cancelled");
+                return;
+            }
+            let saved = std::mem::take(&mut self.files);
+            self.stage(&source.path, &rows, rows.len(), || {
+                (0..rows.len()).collect()
+            });
+            if matches!(self.stage, Some(Stage::Ready(_))) {
+                self.start_copy(frame, desktop, CopyRoute::Return(source));
             }
             self.files = saved;
         }
 
         pub fn paste(&mut self, frame: H, dest: &Path) {
-            self.start_copy(frame, dest, false, None);
+            self.start_copy(frame, dest, CopyRoute::Paste);
         }
 
-        fn start_copy(
-            &mut self,
-            frame: H,
-            dest: &Path,
-            dropping: bool,
-            expected: Option<Vec<FileId>>,
-        ) {
+        fn start_copy(&mut self, frame: H, dest: &Path, route: CopyRoute) {
             if self.job.is_some() || self.recovery.is_some() {
                 return;
             }
@@ -708,9 +777,12 @@ pub mod native {
                 // One ordered record for the whole selection. Only this worker
                 // touches it. Leave the lock free during I/O and conflict prompts.
                 let mut receipt = undo::Receipt::new(files.len());
-                // Keep the drop directory pinned across conflict prompts and all writes.
-                let _pin = if dropping {
-                    Some(
+                // Keep the companion path pinned across prompts and writes.
+                // A return creates ordinary desktop entries, so only forward
+                // drops store a nested destination in the undo receipt.
+                let _pin = match route {
+                    CopyRoute::Paste => None,
+                    CopyRoute::Drop(expected) => Some(
                         undo::Receipt::pin_drop(
                             &root,
                             &dest,
@@ -718,9 +790,18 @@ pub mod native {
                             expected.as_deref(),
                         )
                         .ok_or(io::ErrorKind::InvalidInput)?,
-                    )
-                } else {
-                    None
+                    ),
+                    CopyRoute::Return(source) => {
+                        let parent = files[0].parent().ok_or(io::ErrorKind::InvalidInput)?;
+                        #[cfg(load_probe)]
+                        if parent.file_name().is_some_and(|n| n == "HeldReturn") {
+                            crate::hold_probe(frame, 13);
+                        }
+                        Some(
+                            undo::Receipt::pin_drop(&root, parent, None, Some(&source.ids))
+                                .ok_or(io::ErrorKind::InvalidInput)?,
+                        )
+                    }
                 };
                 *shared.receipt.lock().unwrap() = receipt;
                 let probe_copy = |from: &Path, to: &Path, stop: &AtomicBool| {

@@ -1,7 +1,8 @@
-// One read-only file-manager companion per writable fixture grid.
+// One file-manager companion per writable fixture grid. Only the grid writes.
 // The two UI threads exchange a target snapshot, never paths from messages.
 use crate::{
     transfer::native::{DropTarget, Scope},
+    virtual_list::View,
     History, SendMessageW, H,
 };
 use std::{
@@ -35,6 +36,7 @@ type Link = Arc<Mutex<Option<Surface>>>;
 
 pub struct Receiver {
     pub anchor: Arc<DropTarget>,
+    outbound: Outbound,
     pub scope: Scope,
     pub current: Option<Arc<DropTarget>>,
     link: Link,
@@ -80,6 +82,7 @@ pub struct Peer {
     pub path: PathBuf,
     link: Link,
     worker: JoinHandle<()>,
+    inbox: Inbox,
 }
 
 impl Peer {
@@ -87,9 +90,15 @@ impl Peer {
         !self.worker.is_finished()
     }
 
-    pub fn open(home: &Path, path: &Path, scope: Scope) -> Option<Self> {
+    pub fn open(frame: H, home: &Path, path: &Path, scope: Scope) -> Option<Self> {
         let link = Link::default();
         let shared = link.clone();
+        let inbox = Inbox::default();
+        let outbound = Outbound {
+            frame,
+            inbox: inbox.clone(),
+            press: None,
+        };
         let home = home.to_owned();
         let folder = path.to_owned();
         let worker = Builder::new()
@@ -105,6 +114,7 @@ impl Peer {
                     anchor,
                     scope,
                     link: shared,
+                    outbound,
                 };
                 crate::run_frame(
                     &home,
@@ -122,6 +132,7 @@ impl Peer {
             path: path.to_owned(),
             link,
             worker,
+            inbox,
         })
     }
 
@@ -151,5 +162,225 @@ impl Peer {
             return None;
         }
         Some(snapshot.target)
+    }
+}
+
+// No pointers or paths in window messages. At most one pending request.
+// Coalesce mouse moves, but never replace a queued button release.
+pub const RETURN: u32 = 0x8000 + 51;
+enum Request {
+    Hover(Point),
+    Cancel,
+    Drop(Point, Arc<DropTarget>, Vec<PathBuf>),
+}
+type Inbox = Arc<Mutex<Option<Request>>>;
+
+struct Press {
+    list: H,
+    start: usize,
+    row: usize,
+    limits: [i32; 2],
+    dragging: bool,
+    source: Arc<DropTarget>,
+    rows: Vec<PathBuf>,
+}
+
+struct Outbound {
+    frame: H,
+    inbox: Inbox,
+    press: Option<Press>,
+}
+
+impl Outbound {
+    unsafe fn send(&self, request: Request) {
+        let Ok(mut slot) = self.inbox.lock() else {
+            return;
+        };
+        if matches!(*slot, Some(Request::Drop(..))) {
+            return;
+        }
+        let wake = slot.is_none();
+        *slot = Some(request);
+        if wake && crate::PostMessageW(self.frame, RETURN, 0, 0) == 0 {
+            *slot = None;
+        }
+    }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetCapture(h: H) -> H;
+    fn ReleaseCapture() -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
+}
+
+// LB_ITEMFROMPOINT also returns the nearest row for blank space.
+unsafe fn row_at(list: H, packed: usize, count: usize) -> Option<usize> {
+    let result = SendMessageW(list, 0x1a9, 0, packed as H);
+    let index = result as u16 as usize;
+    let mut rect = [0i32; 4];
+    if result >> 16 != 0
+        || index >= count
+        || SendMessageW(list, 0x198, index, rect.as_mut_ptr() as H) == -1
+    {
+        return None;
+    }
+    let y = (packed >> 16) as i16 as i32;
+    (rect[1]..rect[3]).contains(&y).then_some(index)
+}
+
+impl Receiver {
+    pub unsafe fn drag_out(
+        &mut self,
+        ready: bool,
+        list: H,
+        view: &View,
+        paths: &[PathBuf],
+        h: H,
+        event: u32,
+        w: usize,
+        l: usize,
+    ) -> bool {
+        let out = &mut self.outbound;
+        if let Some(mut press) = out.press.take() {
+            if !ready
+                || list != press.list
+                || crate::GetCapture() != press.list
+                || !self
+                    .current
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &press.source))
+                || matches!(
+                    event,
+                    0x100
+                        | 0x104
+                        | 0x201
+                        | 0x203
+                        | 0x204
+                        | 0x20a
+                        | crate::display::CHANGED
+                        | crate::keyboard::native::CLICK
+                )
+            {
+                if crate::GetCapture() == press.list {
+                    ReleaseCapture();
+                }
+                if press.dragging {
+                    out.send(Request::Cancel);
+                }
+                return event == 0x100 && w == 27;
+            }
+            if h == list && (event == 0x202 || (event == 0x200 && w & 1 != 0)) {
+                let mut pt = Point {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                let mapped = ClientToScreen(list, &mut pt) != 0;
+                if event == 0x202 {
+                    ReleaseCapture();
+                    if !press.dragging {
+                        view.mark_all(list, false);
+                        view.restore(list, &[press.row], paths.len());
+                    } else if mapped {
+                        out.send(Request::Drop(pt, press.source, press.rows));
+                    } else {
+                        out.send(Request::Cancel);
+                    }
+                    return true;
+                }
+                press.dragging |= crate::grid_drag::moved(press.start, l, press.limits);
+                if press.dragging && mapped {
+                    out.send(Request::Hover(pt));
+                }
+                out.press = Some(press);
+                return true;
+            }
+            out.press = Some(press);
+            return false;
+        }
+        if !ready || h != list || event != 0x201 || w != 1 || crate::GetCapture() != 0 {
+            return false;
+        }
+        let Some(source) = self.current.clone() else {
+            return false;
+        };
+        let Some(row) = row_at(list, l, paths.len()) else {
+            return false;
+        };
+        crate::SetFocus(list);
+        SetCapture(list);
+        if crate::GetCapture() != list {
+            return false;
+        }
+        let mut selected = view.indices(list, paths.len());
+        if !selected.contains(&row) {
+            view.mark_all(list, false);
+            view.restore(list, &[row], paths.len());
+            selected = vec![row];
+        }
+        let rows = selected
+            .into_iter()
+            .map(|i| paths.get(i).cloned())
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        out.press = Some(Press {
+            list,
+            start: l,
+            row,
+            source,
+            rows,
+            dragging: false,
+            limits: [GetSystemMetrics(68), GetSystemMetrics(69)],
+        });
+        true
+    }
+}
+
+// Only the grid thread can issue pointer-bearing list-view messages.
+unsafe fn background(grid: H, mut pt: Point) -> bool {
+    let mut rect = [0i32; 4];
+    if crate::GetDlgCtrlID(grid) != 14
+        || WindowFromPoint(pt) != grid
+        || ScreenToClient(grid, &mut pt) == 0
+        || GetClientRect(grid, rect.as_mut_ptr()) == 0
+        || !(0..rect[2]).contains(&pt.x)
+        || !(0..rect[3]).contains(&pt.y)
+    {
+        return false;
+    }
+    let mut hit = [pt.x, pt.y, 0, 0, 0, 0];
+    SendMessageW(grid, 0x1012, 0, hit.as_mut_ptr() as H) == -1 && hit[2] & 1 != 0
+}
+
+impl Peer {
+    pub unsafe fn receive(
+        &self,
+        frame: H,
+        grid: H,
+        folder: &Path,
+        shelf: &mut crate::Shelf,
+        ready: bool,
+    ) {
+        let request = self.inbox.lock().ok().and_then(|mut slot| slot.take());
+        if !ready {
+            return;
+        }
+        match request {
+            Some(Request::Hover(pt)) => shelf.drag_status(if background(grid, pt) {
+                "Copy to desktop"
+            } else {
+                "Choose empty desktop space"
+            }),
+            Some(Request::Drop(pt, source, rows))
+                if background(grid, pt)
+                    && self.link.lock().ok().is_some_and(|s| {
+                        s.as_ref().is_some_and(|v| Arc::ptr_eq(&v.target, &source))
+                    }) =>
+            {
+                shelf.return_to_grid(frame, folder, source, rows);
+            }
+            Some(_) => shelf.drag_status("Drop cancelled"),
+            None => {}
+        }
     }
 }
