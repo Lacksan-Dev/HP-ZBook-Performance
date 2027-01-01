@@ -1135,8 +1135,8 @@ fn run_frame(
             let probe_key = event == 0x8085
                 && h == list
                 && (shelf.is_some()
-                    || (receiver.is_some() && matches!(msg[2], 0x41 | 0x43 | 0x56)))
-                && matches!(msg[2], 0x41 | 0x43 | 0x56 | 13);
+                    || (receiver.is_some() && matches!(msg[2], 0x41 | 0x43 | 0x56 | 0x5a | 0x59)))
+                && matches!(msg[2], 0x41 | 0x43 | 0x56 | 0x5a | 0x59 | 13);
             #[cfg(load_probe)]
             let event = if probe_key { 0x100 } else { event };
             if let Some(r) = &mut receiver {
@@ -1169,7 +1169,11 @@ fn run_frame(
                 }
                 // Native edits and their IME own all text shortcuts. A paste
                 // keeps the list published until the desktop checks its visit.
-                if h == list && mode == 1 && event == 0x100 && matches!(msg[2], 0x43 | 0x56) {
+                if h == list
+                    && mode == 1
+                    && event == 0x100
+                    && matches!(msg[2], 0x43 | 0x56 | 0x5a | 0x59)
+                {
                     let ctrl =
                         GetKeyState(0x11) < 0 && GetKeyState(0x12) >= 0 && GetKeyState(0x10) >= 0;
                     #[cfg(load_probe)]
@@ -1178,7 +1182,7 @@ fn run_frame(
                         if msg[3] & (1 << 30) == 0 {
                             r.notice = Some(r.command(
                                 frame,
-                                msg[2] == 0x43,
+                                msg[2],
                                 companion_ready,
                                 list,
                                 &view,
@@ -1418,8 +1422,9 @@ fn run_frame(
                                 && !renaming.busy()
                                 && msg[3] & (1 << 30) == 0
                             {
-                                renaming.notice =
-                                    s.start_replay(frame, history.current(), direction).err();
+                                renaming.notice = s
+                                    .start_replay(frame, history.current(), direction, None)
+                                    .err();
                             }
                             continue;
                         }

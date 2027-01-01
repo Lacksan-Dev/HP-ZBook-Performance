@@ -135,15 +135,21 @@ impl<T> Journal<T> {
         Ok(())
     }
 
-    pub(crate) fn next_is_paste(&mut self, direction: Direction) -> bool {
-        matches!(self.source(direction).last(), Some(Edit::Paste(_)))
+    // Check the next edit without consuming it or skipping a rename.
+    pub(crate) fn top_paste(&self, direction: Direction) -> Option<&T> {
+        let stack = match direction {
+            Direction::Undo => &self.done,
+            Direction::Redo => &self.undone,
+        };
+        match stack.last()? {
+            Edit::Paste(record) => Some(record),
+            Edit::Rename(_) => None,
+        }
     }
 
     // Only one worker can borrow a paste. Other commands are gated by Shelf.
     pub(crate) fn take_paste(&mut self, direction: Direction) -> Option<T> {
-        if !self.next_is_paste(direction) {
-            return None;
-        }
+        self.top_paste(direction)?;
         match self.source(direction).pop() {
             Some(Edit::Paste(record)) => Some(record),
             _ => unreachable!(),
@@ -761,6 +767,22 @@ mod tests {
         assert_eq!(log.replay(Redo, dir, simulate), Err("Nothing to redo"));
         assert_eq!(log.replay(Undo, dir, simulate), Err("Nothing to undo"));
     }
+    #[test]
+    fn inspecting_a_destination_never_advances_or_skips_history() {
+        use Direction::*;
+        let mut log = Journal::default();
+        log.paste(1);
+        log.record(Path::new("a"), Path::new("b"), Some(ID));
+        log.paste(2);
+        assert_eq!(log.top_paste(Undo), Some(&2));
+        assert_eq!(log.top_paste(Redo), None);
+        let item = log.take_paste(Undo).unwrap();
+        log.finish_paste(Undo, true, item);
+        assert_eq!(log.top_paste(Undo), None);
+        assert_eq!(log.top_paste(Redo), Some(&2));
+        assert_eq!(log.take_paste(Redo), Some(2));
+    }
+
     #[test]
     fn alternating_edits_never_skip_a_failed_step() {
         use Direction::*;

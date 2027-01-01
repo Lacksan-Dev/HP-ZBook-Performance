@@ -554,6 +554,7 @@ pub mod native {
     // A separate ticket per request prevents a late Escape reaching the next job.
     enum Reply {
         Pending,
+        Recovery(Arc<replay::Gate>),
         Active(std::sync::mpsc::Sender<Choice>),
         Finished(Stage),
     }
@@ -602,6 +603,24 @@ pub mod native {
             })
         }
 
+        // Create the gate before posting. Escape can win even while the
+        // desktop is still waiting to receive the command.
+        pub(crate) fn recovery(destination: H) -> Arc<Self> {
+            let ticket = Self::new(0, destination);
+            *ticket.reply.lock().unwrap() = Reply::Recovery(Arc::default());
+            ticket
+        }
+
+        pub(in crate::transfer) fn recovery_gate(&self) -> Result<Arc<replay::Gate>, &'static str> {
+            match &*self.reply.lock().unwrap() {
+                Reply::Recovery(gate) => {
+                    gate.check()?;
+                    Ok(gate.clone())
+                }
+                _ => Err("Recovery unavailable"),
+            }
+        }
+
         pub(crate) fn take_outputs(&self) -> Option<Vec<OsString>> {
             self.progress.outputs.lock().unwrap().take()
         }
@@ -617,8 +636,12 @@ pub mod native {
 
         pub(crate) fn cancel(&self) {
             self.progress.stop.store(true, Ordering::Release);
-            if let Reply::Active(tx) = &*self.reply.lock().unwrap() {
-                let _ = tx.send(Choice::Cancel);
+            match &*self.reply.lock().unwrap() {
+                Reply::Active(tx) => {
+                    let _ = tx.send(Choice::Cancel);
+                }
+                Reply::Recovery(gate) => gate.cancel(),
+                _ => {}
             }
         }
 
@@ -627,6 +650,7 @@ pub mod native {
         pub(crate) fn poll(&self, frame: H) -> (Stage, bool) {
             let tx = match &*self.reply.lock().unwrap() {
                 Reply::Finished(stage) => return (*stage, true),
+                Reply::Recovery(gate) => return (Stage::Recovery(gate.label()), false),
                 Reply::Pending => return (self.progress.status(self.count), false),
                 Reply::Active(tx) => tx.clone(),
             };
@@ -641,6 +665,23 @@ pub mod native {
             }
             (self.progress.status(self.count), false)
         }
+    }
+
+    #[test]
+    fn recovery_escape_is_local_and_respects_the_commit_boundary() {
+        let early = Ticket::recovery(0);
+        early.cancel();
+        assert_eq!(early.recovery_gate().err(), Some("Recovery cancelled"));
+        let active = Ticket::recovery(0);
+        let gate = active.recovery_gate().unwrap();
+        active.cancel();
+        assert_eq!(gate.commit(), Err("Recovery cancelled"));
+        let next = Ticket::recovery(0);
+        next.recovery_gate().unwrap().commit().unwrap();
+        next.cancel();
+        assert_eq!(next.poll(0), (Stage::Recovery("Moving files"), false));
+        next.finish(Stage::Recovery("Copy undone"));
+        assert_eq!(next.poll(0), (Stage::Recovery("Copy undone"), true));
     }
 
     #[test]
@@ -839,11 +880,24 @@ pub mod native {
             frame: H,
             folder: &Path,
             direction: Direction,
+            peer: Option<(&DropTarget, Arc<Ticket>)>,
         ) -> Result<(), &'static str> {
             if self.scope().is_none() {
-                return Ok(());
+                return Err("Desktop busy");
             }
             self.history.ensure_available(direction)?;
+            if let Some((expected, _)) = &peer {
+                let receipt = self
+                    .history
+                    .top_paste(direction)
+                    .ok_or("Use desktop history")?;
+                if self.public.is_none()
+                    || folder != self.scope.base
+                    || receipt.replay_target(&self.scope.root, folder).as_ref() != Some(*expected)
+                {
+                    return Err("Different destination");
+                }
+            }
             let relative = folder
                 .strip_prefix(&self.scope.base)
                 .map_err(|_| "Folder changed")?;
@@ -859,6 +913,7 @@ pub mod native {
                 direction,
                 self.slot,
                 &mut self.history,
+                peer.map(|(_, ticket)| ticket),
             ) {
                 Ok(task) => {
                     self.recovery = Some(task);
@@ -883,6 +938,14 @@ pub mod native {
                 KillTimer(frame, TIMER);
             }
             let finished = self.recovery.take().unwrap();
+            if let Some(ticket) = &finished.requester {
+                let label = match &result {
+                    Err(message) => *message,
+                    Ok(_) if finished.direction == Direction::Undo => "Copy undone",
+                    Ok(_) => "Copy restored",
+                };
+                ticket.finish(Stage::Recovery(label));
+            }
             // Staged sources survive navigation, even when the old view has gone.
             if let Ok(Replayed::Rename { resolved, new, .. }) = &result {
                 self.renamed(resolved, &resolved.with_file_name(new.file_name().unwrap()));

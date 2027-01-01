@@ -1,6 +1,7 @@
 // Two companions per writable fixture grid. Only the grid writes.
 // The UI threads exchange a target snapshot, never paths from messages.
 use crate::{
+    rename::{self, Direction},
     transfer::{
         native::{DropTarget, Scope, Ticket},
         Stage,
@@ -320,7 +321,7 @@ impl Receiver {
     pub unsafe fn command(
         &mut self,
         frame: H,
-        copy: bool,
+        key: usize,
         ready: bool,
         list: H,
         view: &View,
@@ -337,7 +338,7 @@ impl Receiver {
             .current
             .as_ref()
             .filter(|_| ready && crate::GetCapture() == 0);
-        if copy {
+        if key == 0x43 {
             let selection = target
                 .ok_or(Stage::Drag("Choose a personal folder"))
                 .and_then(|source| {
@@ -359,6 +360,23 @@ impl Receiver {
         let Some(dest) = target else {
             return Stage::Drag("Choose a personal folder");
         };
+        if let Some(direction) = rename::shortcut(true, key) {
+            let ticket = Ticket::recovery(frame);
+            if !self
+                .link
+                .lock()
+                .is_ok_and(|mut state| state.reserve(dest, &ticket))
+            {
+                return Stage::Recovery("Destination busy");
+            }
+            if !self
+                .outbound
+                .send(Request::History(direction, dest.clone(), ticket.clone()))
+            {
+                ticket.finish(Stage::Recovery("Desktop unavailable"));
+            }
+            return Stage::Recovery("Checking files");
+        }
         let Some(selection) = self.keys.0.lock().ok().and_then(|s| s.clone()) else {
             return Stage::Drag("Copy from another folder first");
         };
@@ -536,9 +554,10 @@ impl Peer {
 }
 
 // No pointers or paths in window messages. At most one pending request.
-// Coalesce mouse moves, but preserve a queued release or paste.
+// Coalesce mouse moves, but preserve a queued release or keyboard command.
 pub const RETURN: u32 = 0x8000 + 51;
 enum Request {
+    History(Direction, Arc<DropTarget>, Arc<Ticket>),
     Paste(Arc<Selection>, Arc<DropTarget>, Arc<Ticket>),
     Hover(Point, Arc<()>),
     Cancel,
@@ -575,7 +594,10 @@ impl Outbound {
         let Ok(mut slot) = self.inbox.lock() else {
             return false;
         };
-        if matches!(*slot, Some(Request::Drop(..) | Request::Paste(..))) {
+        if matches!(
+            *slot,
+            Some(Request::Drop(..) | Request::Paste(..) | Request::History(..))
+        ) {
             return false;
         }
         let wake = slot.is_none();
@@ -804,8 +826,11 @@ impl Peer {
         };
         let previous = self.hover.take();
         if !ready || shelf.scope().is_none() {
-            if let Request::Paste(_, _, ticket) = request {
-                ticket.finish(Stage::Drag("Desktop unavailable"));
+            match request {
+                Request::Paste(_, _, ticket) | Request::History(_, _, ticket) => {
+                    ticket.finish(Stage::Drag("Desktop unavailable"))
+                }
+                _ => {}
             }
             return;
         }
@@ -816,6 +841,16 @@ impl Peer {
                 .find_map(|p| p.hit_screen(pt))
         };
         match request {
+            Request::History(direction, dest, ticket) => {
+                if !self.showing(&dest) {
+                    ticket.finish(Stage::Recovery("Folder changed"));
+                } else if let Err(reason) =
+                    shelf.start_replay(frame, folder, direction, Some((&dest, ticket.clone())))
+                {
+                    ticket.finish(Stage::Recovery(reason));
+                }
+                return;
+            }
             Request::Paste(selection, dest, ticket) => {
                 if self.showing(&dest)
                     && peers

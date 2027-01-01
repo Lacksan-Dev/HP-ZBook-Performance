@@ -426,8 +426,8 @@ mod native {
             eligible(requested, self.entries.len(), report)
         }
 
-        // Called only after replay has validated and pinned the entire chain.
-        // Convert the worker's canonical path back to the desktop's display root.
+        // Map a recorded destination to the display root for routing only.
+        // Replay always pins and validates the actual directory chain again.
         pub(in crate::transfer) fn replay_target(
             &self,
             root: &Path,
@@ -526,6 +526,18 @@ mod native {
             #[cfg(load_probe)]
             {
                 match folder.file_name().and_then(|name| name.to_str()) {
+                    Some("Inbox")
+                        if unsafe {
+                            #[link(name = "user32")]
+                            extern "system" {
+                                fn GetPropW(frame: crate::H, key: *const u16) -> crate::H;
+                            }
+                            GetPropW(context.frame, crate::wide("Lacksan.Hold.History").as_ptr())
+                                == 1
+                        } =>
+                    {
+                        crate::hold_probe(context.frame, 16)
+                    }
                     Some("HeldRecovery") => crate::hold_probe(context.frame, 7),
                     Some("LeaveRecovery") => crate::hold_probe(context.frame, 8),
                     _ => {}

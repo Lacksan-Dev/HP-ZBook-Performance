@@ -59,7 +59,7 @@ pub(super) use worker::{Context, Replay};
 #[cfg(windows)]
 mod worker {
     use super::super::{
-        native::{Replayed, Scope},
+        native::{Replayed, Scope, Ticket},
         undo::Receipt,
     };
     use super::{Gate, Journal};
@@ -126,6 +126,7 @@ mod worker {
     type Outcome = Result<Replayed, &'static str>;
     pub(in crate::transfer) struct Replay {
         pub(in crate::transfer) gate: Arc<Gate>,
+        pub(in crate::transfer) requester: Option<Arc<Ticket>>,
         pub(in crate::transfer) track: bool,
         pub(in crate::transfer) direction: Direction,
         worker: Option<JoinHandle<()>>,
@@ -141,8 +142,12 @@ mod worker {
             direction: Direction,
             slot: usize,
             history: &mut Journal<Receipt>,
+            requester: Option<Arc<Ticket>>,
         ) -> Result<Self, &'static str> {
-            let gate = Arc::new(Gate::default());
+            let gate = match &requester {
+                Some(ticket) => ticket.recovery_gate()?,
+                None => Arc::default(),
+            };
             let mut context = Context {
                 gate: gate.clone(),
                 slot,
@@ -213,6 +218,7 @@ mod worker {
             }
             Ok(Self {
                 gate,
+                requester,
                 track: true,
                 direction,
                 worker: Some(worker),

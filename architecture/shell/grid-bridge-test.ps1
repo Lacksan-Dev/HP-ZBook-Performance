@@ -131,15 +131,17 @@ function Measure-RevealRefresh {
 }
 # Replay one existing receipt. Its recovery directory was already allocated
 # by the untimed undo. Compare the same native controls in both policies.
-function Measure-PeerReplay {
+function Measure-PeerReplay([switch]$Routes) {
+    $variants=if($Routes){'Desktop','Companion'}else{'Immediate','Notify'}
     $parked=Join-Path $personal 'Lacksan Undo 1\Alpha.bin'
     $marker=[Nav]::SendMessage($list,0x1a2,[intptr](-1),'HeldCopy')
     [Nav]::SelectFile($list,$marker)
     Wait-PeerReveal @('HeldCopy')
     $focus=[PeerGrid]::Focus($peer)
     foreach($trial in 0..20){
-        $order=if($trial%2){'Immediate','Notify'}else{'Notify','Immediate'}
+        $order=if($trial%2){$variants}else{$variants[1,0]}
         foreach($side in $order){
+            $control=if($side -eq 'Companion'){$list}else{$grid}
             $flag=if($side -eq 'Notify'){1}else{2}
             if(![Nav]::SetProp($peer,'Lacksan.Reveal.NotifyOnly',[intptr]$flag)){throw 'Replay policy setup failed'}
             foreach($action in 'Undo','Redo'){
@@ -152,7 +154,7 @@ function Measure-PeerReplay {
                 $labelMs=$null
                 try{
                     $clock.Start()
-                    Send-GridChord $grid $chord
+                    Send-GridChord $control $chord
                     Wait-PeerLabel $peer $label
                     $labelMs=$clock.Elapsed.TotalMilliseconds
                     while($true){
@@ -187,7 +189,7 @@ function Measure-PeerReplay {
     }
     if(![Nav]::SetProp($peer,'Lacksan.Reveal.NotifyOnly',[intptr]2)){throw 'Replay policy reset failed'}
     foreach($metric in 'GridUndoView','GridRedoView'){
-        foreach($side in 'Immediate','Notify'){
+        foreach($side in $variants){
             $a=@($Rows|Where-Object {$_.operation -eq $metric -and $_.variant -eq $side -and $_.trial -gt 0 -and $_.status -eq 'ok'}|ForEach-Object {$_.ms}|Sort-Object)
             if($a.Count -ne 20){throw 'Incomplete replay timings'}
             Write-Host "REPLAY $metric $side n=20 median_ms=$(($a[9]+$a[10])/2) p95_ms=$($a[18])"
@@ -287,6 +289,40 @@ try{
     Wait-PeerLabel $peer 'Copy restored'
     Measure-PeerReplay
 
+    # Reject the source window and a locked file without advancing history.
+    Send-GridChord $sender 0x5a
+    Wait-PeerLabel $sourceFrame 'Different destination'
+    $lock=[IO.File]::Open($dst,'Open','Read','None')
+    try{
+        Send-GridChord $list 0x5a
+        Wait-PeerLabel $peer 'Copy unavailable'
+        Wait-Status 'Copy unavailable'
+    }finally{$lock.Dispose()}
+    if(!(Test-PeerBytes)){throw 'Refused undo changed output'}
+
+    # Hold between verification and publication. Escape belongs to the
+    # requesting visit and the same receipt must remain available for retry.
+    if(![Nav]::SetProp($frames.Rust,'Lacksan.Hold.History',[intptr]1)){throw 'History gate failed'}
+    try{
+        Send-GridChord $list 0x5a
+        Wait-Probe 16
+        Wait-PeerLabel $peer 'Checking files'
+        Send-Key $sender 27
+        Wait-PeerLabel $sourceFrame '1 item'
+        Wait-PeerLabel $peer 'Checking files'
+        Send-Key $list 27
+        Wait-PeerLabel $peer 'Stopping recovery'
+        Wait-Status 'Stopping recovery'
+    }finally{
+        if(![Nav]::SetProp($frames.Rust,'Lacksan.Hold.History',[intptr]2)){throw 'History gate reset failed'}
+        if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr]16)){throw 'History gate release failed'}
+    }
+    Wait-PeerLabel $peer 'Recovery cancelled'
+    Wait-Status 'Recovery cancelled'
+    if(!(Test-PeerBytes)){throw 'Cancelled undo changed output'}
+    Measure-PeerReplay -Routes
+    Write-Host 'HISTORY PASS destination isolation, locked file, local Escape and retry'
+
     # Copy two rows into a nested destination. Narrow the selection *after*
     # Ctrl+C so the test catches implementations that resample at paste time.
     Enter-PeerFolder 'HeldCopy'
@@ -346,16 +382,18 @@ try{
     Wait-PeerLabel $peer '0 copied, 2 skipped'
     Wait-Status '0 copied, 2 skipped'
     if(!(Test-DropBytes)){throw 'Conflict modified output'}
-    Send-GridChord $grid 0x5a
+    Send-GridChord $list 0x5a
     Wait-Status 'Copy undone'
     Wait-PeerLabel $peer 'Copy undone'
     Wait-PeerCount 0
     if([IO.Directory]::GetFileSystemEntries($child).Length){throw 'Keyboard undo left output'}
-    Send-GridChord $grid 0x59
+    Await-View Rust $personal 4
+    Send-GridChord $list 0x59
     Wait-Status 'Copy restored'
     Wait-PeerLabel $peer 'Copy restored'
     Wait-PeerCount 2
     if(!(Test-DropBytes)){throw 'Keyboard redo byte mismatch'}
+    Await-View Rust $personal 4
     Send-GridChord $grid 0x5a
     Wait-Status 'Copy undone'
     Wait-PeerCount 0
