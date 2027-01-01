@@ -242,7 +242,6 @@ try{
     Wait-Status '4 items'
     Test-NestedPeer
     & "$PSScriptRoot/grid-return-test.ps1" -Rows $Rows
-    & "$PSScriptRoot/grid-bridge-test.ps1" -Rows $Rows
     if(![Nav]::SetProp($frames.Rust,'Lacksan.Probe.Release',[intptr](-1))){throw 'Gate reset failed'}
     Hover-Peer
     Post-Grid 0x202 0 $blank
@@ -262,3 +261,5 @@ try{
     if(!$app.HasExited -and $peer){$null=[Nav]::PostMessage($peer,0x10,[intptr]::Zero,[intptr]::Zero)}
     Close-Host $app
 }
+
+& "$PSScriptRoot/grid-bridge-test.ps1" -Base (Join-Path $Lab 'Bridge') -Rows $Rows
