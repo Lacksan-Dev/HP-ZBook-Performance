@@ -327,6 +327,6 @@ try{
     & "$PSScriptRoot/rename-test.ps1" -Fixture $fixture -Rows $Rows
     & "$PSScriptRoot/copy-undo-test.ps1" -Fixture $fixture -Rows $Rows
 }finally{Close-Host $app}
+& "$PSScriptRoot/private-move-test.ps1" -Fixture (Join-Path $fixture 'PrivateMove') -Rows $Rows
 & "$PSScriptRoot/clipboard-test.ps1" -Base (Join-Path $fixture 'ClipboardLab') -Rows $Rows -Prepared $source
 & "$PSScriptRoot/grid-copy-test.ps1" -Base (Join-Path $fixture 'GridCopy') -Rows $Rows -Prepared $source
-& "$PSScriptRoot/private-move-test.ps1" -Fixture (Join-Path $fixture 'PrivateMove') -Rows $Rows

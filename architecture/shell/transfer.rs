@@ -714,7 +714,15 @@ pub mod native {
     }
     type CopyResult = io::Result<CopyOutcome>;
 
+    struct DeferredExport {
+        sequence: u32,
+        bytes: Vec<u8>,
+        started: std::time::Instant,
+        next: std::time::Instant,
+    }
+
     struct Job {
+        deferred: Option<DeferredExport>,
         ticket: Option<Arc<Ticket>>,
         count: usize,
         reply: std::sync::mpsc::Sender<Choice>,
@@ -1405,6 +1413,7 @@ pub mod native {
                         }
                     }
                     self.job = Some(Job {
+                        deferred: None,
                         ticket,
                         count: if exchanging { 0 } else { self.files.len() },
                         track: true,
@@ -1424,7 +1433,7 @@ pub mod native {
             if let Some(task) = &self.recovery {
                 return task.track.then(|| Stage::Recovery(task.gate.label()));
             }
-            if let Some(job) = &self.job {
+            if let Some(job) = &mut self.job {
                 if job.ticket.is_none()
                     && job.progress.waiting.swap(false, Ordering::Acquire)
                     && !job.progress.stop.load(Ordering::Relaxed)
@@ -1436,30 +1445,51 @@ pub mod native {
                         crate::PostMessageW(frame, crate::folder_watch::READY, 0, 0);
                     }
                 }
-                let result = match job.done.try_recv() {
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        let count = if job.count == 0 {
-                            job.progress.imported.load(Ordering::Acquire)
-                        } else {
-                            job.count
-                        };
-                        if count == 0 {
-                            return Some(Stage::Clipboard("Checking clipboard"));
-                        }
-                        return Some(job.progress.status(count));
+                let mut started = std::time::Instant::now();
+                let result = if let Some(retry) = job.deferred.take() {
+                    if job.track
+                        && !job.progress.stop.load(Ordering::Acquire)
+                        && started < retry.next
+                    {
+                        job.deferred = Some(retry);
+                        return Some(Stage::Clipboard("Clipboard busy"));
                     }
-                    outcome => outcome,
+                    started = retry.started;
+                    Ok(Ok(CopyOutcome::Export(retry.sequence, retry.bytes)))
+                } else {
+                    match job.done.try_recv() {
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            let count = if job.count == 0 {
+                                job.progress.imported.load(Ordering::Acquire)
+                            } else {
+                                job.count
+                            };
+                            if count == 0 {
+                                return Some(Stage::Clipboard("Checking clipboard"));
+                            }
+                            return Some(job.progress.status(count));
+                        }
+                        outcome => outcome,
+                    }
                 };
-                unsafe {
-                    KillTimer(frame, TIMER);
-                }
-                let job = self.job.take().unwrap();
                 let stage = match result {
                     Ok(Ok(CopyOutcome::Export(seq, bytes))) => Stage::Clipboard(
                         if job.progress.stop.load(Ordering::Acquire) || !job.track {
                             "Export cancelled"
+                        } else if started.elapsed() >= std::time::Duration::from_secs(1) {
+                            "Clipboard unavailable"
+                        } else if let Some(label) = clipboard::publish(frame, seq, &bytes) {
+                            label
                         } else {
-                            clipboard::publish(frame, seq, &bytes)
+                            // Keep the original sequence and timer. Never sleep on the UI thread.
+                            job.deferred = Some(DeferredExport {
+                                sequence: seq,
+                                bytes,
+                                started,
+                                next: std::time::Instant::now()
+                                    + std::time::Duration::from_millis(20),
+                            });
+                            return Some(Stage::Clipboard("Clipboard busy"));
                         },
                     ),
                     Ok(Ok(CopyOutcome::Refused(label))) => Stage::Clipboard(label),
@@ -1474,6 +1504,10 @@ pub mod native {
                         Stage::Failed
                     }
                 };
+                unsafe {
+                    KillTimer(frame, TIMER);
+                }
+                let job = self.job.take().unwrap();
                 if let Some(t) = job.ticket {
                     t.finish(stage);
                 }

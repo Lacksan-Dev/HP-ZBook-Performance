@@ -83,13 +83,18 @@ function Measure-Export($path){
             $status='setup-failed'
             $clock=[Diagnostics.Stopwatch]::new()
             try{
+                if($side -eq 'Rust'){Choose-Export ([IO.Path]::GetFileName($path))}
                 Reset-TestClipboard
                 $previous=$script:owned
                 $status='failed'
                 $clock.Start()
                 if($side -eq 'Rust'){Send-Transfer 0x8088}else{$item.InvokeVerb('copy')}
                 while([ClipProbe]::GetClipboardSequenceNumber() -eq $previous){
-                    if($clock.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Clipboard export timeout $side"}
+                    if($clock.ElapsedMilliseconds -gt 5000){
+                        $status='timeout'
+                        if($side -eq 'Rust'){Wait-Status 'Files on clipboard'}
+                        throw "Clipboard export timeout $side"
+                    }
                     [System.Windows.Forms.Application]::DoEvents()
                     [Threading.Thread]::Sleep(1)
                 }
@@ -185,6 +190,16 @@ $sample=Join-Path $source $unicode
 [IO.File]::Copy($first,$sample)
 Visit-Transfer $source 9
 Choose-Export $unicode
+Reset-TestClipboard
+if(![ClipProbe]::OpenClipboard([intptr]::Zero)){throw 'Clipboard contention setup failed'}
+try{
+    Send-Transfer 0x8088
+    Wait-Status 'Clipboard busy'
+    if([ClipProbe]::GetClipboardSequenceNumber() -ne $owned){throw 'Busy clipboard changed'}
+}finally{$null=[ClipProbe]::CloseClipboard()}
+Wait-Status 'Files on clipboard'
+Read-Export @($sample)
+Write-Host 'EXPORT PASS contended clipboard retried with original selection'
 Measure-Export $sample
 Reset-TestClipboard
 . "$PSScriptRoot/clipboard-folders-test.ps1"

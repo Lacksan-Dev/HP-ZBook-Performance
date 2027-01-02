@@ -10,8 +10,8 @@ Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
 public static class ClipProbe {
  [DllImport("user32.dll")] public static extern int CountClipboardFormats();
- [DllImport("user32.dll")] static extern bool OpenClipboard(System.IntPtr hwnd);
- [DllImport("user32.dll")] static extern bool CloseClipboard();
+ [DllImport("user32.dll")] public static extern bool OpenClipboard(System.IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern bool CloseClipboard();
  [DllImport("user32.dll")] static extern bool EmptyClipboard();
  public static bool Reset(uint expected){
   if(!OpenClipboard(System.IntPtr.Zero)) return false;

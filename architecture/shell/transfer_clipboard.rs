@@ -286,21 +286,25 @@ impl Drop for Block {
 }
 
 #[cfg(windows)]
-pub(super) fn publish(frame: isize, expected: u32, bytes: &[u8]) -> &'static str {
+pub(super) fn publish(frame: isize, expected: u32, bytes: &[u8]) -> Option<&'static str> {
     // Allocate everything before opening the clipboard. Only the UI thread
     // can commit an export, so worker completion after teardown is harmless.
     let failure = "Clipboard unavailable";
     let effect_name: Vec<_> = "Preferred DropEffect\0".encode_utf16().collect();
     let format = unsafe { RegisterClipboardFormatW(effect_name.as_ptr()) };
     let Some(effect) = Block::new(&1u32.to_le_bytes()) else {
-        return failure;
+        return Some(failure);
     }; // DROPEFFECT_COPY
     let Some(files) = Block::new(bytes) else {
-        return failure;
+        return Some(failure);
     };
     unsafe {
-        if frame == 0 || expected == 0 || format == 0 || OpenClipboard(frame) == 0 {
-            return failure;
+        if frame == 0 || expected == 0 || format == 0 {
+            return Some(failure);
+        }
+        // Only contention before ownership transfer can be retried.
+        if OpenClipboard(frame) == 0 {
+            return None;
         }
         let label = if sequence() != expected {
             "Clipboard changed"
@@ -314,7 +318,7 @@ pub(super) fn publish(frame: isize, expected: u32, bytes: &[u8]) -> &'static str
             "Files on clipboard"
         };
         CloseClipboard();
-        label
+        Some(label)
     }
 }
 
