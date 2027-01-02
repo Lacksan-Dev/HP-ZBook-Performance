@@ -18,6 +18,14 @@ public static class DropRead {
  [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
  [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
  static extern uint DragQueryFileW(IntPtr drop,uint index,StringBuilder path,uint count);
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+ static extern uint GetLongPathNameW(string path,StringBuilder buffer,uint size);
+ public static string Expand(string path){
+  var buffer=new StringBuilder(32768);
+  uint length=GetLongPathNameW(path,buffer,32768);
+  if(length==0 || length>=32768) throw new InvalidOperationException("Fixture path expansion failed");
+  return buffer.ToString();
+ }
  public static string[] TryPaths(){
   if(!OpenClipboard(IntPtr.Zero)) return null;
   try {
@@ -38,17 +46,34 @@ public static class DropRead {
  }
 }
 '@
-function Read-Export([string[]]$paths){
+function Read-Export([string[]]$paths,[string]$sentinel){
     $limit=[Diagnostics.Stopwatch]::StartNew()
     do{
         [System.Windows.Forms.Application]::DoEvents()
         $list=[DropRead]::TryPaths()
-        if($null -ne $list){break}
+        if($null -ne $list){
+            # The old list may still be readable while Shell prepares a new one.
+            if(!$sentinel -or $list.Length -ne 1 -or [DropRead]::Expand($list[0]) -ine $sentinel){break}
+        }
         if($limit.ElapsedMilliseconds -gt 5000){throw 'Clipboard file list unavailable'}
         [Threading.Thread]::Sleep(1)
     }while($true)
     if($list.Length -ne $paths.Length){throw 'Export count mismatch'}
-    foreach($path in $paths){if($list -cnotcontains $path){throw 'Export path mismatch'}}
+    # Compare expanded parents with Windows case rules but preserve the exact
+    # Unicode leaf. No clipboard path outside the fixture is logged.
+    foreach($path in $paths){
+        $leaf=[IO.Path]::GetFileName($path)
+        $matched=$false
+        foreach($entry in $list){
+            if(![string]::Equals([IO.Path]::GetFileName($entry),$leaf,[StringComparison]::Ordinal)){continue}
+            if(![string]::Equals([DropRead]::Expand($entry),[DropRead]::Expand($path),[StringComparison]::OrdinalIgnoreCase)){
+                throw 'Export parent mismatch'
+            }
+            $matched=$true
+            break
+        }
+        if(!$matched){throw 'Export Unicode filename mismatch'}
+    }
     $script:owned=[ClipProbe]::GetClipboardSequenceNumber()
 }
 function Measure-Export($path){
@@ -69,7 +94,7 @@ function Measure-Export($path){
                     [System.Windows.Forms.Application]::DoEvents()
                     [Threading.Thread]::Sleep(1)
                 }
-                Read-Export @($path)
+                Read-Export @($path) $first
                 $clock.Stop()
                 if($side -eq 'Rust'){Wait-Status 'Files on clipboard'}
                 $status='ok'
@@ -85,7 +110,8 @@ function Measure-Export($path){
     }
 }
 # Use an independent fixture so later copy suites see the original input.
-$fixture=Join-Path $Base 'Exchange'
+# TEMP can include an 8.3 alias. Start both producers at the long path.
+$fixture=Join-Path ([DropRead]::Expand($Base)) 'Exchange'
 $source=Join-Path $fixture 'Input'
 $held=Join-Path $fixture 'HeldCopy'
 $target=Join-Path $fixture 'Target'
