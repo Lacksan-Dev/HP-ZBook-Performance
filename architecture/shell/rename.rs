@@ -225,7 +225,7 @@ pub mod native {
     use super::*;
     use crate::{
         address,
-        transfer::native::{Replayed, Scope, Shelf},
+        transfer::native::{MoveMode, Replayed, Scope, Shelf},
         wide, SendMessageW, SetFocus, SetWindowTextW, H,
     };
     use std::{
@@ -423,6 +423,11 @@ pub mod native {
         fn KillTimer(frame: H, id: usize) -> i32;
     }
 
+    pub enum ChangeView {
+        Rename(PathBuf, PathBuf),
+        Move(Vec<PathBuf>),
+    }
+
     enum Update {
         Cut(moves::Cut),
         Moved(moves::Movement),
@@ -571,6 +576,10 @@ pub mod native {
                     return false;
                 }
                 work.gate.cancel();
+                if work.gate.check().is_ok() {
+                    self.notice = Some("Finishing move");
+                    return true;
+                }
             } else if self.cut.is_none() {
                 return false;
             }
@@ -593,8 +602,8 @@ pub mod native {
             }
         }
 
-        pub fn cut(&mut self, frame: H, shelf: &mut Shelf, path: Option<&PathBuf>) {
-            if !shelf.private_move || self.busy() || self.active() {
+        pub fn cut(&mut self, frame: H, shelf: &mut Shelf, paths: Vec<PathBuf>) {
+            if shelf.moves == MoveMode::Off || self.busy() || self.active() {
                 return;
             }
             let Some(scope) = shelf.scope().cloned() else {
@@ -602,12 +611,17 @@ pub mod native {
             };
             shelf.clear_staged();
             self.clear_cut();
-            let Some(path) = path.cloned() else {
-                self.notice = Some("Select one file");
+            let batch = shelf.moves == MoveMode::Batch;
+            if paths.is_empty() || paths.len() > shelf.moves.limit() {
+                self.notice = Some(if batch {
+                    "Select 1 to 32 items"
+                } else {
+                    "Select one file"
+                });
                 return;
-            };
-            self.transfer(frame, "Checking file", move |gate| {
-                let cut = moves::native::capture(&scope, path)?;
+            }
+            self.transfer(frame, "Checking selection", move |gate| {
+                let cut = moves::native::capture(&scope, paths, batch)?;
                 gate.check()?;
                 Ok(Update::Cut(cut))
             });
@@ -617,21 +631,36 @@ pub mod native {
             let Some(cut) = self.cut.clone() else {
                 return false;
             };
-            if self.busy() || self.active() || !shelf.private_move {
+            if self.busy() || self.active() || shelf.moves == MoveMode::Off {
                 return true;
             }
             let Some(scope) = shelf.scope().cloned() else {
                 return true;
             };
             let folder = folder.to_owned();
-            self.transfer(frame, "Moving file", move |gate| {
-                moves::native::paste(&scope, cut, &folder, || {
-                    #[cfg(load_probe)]
-                    if folder.ends_with("HoldMove") {
-                        crate::hold_probe(frame, 21);
-                    }
-                    gate.commit()
-                })
+            self.transfer(frame, "Moving selection", move |gate| {
+                moves::native::paste(
+                    &scope,
+                    cut,
+                    &folder,
+                    || {
+                        #[cfg(load_probe)]
+                        if folder.ends_with("HoldMove") {
+                            crate::hold_probe(frame, 21);
+                        }
+                        gate.commit()
+                    },
+                    || {
+                        #[cfg(load_probe)]
+                        if folder.ends_with("RaceMove") {
+                            crate::hold_probe(frame, 22);
+                        }
+                        #[cfg(load_probe)]
+                        if folder.ends_with("SplitMove") {
+                            crate::hold_probe(frame, 23);
+                        }
+                    },
+                )
                 .map(Update::Moved)
             });
             true
@@ -695,7 +724,7 @@ pub mod native {
             label: H,
             field: H,
             folder: &Path,
-        ) -> Option<(PathBuf, PathBuf, bool)> {
+        ) -> Option<(ChangeView, bool)> {
             let result = match self.work.as_ref()?.done.try_recv() {
                 Ok(result) => {
                     #[cfg(load_probe)]
@@ -715,18 +744,30 @@ pub mod native {
             }
             match result {
                 Ok(Update::Cut(cut)) if work.visible && work.gate.check().is_ok() => {
+                    self.notice = Some(if cut.single_file() {
+                        "1 ready to move"
+                    } else {
+                        "Selection ready to move"
+                    });
                     self.cut = Some(cut);
-                    self.notice = Some("1 ready to move");
                 }
                 Ok(Update::Moved(movement)) => {
                     self.clear_cut();
                     if work.track {
-                        let old = movement.cut.source.clone();
-                        let new = movement.target.clone();
+                        let rows = movement.selected();
+                        self.notice = Some(if movement.cut.single_file() {
+                            "File moved"
+                        } else {
+                            "Selection moved"
+                        });
                         shelf.history.push(Edit::Move(movement));
-                        self.notice = Some("File moved");
-                        return Some((old, new, work.visible));
+                        return Some((ChangeView::Move(rows), work.visible));
                     }
+                }
+                Err(moves::SPLIT) => {
+                    self.clear_cut();
+                    shelf.history.clear();
+                    self.notice = Some(moves::SPLIT);
                 }
                 Err(_) if work.transfer && work.visible && work.gate.check().is_err() => {
                     self.notice = Some("Cut cancelled");
@@ -756,7 +797,10 @@ pub mod native {
                         self.close(label, field, folder);
                     }
                     if work.track {
-                        return Some((draft.original.clone(), next, work.visible));
+                        return Some((
+                            ChangeView::Rename(draft.original.clone(), next),
+                            work.visible,
+                        ));
                     }
                 }
                 Err(message) if work.visible => {

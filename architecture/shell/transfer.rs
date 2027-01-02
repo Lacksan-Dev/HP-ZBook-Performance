@@ -21,7 +21,14 @@ mod tree;
 #[path = "transfer_undo.rs"]
 mod undo;
 
-const LIMIT: usize = 4096;
+pub(crate) const LIMIT: usize = 4096;
+#[cfg(windows)]
+pub(crate) use undo::{relocate as relocate_batch, Failure as MoveFailure};
+
+#[cfg(windows)]
+pub(crate) fn check_move_tree(path: &Path, remaining: &mut usize) -> io::Result<()> {
+    tree::plan(path, remaining, || Ok(())).map(drop)
+}
 
 // Freeze the exact keyboard selection before handing it to another UI thread.
 // A partial native selection read must never stage a smaller batch.
@@ -810,11 +817,27 @@ pub mod native {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum MoveMode {
+        Off,
+        Single,
+        Batch,
+    }
+
+    impl MoveMode {
+        pub(crate) fn limit(self) -> usize {
+            match self {
+                Self::Off => 0,
+                Self::Single => 1,
+                Self::Batch => 32,
+            }
+        }
+    }
+
     pub enum Replayed {
         Move {
-            old: PathBuf,
-            new: PathBuf,
-            selected: PathBuf,
+            paths: Vec<(PathBuf, PathBuf)>,
+            selected: Vec<PathBuf>,
         },
         Paste {
             restored: Vec<PathBuf>,
@@ -844,7 +867,7 @@ pub mod native {
     }
 
     pub struct Shelf {
-        pub(crate) private_move: bool,
+        pub(crate) moves: MoveMode,
         clipboard: ClipboardMode,
         public: Option<PublicSource>,
         scope: Scope,
@@ -861,7 +884,7 @@ pub mod native {
             base: &Path,
             public: Option<&Path>,
             clipboard: ClipboardMode,
-            private_move: bool,
+            moves: MoveMode,
         ) -> Option<Self> {
             let Some(Component::Prefix(p)) = base.components().next() else {
                 return None;
@@ -888,7 +911,11 @@ pub mod native {
                 None => None,
             };
             Some(Self {
-                private_move: private_move && public.is_none() && clipboard == ClipboardMode::Off,
+                moves: if public.is_none() && clipboard == ClipboardMode::Off {
+                    moves
+                } else {
+                    MoveMode::Off
+                },
                 clipboard: if public.is_none() {
                     clipboard
                 } else {
@@ -1006,8 +1033,10 @@ pub mod native {
             if let Ok(Replayed::Rename { resolved, new, .. }) = &result {
                 self.renamed(resolved, &resolved.with_file_name(new.file_name().unwrap()));
             }
-            if let Ok(Replayed::Move { old, new, .. }) = &result {
-                self.renamed(old, new);
+            if let Ok(Replayed::Move { paths, .. }) = &result {
+                for (old, new) in paths {
+                    self.renamed(old, new);
+                }
             }
             finished.track.then_some((finished.direction, result))
         }

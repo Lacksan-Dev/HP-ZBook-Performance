@@ -37,7 +37,7 @@ mod task_events;
 mod tasks;
 mod topology;
 mod transfer;
-use transfer::native::{ClipboardMode, Replayed, Shelf};
+use transfer::native::{ClipboardMode, MoveMode, Replayed, Shelf};
 mod virtual_list;
 use std::rc::Rc;
 use tasks::{Task, SLOTS};
@@ -266,9 +266,16 @@ fn main() {
     }
     let path = args.next().map(PathBuf::from);
     let fixture_grid = copying && args.next_if(|s| s == "--fixture-grid").is_some();
-    let private_move =
-        copying && !fixture_grid && args.next_if(|s| s == "--private-move").is_some();
-    let clipboard = if !copying || fixture_grid || private_move {
+    let moves = if !copying || fixture_grid {
+        MoveMode::Off
+    } else if args.next_if(|s| s == "--private-move").is_some() {
+        MoveMode::Single
+    } else if args.next_if(|s| s == "--private-batch").is_some() {
+        MoveMode::Batch
+    } else {
+        MoveMode::Off
+    };
+    let clipboard = if !copying || fixture_grid || moves != MoveMode::Off {
         ClipboardMode::Off
     } else if args.next_if(|s| s == "--clipboard-folders").is_some() {
         ClipboardMode::Folders
@@ -320,12 +327,7 @@ fn main() {
         }
     }
     let shelf = if copying {
-        let Some(shelf) = Shelf::new(
-            &start,
-            folder_items::shared(&start),
-            clipboard,
-            private_move,
-        ) else {
+        let Some(shelf) = Shelf::new(&start, folder_items::shared(&start), clipboard, moves) else {
             return;
         };
         Some(shelf)
@@ -570,34 +572,36 @@ fn run_frame(
             }
             let mut renamed_row = None;
             if let Some(s) = &mut shelf {
-                if let Some((old, new, visible)) =
+                use rename::native::ChangeView;
+                if let Some((change, visible)) =
                     renaming.poll(frame, s, label, address, history.current())
                 {
-                    let moved = old.parent() != new.parent();
-                    let visible = visible
-                        && (!moved
-                            || (GetFocus() != address
-                                && GetCapture() == 0
-                                && address::read(address) == history.current().to_string_lossy()));
-                    if visible && !moved {
-                        SetFocus(list);
-                    }
-                    if old != new {
-                        if !moved {
-                            history.renamed(&old, &new);
+                    let refresh = visible
+                        && mode == 1
+                        && !dirty
+                        && pending.is_none()
+                        && address_request.is_none()
+                        && !loader.as_ref().is_some_and(|w| w.busy());
+                    match change {
+                        ChangeView::Rename(old, new) => {
+                            if visible {
+                                SetFocus(list);
+                            }
+                            if old != new {
+                                history.renamed(&old, &new);
+                                if refresh {
+                                    renamed_row = Some((old, new));
+                                }
+                            }
                         }
-                        if visible
-                            && mode == 1
-                            && !dirty
-                            && pending.is_none()
-                            && address_request.is_none()
-                            && !loader.as_ref().is_some_and(|w| w.busy())
-                        {
-                            if moved {
+                        ChangeView::Move(rows) => {
+                            if refresh
+                                && GetFocus() != address
+                                && GetCapture() == 0
+                                && address::read(address) == history.current().to_string_lossy()
+                            {
                                 pending = Some(Action::Open(history.current().to_owned()));
-                                restored_selection = Some(vec![new]);
-                            } else {
-                                renamed_row = Some((old, new));
+                                restored_selection = Some(rows);
                             }
                         }
                     }
@@ -622,8 +626,7 @@ fn run_frame(
                         Ok(Replayed::Move { selected, .. }) => {
                             if refresh {
                                 pending = Some(Action::Open(history.current().to_owned()));
-                                restored_selection =
-                                    Some(if redo { vec![selected] } else { vec![] });
+                                restored_selection = Some(if redo { selected } else { vec![] });
                             }
                             if redo {
                                 "Move redone"
@@ -1518,16 +1521,22 @@ fn run_frame(
                         // The probe posts a Ctrl chord to this list only.
                         #[cfg(load_probe)]
                         let ctrl = ctrl || event == 0x8085 || probe_key;
-                        if s.private_move && ctrl && msg[2] == 0x58 {
+                        if s.moves != MoveMode::Off && ctrl && msg[2] == 0x58 {
                             if !destination_failed && msg[3] & (1 << 30) == 0 {
-                                let path = if view.count(list) == 1 {
-                                    paths
-                                        .get(view.selected(list, true))
-                                        .filter(|p| p.parent() == Some(history.current()))
-                                } else {
-                                    None
-                                };
-                                renaming.cut(frame, s, path);
+                                let count = view.count(list);
+                                let rows = (count <= s.moves.limit())
+                                    .then(|| {
+                                        transfer::peer_rows(&paths, count, || {
+                                            view.indices(list, paths.len())
+                                        })
+                                        .ok()
+                                    })
+                                    .flatten()
+                                    .filter(|rows| {
+                                        rows.iter().all(|p| p.parent() == Some(history.current()))
+                                    })
+                                    .unwrap_or_default();
+                                renaming.cut(frame, s, rows);
                             }
                             continue;
                         }

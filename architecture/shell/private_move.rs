@@ -2,26 +2,60 @@
 // navigating and no Windows clipboard ownership or delete-after-copy step.
 use super::{Direction, Edit, FileId, Identity, Journal, Path, PathBuf};
 
+pub(super) const SPLIT: &str = "Move incomplete - inspect folders";
+
+#[derive(Clone)]
+pub(super) struct Item {
+    leaf: String,
+    id: Identity,
+    directory: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct Cut {
-    pub(super) source: PathBuf,
-    id: Identity,
+    source: PathBuf,
+    items: Vec<Item>,
     parents: Vec<FileId>,
+}
+
+impl Cut {
+    pub(super) fn single_file(&self) -> bool {
+        self.items.len() == 1 && !self.items[0].directory
+    }
+
+    fn check_destination(&self, folder: &Path) -> Result<(), &'static str> {
+        if self
+            .items
+            .iter()
+            .any(|item| item.directory && folder.starts_with(self.source.join(&item.leaf)))
+        {
+            return Err("Choose outside selection");
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Movement {
     pub(super) cut: Cut,
-    pub(super) target: PathBuf,
+    target: PathBuf,
     parents: Vec<FileId>,
 }
 
 impl Movement {
+    pub(super) fn selected(&self) -> Vec<PathBuf> {
+        self.cut
+            .items
+            .iter()
+            .map(|item| self.target.join(&item.leaf))
+            .collect()
+    }
+
     fn route(
         &self,
         direction: Direction,
         folder: &Path,
     ) -> Result<(&Path, &Path, &[FileId], &[FileId]), &'static str> {
-        if self.target.parent() != Some(folder) {
+        if self.target != folder {
             return Err("Folder changed");
         }
         let a = &self.cut.source;
@@ -38,13 +72,19 @@ impl<T> Journal<T> {
         &mut self,
         direction: Direction,
         folder: &Path,
-        apply: impl FnOnce(&Path, &Path, Identity, &[FileId], &[FileId]) -> Result<R, &'static str>,
+        apply: impl FnOnce(&Path, &Path, &[Item], &[FileId], &[FileId]) -> Result<R, &'static str>,
     ) -> Result<R, &'static str> {
         let Some(Edit::Move(record)) = self.source(direction).last() else {
             return Err("Move unavailable");
         };
         let (from, to, source_ids, target_ids) = record.route(direction, folder)?;
-        let result = apply(from, to, record.cut.id, source_ids, target_ids)?;
+        let result = match apply(from, to, &record.cut.items, source_ids, target_ids) {
+            Err(SPLIT) => {
+                self.clear();
+                return Err(SPLIT);
+            }
+            other => other?,
+        };
         let edit = self.source(direction).pop().unwrap();
         match direction {
             Direction::Undo => self.undone.push(edit),
@@ -59,10 +99,14 @@ pub(super) mod native {
     use super::*;
     use crate::{
         rename::{
-            native::{file_id, matches_path, move_when_ready},
+            native::{file_id, matches_path, move_exclusive},
             valid,
         },
-        transfer::native::{Replayed, Scope},
+        transfer::{
+            self,
+            native::{Replayed, Scope},
+            MoveFailure,
+        },
     };
     use std::{
         fs::{File, OpenOptions},
@@ -74,9 +118,9 @@ pub(super) mod native {
 
     // Directory guards share reads and writes, but exclude parent replacement.
     // Use attribute access so two chains can hold the same ancestor.
-    fn guard(path: &Path, directory: bool) -> Option<(File, Identity)> {
+    fn guard(path: &Path, directory: bool, moving: bool) -> Option<(File, Identity)> {
         let file = OpenOptions::new()
-            .access_mode(if directory { 0x80 } else { 0x10080 })
+            .access_mode(if moving { 0x10080 } else { 0x80 })
             .share_mode(3)
             .custom_flags(0x02200000)
             .open(path)
@@ -113,7 +157,7 @@ pub(super) mod native {
                 }
                 path.push(part.as_os_str());
             }
-            let (file, id) = guard(&path, true)?;
+            let (file, id) = guard(&path, true, false)?;
             ids.push(id.file);
             pins.push(file);
         }
@@ -124,47 +168,92 @@ pub(super) mod native {
         })
     }
 
-    fn source(scope: &Scope, path: &Path) -> Result<(Folder, File, Identity), &'static str> {
-        let parent = pin(scope, path.parent().ok_or("Source changed")?).ok_or("Source changed")?;
-        let name = path
+    fn open_item(
+        scope: &Scope,
+        parent: &Folder,
+        path: &Path,
+        allow_folder: bool,
+        remaining: &mut usize,
+    ) -> Result<(File, Item), &'static str> {
+        let leaf = path
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| valid(s))
             .ok_or("Invalid name")?;
-        let resolved = parent.path.join(name);
-        if !scope
-            .source(path)
-            .is_some_and(|(actual, directory)| !directory && actual == resolved)
-        {
+        let (actual, directory) = scope.source(path).ok_or("Source changed")?;
+        if actual != parent.path.join(leaf) {
+            return Err("Source changed");
+        }
+        if directory && !allow_folder {
             return Err("Select one file");
         }
-        let (file, id) = guard(&resolved, false).ok_or("Source changed")?;
-        Ok((parent, file, id))
+        let (file, id) = guard(&actual, directory, true).ok_or("Source changed")?;
+        if directory {
+            transfer::check_move_tree(&actual, remaining).map_err(|_| "Check folder contents")?;
+        }
+        Ok((
+            file,
+            Item {
+                leaf: leaf.to_owned(),
+                id,
+                directory,
+            },
+        ))
     }
 
-    pub(in crate::rename) fn capture(scope: &Scope, path: PathBuf) -> Result<Cut, &'static str> {
-        let (parent, _file, id) = source(scope, &path)?;
+    pub(in crate::rename) fn capture(
+        scope: &Scope,
+        paths: Vec<PathBuf>,
+        batch: bool,
+    ) -> Result<Cut, &'static str> {
+        let source = paths
+            .first()
+            .and_then(|p| p.parent())
+            .ok_or("Select items first")?;
+        let parent = pin(scope, source).ok_or("Source changed")?;
+        let mut items: Vec<Item> = Vec::new();
+        let mut remaining = transfer::LIMIT - paths.len();
+        for path in &paths {
+            if path.parent() != Some(source) {
+                return Err("Source changed");
+            }
+            let (_file, item) = open_item(scope, &parent, path, batch, &mut remaining)?;
+            if items.iter().any(|s| s.id.file == item.id.file) {
+                return Err("Duplicate selection");
+            }
+            items.push(item);
+        }
         Ok(Cut {
-            source: path,
-            id,
+            source: source.to_owned(),
+            items,
             parents: parent.ids,
         })
     }
 
+    struct Route<'a> {
+        from: &'a Path,
+        to: &'a Path,
+        source_ids: &'a [FileId],
+        target_ids: Option<&'a [FileId]>,
+    }
     fn relocate(
         scope: &Scope,
-        from: &Path,
-        to: &Path,
-        id: Identity,
-        source_ids: &[FileId],
-        target_ids: Option<&[FileId]>,
+        route: Route<'_>,
+        items: &[Item],
         commit: impl FnOnce() -> Result<(), &'static str>,
-    ) -> Result<(Folder, PathBuf, PathBuf), &'static str> {
-        let (parent, file, current) = source(scope, from).map_err(|_| "Source changed")?;
-        if id != current || parent.ids != source_ids {
+        after_first: impl FnOnce(),
+    ) -> Result<(Folder, Vec<(PathBuf, PathBuf)>), &'static str> {
+        let Route {
+            from,
+            to,
+            source_ids,
+            target_ids,
+        } = route;
+        let parent = pin(scope, from).ok_or("Source changed")?;
+        if parent.ids != source_ids {
             return Err("Source changed");
         }
-        let dest = pin(scope, to.parent().ok_or("Folder changed")?).ok_or("Folder changed")?;
+        let dest = pin(scope, to).ok_or("Folder changed")?;
         if target_ids.is_some_and(|expected| expected != dest.ids)
             || dest.ids.first() != parent.ids.first()
         {
@@ -173,14 +262,53 @@ pub(super) mod native {
         if parent.ids.last() == dest.ids.last() {
             return Err("Choose another folder");
         }
-        let name = from.file_name().ok_or("Invalid name")?;
-        if to.file_name() != Some(name) {
-            return Err("Invalid name");
+        let mut moves = Vec::with_capacity(items.len());
+        let mut remaining = transfer::LIMIT - items.len();
+        for item in items {
+            if item.directory && dest.ids.contains(&item.id.file) {
+                return Err("Choose outside selection");
+            }
+            let (file, current) =
+                open_item(scope, &parent, &from.join(&item.leaf), true, &mut remaining)?;
+            if current.id != item.id || current.directory != item.directory {
+                return Err("Source changed");
+            }
+            let target = dest.path.join(&item.leaf);
+            match target.symlink_metadata() {
+                Ok(_) => return Err("Name exists"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err("Folder changed"),
+            }
+            moves.push((file, parent.path.join(&item.leaf), target));
         }
-        let original = parent.path.join(name);
-        let target = dest.path.join(name);
-        move_when_ready(file.as_raw_handle() as isize, &target, commit)?;
-        Ok((dest, original, target))
+        // One cancellation point for the entire set. Keep all handles alive
+        // through final path checks and reverse compensation on any failure.
+        commit()?;
+        let mut first = Some(after_first);
+        transfer::relocate_batch(
+            &moves,
+            || {
+                moves
+                    .iter()
+                    .all(|(file, _, path)| matches_path(file.as_raw_handle() as isize, path))
+            },
+            |file, path| {
+                move_exclusive(file.as_raw_handle() as isize, path)?;
+                if let Some(probe) = first.take() {
+                    probe();
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| match e {
+            MoveFailure::Split => SPLIT,
+            MoveFailure::Reverted("Copy changed") => "Source changed",
+            MoveFailure::Reverted(reason) => reason,
+        })?;
+        Ok((
+            dest,
+            moves.into_iter().map(|(_, old, new)| (old, new)).collect(),
+        ))
     }
 
     pub(in crate::rename) fn paste(
@@ -188,20 +316,19 @@ pub(super) mod native {
         cut: Cut,
         folder: &Path,
         commit: impl FnOnce() -> Result<(), &'static str>,
+        after_first: impl FnOnce(),
     ) -> Result<Movement, &'static str> {
-        let target = folder.join(cut.source.file_name().ok_or("Invalid name")?);
-        let (dest, _, _) = relocate(
-            scope,
-            &cut.source,
-            &target,
-            cut.id,
-            &cut.parents,
-            None,
-            commit,
-        )?;
+        cut.check_destination(folder)?;
+        let route = Route {
+            from: &cut.source,
+            to: folder,
+            source_ids: &cut.parents,
+            target_ids: None,
+        };
+        let (dest, _) = relocate(scope, route, &cut.items, commit, after_first)?;
         Ok(Movement {
             cut,
-            target,
+            target: folder.to_owned(),
             parents: dest.ids,
         })
     }
@@ -213,12 +340,17 @@ pub(super) mod native {
         direction: Direction,
         commit: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Replayed, &'static str> {
-        history.replay_move(direction, folder, |from, to, id, src, dst| {
-            let (_, old, new) = relocate(scope, from, to, id, src, Some(dst), commit)?;
+        history.replay_move(direction, folder, |from, to, items, src, dst| {
+            let route = Route {
+                from,
+                to,
+                source_ids: src,
+                target_ids: Some(dst),
+            };
+            let (_, paths) = relocate(scope, route, items, commit, || {})?;
             Ok(Replayed::Move {
-                old,
-                new,
-                selected: to.to_owned(),
+                paths,
+                selected: items.iter().map(|item| to.join(&item.leaf)).collect(),
             })
         })
     }
@@ -229,18 +361,55 @@ mod tests {
     use super::*;
     fn movement() -> Movement {
         let cut = Cut {
-            source: "A/item".into(),
-            id: Identity {
-                file: FileId::default(),
-                created: 9,
-            },
+            source: "A".into(),
+            items: vec![Item {
+                leaf: "item".into(),
+                directory: false,
+                id: Identity {
+                    file: FileId::default(),
+                    created: 9,
+                },
+            }],
             parents: vec![FileId::default()],
         };
         Movement {
             cut,
-            target: "B/item".into(),
+            target: "B".into(),
             parents: vec![FileId::default(); 2],
         }
+    }
+    #[test]
+    fn folder_selection_refuses_descendants_and_preserves_all_leaf_names() {
+        let mut record = movement();
+        assert!(record.cut.single_file());
+        record.cut.items.push(Item {
+            leaf: "Pack".into(),
+            directory: true,
+            id: record.cut.items[0].id,
+        });
+        assert!(!record.cut.single_file());
+        assert_eq!(
+            record.selected(),
+            vec![PathBuf::from("B/item"), PathBuf::from("B/Pack")]
+        );
+        for path in ["A/Pack", "A/Pack/sub"] {
+            assert!(record.cut.check_destination(Path::new(path)).is_err());
+        }
+        assert!(record.cut.check_destination(Path::new("A/Pack2")).is_ok());
+    }
+    #[test]
+    fn failed_compensation_invalidates_both_history_stacks() {
+        let mut journal = Journal::<usize>::default();
+        journal.paste(1);
+        journal.push(Edit::Move(movement()));
+        journal
+            .replay_move(Direction::Undo, Path::new("B"), |_, _, _, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(
+            journal.replay_move::<()>(Direction::Redo, Path::new("B"), |_, _, _, _, _| Err(SPLIT)),
+            Err(SPLIT)
+        );
+        assert!(journal.done.is_empty() && journal.undone.is_empty());
     }
     #[test]
     fn move_history_retries_both_directions_in_destination_only() {
@@ -258,10 +427,10 @@ mod tests {
             journal
                 .replay_move(dir, Path::new("B"), |from, to, id, src, dst| {
                     let undo = dir == Direction::Undo;
-                    assert_eq!(from, Path::new(if undo { "B/item" } else { "A/item" }));
-                    assert_eq!(to, Path::new(if undo { "A/item" } else { "B/item" }));
+                    assert_eq!(from, Path::new(if undo { "B" } else { "A" }));
+                    assert_eq!(to, Path::new(if undo { "A" } else { "B" }));
                     assert_eq!((src.len(), dst.len()), if undo { (2, 1) } else { (1, 2) });
-                    assert_eq!(id.created, 9);
+                    assert_eq!(id[0].id.created, 9);
                     Ok(())
                 })
                 .unwrap();

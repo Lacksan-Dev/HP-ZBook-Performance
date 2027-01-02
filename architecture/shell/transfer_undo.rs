@@ -19,14 +19,14 @@ fn eligible(requested: usize, captured: usize, report: super::Report) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Failure {
+pub(crate) enum Failure {
     Reverted(&'static str),
     Split,
 }
 
 // All handles remain pinned until both the move and any compensation finish.
 // Attempt every rollback even if a competing name blocks one of them.
-pub(super) fn relocate<T>(
+pub(crate) fn relocate<T>(
     moves: &[(T, PathBuf, PathBuf)],
     verify: impl FnOnce() -> bool,
     mut apply: impl FnMut(&T, &Path) -> Result<(), &'static str>,
