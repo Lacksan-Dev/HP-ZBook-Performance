@@ -187,3 +187,4 @@ Visit-Transfer $source 9
 Choose-Export $unicode
 Measure-Export $sample
 Reset-TestClipboard
+. "$PSScriptRoot/clipboard-folders-test.ps1"

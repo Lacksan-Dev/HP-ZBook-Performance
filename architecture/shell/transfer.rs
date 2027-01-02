@@ -813,6 +813,7 @@ pub mod native {
         Off,
         Import,
         Exchange,
+        Folders,
     }
 
     enum CopyRoute {
@@ -1149,7 +1150,11 @@ pub mod native {
             count: usize,
             indices: impl FnOnce() -> Vec<usize>,
         ) {
-            if self.clipboard != ClipboardMode::Exchange || self.scope().is_none() {
+            if !matches!(
+                self.clipboard,
+                ClipboardMode::Exchange | ClipboardMode::Folders
+            ) || self.scope().is_none()
+            {
                 return;
             }
             let seq = clipboard::sequence();
@@ -1179,6 +1184,7 @@ pub mod native {
                 return;
             }
             self.stage = Some(Stage::Failed);
+            let folders = self.clipboard == ClipboardMode::Folders;
             let exchanging = matches!(route, CopyRoute::Clipboard(..) | CopyRoute::Export(..));
             if !exchanging && self.files.is_empty() {
                 self.stage = Some(Stage::SelectFiles);
@@ -1220,17 +1226,25 @@ pub mod native {
                 #[cfg(load_probe)]
                 crate::gate(frame, &dest, true);
                 if let CopyRoute::Export(base, seq, paths) = &route {
-                    return Ok(match clipboard::prepare(base, &root, paths, &shared.stop) {
-                        Some(bytes) => CopyOutcome::Export(*seq, bytes),
-                        None => CopyOutcome::Refused(if shared.stop.load(Ordering::Acquire) {
-                            "Export cancelled"
-                        } else {
-                            "Check selected files"
-                        }),
-                    });
+                    return Ok(
+                        match clipboard::prepare(base, &root, paths, &shared.stop, folders) {
+                            Some(bytes) => CopyOutcome::Export(*seq, bytes),
+                            None => CopyOutcome::Refused(if shared.stop.load(Ordering::Acquire) {
+                                "Export cancelled"
+                            } else {
+                                "Check selected files"
+                            }),
+                        },
+                    );
                 }
                 let files = if let CopyRoute::Clipboard(base, seq) = &route {
-                    match clipboard::read(*seq, base, &root, &shared.stop) {
+                    match clipboard::read(
+                        *seq,
+                        base,
+                        &root,
+                        &shared.stop,
+                        folders.then_some(dest.as_path()),
+                    ) {
                         Ok(rows) => {
                             shared.imported.store(rows.len(), Ordering::Release);
                             rows

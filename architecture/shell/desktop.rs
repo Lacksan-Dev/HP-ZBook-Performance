@@ -268,6 +268,8 @@ fn main() {
     let fixture_grid = copying && args.next_if(|s| s == "--fixture-grid").is_some();
     let clipboard = if !copying || fixture_grid {
         ClipboardMode::Off
+    } else if args.next_if(|s| s == "--clipboard-folders").is_some() {
+        ClipboardMode::Folders
     } else if args.next_if(|s| s == "--clipboard-exchange").is_some() {
         ClipboardMode::Exchange
     } else if args.next_if(|s| s == "--clipboard-import").is_some() {

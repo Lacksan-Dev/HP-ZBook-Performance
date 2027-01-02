@@ -120,19 +120,23 @@ function Test-Tree($dir){
     }catch [IO.IOException]{return $false}
     return $true
 }
-function Test-PartialTree {
+function Test-PartialTree([switch]$FromClipboard) {
     $parent=Join-Path $fixture 'Interrupted'
     $nested=Join-Path $parent 'Pending\child'
     $output=Join-Path $fixture 'Rollback'
     $null=[IO.Directory]::CreateDirectory($nested)
     $null=[IO.Directory]::CreateDirectory($output)
     [IO.File]::WriteAllText((Join-Path $nested 'HeldLeaf.bin'),'partial')
-    Visit-Transfer $parent 1
-    [Nav]::SelectFile($lists.Rust,[intptr]::Zero)
-    Send-Transfer 0x301
-    Wait-Status '1 ready to paste'
+    if($FromClipboard){
+        Stage-ClipboardTree $parent 'Pending'
+    }else{
+        Visit-Transfer $parent 1
+        [Nav]::SelectFile($lists.Rust,[intptr]::Zero)
+        Send-Transfer 0x301
+        Wait-Status '1 ready to paste'
+    }
     Visit-Transfer $output 0
-    Send-Transfer 0x302
+    if($FromClipboard){Send-Transfer 0x8087}else{Send-Transfer 0x302}
     Wait-Probe 6
     if([IO.Directory]::Exists((Join-Path $output 'Pending')) -or
         [IO.Directory]::GetFiles($output,'HeldLeaf.bin',[IO.SearchOption]::AllDirectories).Length -ne 1){
@@ -149,6 +153,7 @@ function Test-PartialTree {
 }
 function Measure-Copy($kind,$prepared,$count){
     $shell=New-Object -ComObject Shell.Application
+    $clipboardTree=$kind -eq 'ClipboardTree'
     $items=$shell.NameSpace($prepared).Items()
     if($items.Count -ne $count){throw 'Copy reference source mismatch'}
     foreach($trial in 0..10){
@@ -156,6 +161,7 @@ function Measure-Copy($kind,$prepared,$count){
         foreach($side in $order){
             $dest=Join-Path $fixture "$kind-$side-$trial"
             $null=[IO.Directory]::CreateDirectory($dest)
+            if($clipboardTree){Stage-ClipboardTree $prepared 'Bundle'}
             # Keep a live preview watching the destination on both sides.
             $keepBoth=$kind -eq 'CopyKeep'
             if($keepBoth){
@@ -171,18 +177,21 @@ function Measure-Copy($kind,$prepared,$count){
                     if(![Nav]::SetProp($frames.Rust,"Lacksan.Copy.$phase",[intptr](-1))){throw 'Copy probe reset failed'}
                 }
             }
+            if($clipboardTree -and [ClipProbe]::GetClipboardSequenceNumber() -ne $owned){throw 'Clipboard changed before paste'}
             $timer=[Diagnostics.Stopwatch]::StartNew()
             try{
                 if($side -eq 'Rust'){
-                    if($kind -eq 'ClipboardCopy'){Send-Transfer 0x8087}else{Send-Transfer 0x302}
+                    if($clipboardTree -or $kind -eq 'ClipboardCopy'){Send-Transfer 0x8087}else{Send-Transfer 0x302}
                     if($keepBoth){Answer-Conflict 6}
+                }elseif($clipboardTree){
+                    $folder.Self.InvokeVerb('paste')
                 }elseif($keepBoth){
                     $folder.CopyHere($items,0x41c) # FOF_RENAMEONCOLLISION plus existing flags
                 }else{$folder.CopyHere($items,0x414)}
                 while($true){
                     if($keepBoth){
                         if(Test-Keep $dest){break}
-                    }elseif($kind -eq 'CopyTree'){
+                    }elseif($clipboardTree -or $kind -eq 'CopyTree'){
                         if(Test-Tree $dest){break}
                     }elseif(Test-Bytes $dest){break}
                     if($timer.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Copy parity timeout $side"}
@@ -190,6 +199,10 @@ function Measure-Copy($kind,$prepared,$count){
                 }
                 $timer.Stop()
                 if($side -eq 'Rust'){Wait-Status "$count copied"}
+                if($clipboardTree){
+                    Read-Export @((Join-Path $prepared 'Bundle'))
+                    if(!(Test-Tree $prepared)){throw 'Clipboard tree source changed'}
+                }
                 if($measurePhases){
                     foreach($phase in $phases){
                         $us=[Nav]::GetProp($frames.Rust,"Lacksan.Copy.$phase").ToInt64()-1

@@ -37,12 +37,36 @@ fn decode(bytes: &[u8]) -> Option<Vec<String>> {
     None
 }
 
+enum Policy<'a> {
+    Files,
+    ExportFolders,
+    ImportFolders(&'a Path),
+}
+
+// Check the complete selection before handing off any paths. A later paste
+// builds a fresh plan because CF_HDROP names refer to live objects.
+fn check_trees(folders: &[PathBuf], mut remaining: usize, stop: &AtomicBool) -> Option<()> {
+    for folder in folders {
+        super::tree::plan(folder, &mut remaining, || {
+            if stop.load(Ordering::Acquire) {
+                Err(std::io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        })
+        .ok()?;
+    }
+    Some(())
+}
+
 fn validate(
     base: &Path,
     root: &Path,
     names: Vec<String>,
     stop: &AtomicBool,
+    policy: Policy,
 ) -> Option<Vec<PathBuf>> {
+    let mut folders = Vec::new();
     let mut unique = HashSet::new();
     let mut files = Vec::with_capacity(names.len());
     for name in names {
@@ -65,13 +89,36 @@ fn validate(
             file.push(part);
         }
         // Reject alternate spelling before inspecting even one component on disk.
-        if display.as_os_str() != path.as_os_str()
-            || checked(root, &file, false).ok()? != file
-            || !unique.insert(file.clone())
+        if display.as_os_str() != path.as_os_str() || file == root || !unique.insert(file.clone()) {
+            return None;
+        }
+        let (resolved, directory) = super::inspect(root, &file).ok()?;
+        if resolved != file {
+            return None;
+        }
+        if directory {
+            if matches!(policy, Policy::Files) {
+                return None;
+            }
+            folders.push(file.clone());
+        }
+        files.push(file);
+    }
+    if !folders.is_empty() {
+        // A nested root would be copied twice. Check both selection orders.
+        if files
+            .iter()
+            .any(|p| p.ancestors().skip(1).any(|parent| unique.contains(parent)))
         {
             return None;
         }
-        files.push(file);
+        if let Policy::ImportFolders(dest) = policy {
+            let dest = checked(root, dest, true).ok()?;
+            if folders.iter().any(|folder| dest.starts_with(folder)) {
+                return None;
+            }
+        }
+        check_trees(&folders, LIMIT.checked_sub(files.len())?, stop)?;
     }
     (!files.is_empty()).then_some(files)
 }
@@ -139,12 +186,14 @@ pub(super) fn read(
     base: &Path,
     root: &Path,
     stop: &AtomicBool,
+    folder_destination: Option<&Path>,
 ) -> Result<Vec<PathBuf>, &'static str> {
     if stop.load(Ordering::Acquire) {
         return Err("Stopped, 0 copied");
     }
     let bytes = snapshot(expected)?;
-    let files = decode(&bytes).and_then(|names| validate(base, root, names, stop));
+    let policy = folder_destination.map_or(Policy::Files, Policy::ImportFolders);
+    let files = decode(&bytes).and_then(|names| validate(base, root, names, stop, policy));
     if stop.load(Ordering::Acquire) {
         return Err("Stopped, 0 copied");
     }
@@ -183,10 +232,16 @@ pub(super) fn prepare(
     root: &Path,
     paths: &[PathBuf],
     stop: &AtomicBool,
+    folders: bool,
 ) -> Option<Vec<u8>> {
     let bytes = encode(paths)?;
     // Use exactly the import policy on the actual wire representation.
-    validate(base, root, decode(&bytes)?, stop)?;
+    let policy = if folders {
+        Policy::ExportFolders
+    } else {
+        Policy::Files
+    };
+    validate(base, root, decode(&bytes)?, stop, policy)?;
     Some(bytes)
 }
 
@@ -275,12 +330,12 @@ mod tests {
             std::fs::write(f, b"data").unwrap();
         }
         let stop = AtomicBool::new(false);
-        let bytes = prepare(root, root, &files, &stop).unwrap();
+        let bytes = prepare(root, root, &files, &stop, false).unwrap();
         assert_eq!(&bytes[..4], &20u32.to_le_bytes());
         assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
         assert!(bytes.ends_with(&[0; 4]));
         assert_eq!(
-            validate(root, root, decode(&bytes).unwrap(), &stop).unwrap(),
+            validate(root, root, decode(&bytes).unwrap(), &stop, Policy::Files).unwrap(),
             files
         );
         for bad in [
@@ -289,10 +344,10 @@ mod tests {
             files[0].clone(),
             root.with_file_name("other"),
         ] {
-            assert!(prepare(root, root, &[files[0].clone(), bad], &stop).is_none());
+            assert!(prepare(root, root, &[files[0].clone(), bad], &stop, false).is_none());
         }
         stop.store(true, Ordering::Release);
-        assert!(prepare(root, root, &files, &stop).is_none());
+        assert!(prepare(root, root, &files, &stop, false).is_none());
     }
     #[test]
     fn export_rejects_truncation_injection_and_oversized_lists() {
@@ -353,7 +408,7 @@ mod tests {
         std::fs::write(&file, b"test").unwrap();
         let name = file.to_str().unwrap().to_owned();
         let stop = AtomicBool::new(false);
-        let check = |names| validate(root, root, names, &stop);
+        let check = |names| validate(root, root, names, &stop, Policy::Files);
         assert_eq!(check(vec![name.clone()]).unwrap(), [file.clone()]);
         for bad in [
             file,
@@ -368,5 +423,109 @@ mod tests {
         }
         stop.store(true, Ordering::Release);
         assert!(check(vec![name]).is_none());
+    }
+    #[test]
+    fn folder_exchange_round_trips_mixed_roots_and_empty_children() {
+        use std::fs;
+        let fixture = super::super::tests::Fixture::new();
+        let root = &fixture.0;
+        let stop = AtomicBool::new(false);
+        let dest = root.join("out");
+        let folder = root.join("資料");
+        let file = root.join("read me");
+        fs::create_dir_all(folder.join("empty")).unwrap();
+        fs::write(folder.join("nested"), [0, 255]).unwrap();
+        fs::write(&file, b"read").unwrap();
+        let paths = [file, folder];
+        let bytes = prepare(root, root, &paths, &stop, true).unwrap();
+        let names = decode(&bytes).unwrap();
+        assert!(validate(root, root, names.clone(), &stop, Policy::Files).is_none());
+        let rows = validate(root, root, names, &stop, Policy::ImportFolders(&dest)).unwrap();
+        assert_eq!(rows, paths);
+        let report = super::super::batch(
+            root,
+            &rows,
+            &dest,
+            &super::super::Progress::default(),
+            |from, to, _| fs::copy(from, to).map(|_| ()),
+        )
+        .unwrap();
+        assert_eq!(report.copied, 2);
+        assert!(dest.join("資料").join("empty").is_dir());
+        assert_eq!(
+            fs::read(dest.join("資料").join("nested")).unwrap(),
+            [0, 255]
+        );
+        assert_eq!(fs::read(dest.join("read me")).unwrap(), b"read");
+    }
+
+    #[test]
+    fn reject_root_overlap_and_recursive_destination_before_first_write() {
+        let fixture = super::super::tests::Fixture::new();
+        let root = &fixture.0;
+        let stop = AtomicBool::new(false);
+        let parent = root.join("tree");
+        let child = parent.join("child");
+        let first = root.join("first");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(&first, b"first").unwrap();
+        for paths in [
+            vec![root.clone()],
+            vec![parent.clone(), child.clone()],
+            vec![child.clone(), parent.clone()],
+        ] {
+            assert!(prepare(root, root, &paths, &stop, true).is_none());
+        }
+        let names = decode(&encode(&[first, parent.clone()]).unwrap()).unwrap();
+        for dest in [&parent, &child] {
+            assert!(validate(
+                root,
+                root,
+                names.clone(),
+                &stop,
+                Policy::ImportFolders(dest)
+            )
+            .is_none());
+        }
+        assert_eq!(std::fs::read_dir(&child).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn all_clipboard_folders_share_one_budget_and_cancel_flag() {
+        let fixture = super::super::tests::Fixture::new();
+        let root = &fixture.0;
+        let stop = AtomicBool::new(false);
+        let folders = [root.join("a"), root.join("b")];
+        for dir in &folders {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::create_dir(dir.join("empty")).unwrap();
+            std::fs::write(dir.join("file"), b"x").unwrap();
+        }
+        assert!(check_trees(&folders, 4, &stop).is_some());
+        assert!(check_trees(&folders, 3, &stop).is_none());
+        stop.store(true, Ordering::Release);
+        assert!(check_trees(&folders, 4, &stop).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_nested_link_on_export_and_fresh_import() {
+        let fixture = super::super::tests::Fixture::new();
+        let root = &fixture.0;
+        let stop = AtomicBool::new(false);
+        let dir = root.join("tree");
+        std::fs::create_dir(&dir).unwrap();
+        let paths = [dir.clone()];
+        let bytes = prepare(root, root, &paths, &stop, true).unwrap();
+        std::os::unix::fs::symlink(root.join("out"), dir.join("link")).unwrap();
+        assert!(prepare(root, root, &paths, &stop, true).is_none());
+        assert!(validate(
+            root,
+            root,
+            decode(&bytes).unwrap(),
+            &stop,
+            Policy::ImportFolders(&root.join("out"))
+        )
+        .is_none());
     }
 }
