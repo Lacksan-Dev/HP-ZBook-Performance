@@ -248,6 +248,19 @@ fn folder_status(
 fn main() {
     let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
     let mut args = std::env::args_os().skip(1).peekable();
+    // Explicit recovery is headless and accepts only one absolute local fixture.
+    if args.next_if(|s| s == "--recover-batch").is_some() {
+        let result = (|| {
+            let path = PathBuf::from(args.next().ok_or(3)?);
+            if !path.is_absolute() || args.next().is_some() {
+                return Err(3);
+            }
+            let base = std::path::absolute(path).map_err(|_| 3)?;
+            let shelf = Shelf::new(&base, None, ClipboardMode::Off, MoveMode::Journal).ok_or(3)?;
+            rename::recover(shelf.scope().ok_or(3)?)
+        })();
+        std::process::exit(result.err().unwrap_or(0));
+    }
     let profile = if args.peek().is_some_and(|s| s == "--profile") {
         args.next();
         Some(PathBuf::from(args.next().unwrap_or_default()))
@@ -272,6 +285,8 @@ fn main() {
         MoveMode::Single
     } else if args.next_if(|s| s == "--private-batch").is_some() {
         MoveMode::Batch
+    } else if args.next_if(|s| s == "--journal-batch").is_some() {
+        MoveMode::Journal
     } else {
         MoveMode::Off
     };
@@ -330,6 +345,9 @@ fn main() {
         let Some(shelf) = Shelf::new(&start, folder_items::shared(&start), clipboard, moves) else {
             return;
         };
+        if moves == MoveMode::Journal && !shelf.scope().is_some_and(rename::journal_absent) {
+            std::process::exit(3);
+        }
         Some(shelf)
     } else {
         None

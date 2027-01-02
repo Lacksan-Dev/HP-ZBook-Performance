@@ -55,6 +55,8 @@ struct Identity {
 
 #[path = "private_move.rs"]
 mod moves;
+#[cfg(windows)]
+pub(crate) use moves::recovery::{journal_absent, recover};
 
 struct Change {
     before: PathBuf,
@@ -241,7 +243,12 @@ pub mod native {
     extern "system" {
         fn GetFileInformationByHandleEx(file: H, class: u32, info: *mut FileId, size: u32) -> i32;
         fn GetFinalPathNameByHandleW(file: H, buf: *mut u16, len: u32, flags: u32) -> u32;
-        fn SetFileInformationByHandle(file: H, class: u32, info: *const u8, size: u32) -> i32;
+        pub(super) fn SetFileInformationByHandle(
+            file: H,
+            class: u32,
+            info: *const u8,
+            size: u32,
+        ) -> i32;
     }
 
     // FILE_RENAME_INFO with a variable-length UTF-16 tail.
@@ -611,7 +618,7 @@ pub mod native {
             };
             shelf.clear_staged();
             self.clear_cut();
-            let batch = shelf.moves == MoveMode::Batch;
+            let batch = matches!(shelf.moves, MoveMode::Batch | MoveMode::Journal);
             if paths.is_empty() || paths.len() > shelf.moves.limit() {
                 self.notice = Some(if batch {
                     "Select 1 to 32 items"
@@ -654,6 +661,10 @@ pub mod native {
                         #[cfg(load_probe)]
                         if folder.ends_with("RaceMove") {
                             crate::hold_probe(frame, 22);
+                        }
+                        #[cfg(load_probe)]
+                        if folder.ends_with("CrashMove") {
+                            crate::hold_probe(frame, 24);
                         }
                         #[cfg(load_probe)]
                         if folder.ends_with("SplitMove") {

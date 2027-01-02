@@ -749,7 +749,8 @@ pub mod native {
     // Workers may validate paths without access to mutable frame state.
     #[derive(Clone)]
     pub(crate) struct Scope {
-        base: PathBuf,
+        pub(crate) base: PathBuf,
+        pub(crate) journal: bool,
         pub(super) root: PathBuf,
     }
     #[derive(Debug, PartialEq, Eq)]
@@ -822,6 +823,7 @@ pub mod native {
         Off,
         Single,
         Batch,
+        Journal,
     }
 
     impl MoveMode {
@@ -829,7 +831,7 @@ pub mod native {
             match self {
                 Self::Off => 0,
                 Self::Single => 1,
-                Self::Batch => 32,
+                Self::Batch | Self::Journal => 32,
             }
         }
     }
@@ -924,6 +926,7 @@ pub mod native {
                 public,
                 scope: Scope {
                     base: base.to_owned(),
+                    journal: moves == MoveMode::Journal,
                     root,
                 },
                 files: vec![],

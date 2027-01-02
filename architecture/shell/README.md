@@ -162,6 +162,24 @@ Each root moves by exclusive handle rename. The batch can be visible in stages. 
 
 The hosted probe creates a collision after the first rename and also tests a competing entry at the rollback path. Separate `BatchMove` rows in `navigation.csv` compare a loose 4 KiB file and a folder containing an empty directory and a nested 4 KiB file with Shell.Application `MoveHere`. Timing runs from paste dispatch or COM invocation through source disappearance and exact tree and byte parity. Setup and subsequent list selection checks are excluded. Trial zero warms each side, then ten pairs alternate order. This measures Shell API work and filesystem observation. Explorer window timings remain separate.
 
+### Recovering interrupted moves
+
+Use `desktop.exe --copy-lab "C:\Lab\Disposable" --journal-batch` for the same mixed moves with process-exit recovery. Reserve `.lacksan-move-v1` at the fixture root. Use one preview and a dedicated trusted fixture. The worker acquires this file exclusively and flushes relative names, file identities, creation times, types and both parent chains before the first rename. Paste, undo and redo each record their own direction. Successful completion or full compensation retires the record by handle. Existing records block opening a new journaled preview.
+
+If the process exits mid-move or rollback is blocked, close the preview and explicitly run `desktop.exe --recover-batch "C:\Lab\Disposable"`. Use `Start-Process -Wait -PassThru` to inspect the exit code. Recovery restores the state before the interrupted operation, even if all renames completed before journal retirement. It verifies all roots before moving any, skips originals already back in place and retries in reverse order. A competing original blocks recovery. Preserve it separately before retrying. Repeated recovery after success returns 2.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Original roots restored and journal retired |
+| 2 | Journal absent |
+| 3 | Invalid input, busy, damaged or unreadable journal |
+| 4 | Parent or root changed, name blocked or rename failed |
+| 5 | Journal retirement failed |
+
+This handles process interruption only. A torn record is refused. The checksum detects accidental corruption and provides no authentication. Use trusted fixtures only. Power loss, adversarial writers and changes inside a selected directory remain outside the guarantee. Discard a damaged disposable fixture after inspection. The journal remains local and the test artifact contains timings only.
+
+Hosted `JournalMove` trials repeat the `BatchMove` workload and parity checks against Shell.Application with the flush inside the measured interval. Separate untimed probes stop the held preview after one root moves, reject a busy or damaged journal and a substituted parent, and retry a blocked rollback without overwriting competitors.
+
 ## Experimental file copy
 
 Use `desktop.exe --copy-lab "C:\Lab\Disposable"` only with a dedicated, existing test folder on a fixed local drive. Ordinary launches and per-monitor sessions leave file copying disabled. In the file list select ordinary files or folders, press Ctrl+C, visit a folder inside the same tree, then press Ctrl+V. The private selection holds paths in that frame only and leaves the Windows clipboard alone. Files are read at paste time. Press Escape in the file list to stop the active batch. Completed copies remain. The next key or click dismisses the result. Delete the disposable fixture after closing the preview to discard the experiment.

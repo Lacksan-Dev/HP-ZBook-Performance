@@ -2,6 +2,12 @@
 // navigating and no Windows clipboard ownership or delete-after-copy step.
 use super::{Direction, Edit, FileId, Identity, Journal, Path, PathBuf};
 
+#[path = "move_record.rs"]
+mod record;
+#[cfg(windows)]
+#[path = "move_recovery.rs"]
+pub(super) mod recovery;
+
 pub(super) const SPLIT: &str = "Move incomplete - inspect folders";
 
 #[derive(Clone)]
@@ -140,12 +146,12 @@ pub(super) mod native {
         Some((file, id))
     }
 
-    struct Folder {
-        path: PathBuf,
-        ids: Vec<FileId>,
+    pub(super) struct Folder {
+        pub(super) path: PathBuf,
+        pub(super) ids: Vec<FileId>,
         _pins: Vec<File>,
     }
-    fn pin(scope: &Scope, folder: &Path) -> Option<Folder> {
+    pub(super) fn pin(scope: &Scope, folder: &Path) -> Option<Folder> {
         let (root, relative) = scope.move_parts(folder)?;
         let mut path = root.to_owned();
         let mut ids = Vec::new();
@@ -168,7 +174,7 @@ pub(super) mod native {
         })
     }
 
-    fn open_item(
+    pub(super) fn open_item(
         scope: &Scope,
         parent: &Folder,
         path: &Path,
@@ -284,8 +290,12 @@ pub(super) mod native {
         // One cancellation point for the entire set. Keep all handles alive
         // through final path checks and reverse compensation on any failure.
         commit()?;
+        let intent = scope
+            .journal
+            .then(|| recovery::Intent::prepare(scope, from, to, &parent.ids, &dest.ids, items))
+            .transpose()?;
         let mut first = Some(after_first);
-        transfer::relocate_batch(
+        let result = transfer::relocate_batch(
             &moves,
             || {
                 moves
@@ -299,8 +309,13 @@ pub(super) mod native {
                 }
                 Ok(())
             },
-        )
-        .map_err(|e| match e {
+        );
+        if let Some(intent) = intent {
+            if !matches!(result, Err(MoveFailure::Split)) {
+                intent.retire()?;
+            }
+        }
+        result.map_err(|e| match e {
             MoveFailure::Split => SPLIT,
             MoveFailure::Reverted("Copy changed") => "Source changed",
             MoveFailure::Reverted(reason) => reason,
