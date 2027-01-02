@@ -80,6 +80,9 @@ fn validate(
 #[link(name = "user32")]
 extern "system" {
     fn GetClipboardSequenceNumber() -> u32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, handle: isize) -> isize;
     fn OpenClipboard(owner: isize) -> i32;
     fn CloseClipboard() -> i32;
     fn GetClipboardData(format: u32) -> isize;
@@ -87,8 +90,10 @@ extern "system" {
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
+    fn GlobalFree(handle: isize) -> isize;
     fn GlobalSize(handle: isize) -> usize;
-    fn GlobalLock(handle: isize) -> *const u8;
+    fn GlobalLock(handle: isize) -> *mut u8;
     fn GlobalUnlock(handle: isize) -> i32;
 }
 #[cfg(windows)]
@@ -146,9 +151,161 @@ pub(super) fn read(
     files.ok_or("Check clipboard files")
 }
 
+// CF_HDROP consumers need ordinary Windows paths, never the internal
+// verbatim root. Bound the allocation before building the complete list.
+fn encode(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    if paths.is_empty() || paths.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = vec![0u8; 20];
+    bytes[0] = 20;
+    bytes[16] = 1;
+    for path in paths {
+        let name = path.to_str()?;
+        if name.is_empty() || name.contains('\0') {
+            return None;
+        }
+        for (i, unit) in name.encode_utf16().enumerate() {
+            // Leave room for the filename terminator and end-of-list.
+            if i >= 32767 || bytes.len() + 6 > MAX_BYTES {
+                return None;
+            }
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]);
+    }
+    bytes.extend_from_slice(&[0, 0]);
+    Some(bytes)
+}
+
+pub(super) fn prepare(
+    base: &Path,
+    root: &Path,
+    paths: &[PathBuf],
+    stop: &AtomicBool,
+) -> Option<Vec<u8>> {
+    let bytes = encode(paths)?;
+    // Use exactly the import policy on the actual wire representation.
+    validate(base, root, decode(&bytes)?, stop)?;
+    Some(bytes)
+}
+
+#[cfg(windows)]
+struct Block(isize);
+
+#[cfg(windows)]
+impl Block {
+    fn new(bytes: &[u8]) -> Option<Self> {
+        unsafe {
+            let handle = GlobalAlloc(0x42, bytes.len()); // GMEM_MOVEABLE | GMEM_ZEROINIT
+            if handle == 0 {
+                return None;
+            }
+            let block = Self(handle);
+            let dst = GlobalLock(handle);
+            if dst.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            GlobalUnlock(handle);
+            Some(block)
+        }
+    }
+
+    fn give(self, format: u32) -> bool {
+        if unsafe { SetClipboardData(format, self.0) } == 0 {
+            return false;
+        }
+        std::mem::forget(self); // The system now owns the HGLOBAL.
+        true
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Block {
+    fn drop(&mut self) {
+        unsafe {
+            GlobalFree(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn publish(frame: isize, expected: u32, bytes: &[u8]) -> &'static str {
+    // Allocate everything before opening the clipboard. Only the UI thread
+    // can commit an export, so worker completion after teardown is harmless.
+    let failure = "Clipboard unavailable";
+    let effect_name: Vec<_> = "Preferred DropEffect\0".encode_utf16().collect();
+    let format = unsafe { RegisterClipboardFormatW(effect_name.as_ptr()) };
+    let Some(effect) = Block::new(&1u32.to_le_bytes()) else {
+        return failure;
+    }; // DROPEFFECT_COPY
+    let Some(files) = Block::new(bytes) else {
+        return failure;
+    };
+    unsafe {
+        if frame == 0 || expected == 0 || format == 0 || OpenClipboard(frame) == 0 {
+            return failure;
+        }
+        let label = if sequence() != expected {
+            "Clipboard changed"
+        } else if EmptyClipboard() == 0 {
+            failure
+        } else if !effect.give(format) || !files.give(15) {
+            // Avoid leaving a partial payload if either handoff fails.
+            EmptyClipboard();
+            "Clipboard cleared, retry"
+        } else {
+            "Files on clipboard"
+        };
+        CloseClipboard();
+        label
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exports_unicode_in_order_with_double_terminator() {
+        let fixture = super::super::tests::Fixture::new();
+        let root = &fixture.0;
+        let files = [root.join("資料 🦀.bin"), root.join("a.txt")];
+        for f in &files {
+            std::fs::write(f, b"data").unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let bytes = prepare(root, root, &files, &stop).unwrap();
+        assert_eq!(&bytes[..4], &20u32.to_le_bytes());
+        assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
+        assert!(bytes.ends_with(&[0; 4]));
+        assert_eq!(
+            validate(root, root, decode(&bytes).unwrap(), &stop).unwrap(),
+            files
+        );
+        for bad in [
+            root.join("out"),
+            root.join("missing"),
+            files[0].clone(),
+            root.with_file_name("other"),
+        ] {
+            assert!(prepare(root, root, &[files[0].clone(), bad], &stop).is_none());
+        }
+        stop.store(true, Ordering::Release);
+        assert!(prepare(root, root, &files, &stop).is_none());
+    }
+    #[test]
+    fn export_rejects_truncation_injection_and_oversized_lists() {
+        assert!(encode(&[]).is_none());
+        assert!(encode(&[PathBuf::from("a\0b")]).is_none());
+        assert!(encode(&vec![PathBuf::from("a"); LIMIT + 1]).is_none());
+        assert!(encode(&[PathBuf::from("a".repeat(32768))]).is_none());
+        let mut paths = vec![PathBuf::from("a".repeat(32767)); 15];
+        paths.push(PathBuf::from("b".repeat(32756)));
+        assert_eq!(encode(&paths).unwrap().len(), MAX_BYTES);
+        paths.last_mut().unwrap().as_mut_os_string().push("c");
+        assert!(encode(&paths).is_none());
+    }
     fn block(names: &str) -> Vec<u8> {
         let mut data = vec![0; 24];
         data[0] = 24;

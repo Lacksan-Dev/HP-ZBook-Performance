@@ -708,6 +708,7 @@ pub mod native {
     }
 
     enum CopyOutcome {
+        Export(u32, Vec<u8>),
         Copied(Report, Option<undo::Receipt>),
         Refused(&'static str),
     }
@@ -807,7 +808,15 @@ pub mod native {
         },
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum ClipboardMode {
+        Off,
+        Import,
+        Exchange,
+    }
+
     enum CopyRoute {
+        Export(PathBuf, u32, Vec<PathBuf>),
         Clipboard(PathBuf, u32),
         Paste,
         Drop(Option<Vec<FileId>>),
@@ -815,7 +824,7 @@ pub mod native {
     }
 
     pub struct Shelf {
-        clipboard_import: bool,
+        clipboard: ClipboardMode,
         public: Option<PublicSource>,
         scope: Scope,
         files: Vec<PathBuf>,
@@ -827,7 +836,7 @@ pub mod native {
     }
 
     impl Shelf {
-        pub fn new(base: &Path, public: Option<&Path>, clipboard_import: bool) -> Option<Self> {
+        pub fn new(base: &Path, public: Option<&Path>, clipboard: ClipboardMode) -> Option<Self> {
             let Some(Component::Prefix(p)) = base.components().next() else {
                 return None;
             };
@@ -853,7 +862,11 @@ pub mod native {
                 None => None,
             };
             Some(Self {
-                clipboard_import: clipboard_import && public.is_none(),
+                clipboard: if public.is_none() {
+                    clipboard
+                } else {
+                    ClipboardMode::Off
+                },
                 public,
                 scope: Scope {
                     base: base.to_owned(),
@@ -1122,10 +1135,37 @@ pub mod native {
         }
 
         pub fn import_files(&mut self, frame: H, dest: &Path) {
-            if self.clipboard_import && self.scope().is_some() {
+            if self.clipboard != ClipboardMode::Off && self.scope().is_some() {
                 let route = CopyRoute::Clipboard(self.scope.base.clone(), clipboard::sequence());
                 self.start_copy(frame, dest, route, None);
             }
+        }
+
+        pub fn export_files(
+            &mut self,
+            frame: H,
+            folder: &Path,
+            paths: &[PathBuf],
+            count: usize,
+            indices: impl FnOnce() -> Vec<usize>,
+        ) {
+            if self.clipboard != ClipboardMode::Exchange || self.scope().is_none() {
+                return;
+            }
+            let seq = clipboard::sequence();
+            let selected = match peer_rows(paths, count, indices) {
+                Ok(rows) if rows.iter().all(|p| p.parent() == Some(folder)) => rows,
+                Ok(_) => {
+                    self.stage = Some(Stage::Clipboard("Check selection"));
+                    return;
+                }
+                Err(stage) => {
+                    self.stage = Some(stage);
+                    return;
+                }
+            };
+            let route = CopyRoute::Export(self.scope.base.clone(), seq, selected);
+            self.start_copy(frame, folder, route, None);
         }
 
         fn start_copy(
@@ -1139,8 +1179,8 @@ pub mod native {
                 return;
             }
             self.stage = Some(Stage::Failed);
-            let importing = matches!(route, CopyRoute::Clipboard(..));
-            if !importing && self.files.is_empty() {
+            let exchanging = matches!(route, CopyRoute::Clipboard(..) | CopyRoute::Export(..));
+            if !exchanging && self.files.is_empty() {
                 self.stage = Some(Stage::SelectFiles);
                 return;
             }
@@ -1148,7 +1188,7 @@ pub mod native {
                 return;
             };
             let dest = self.scope.root.join(relative);
-            let files = if importing {
+            let files = if exchanging {
                 Vec::new()
             } else {
                 self.files.clone()
@@ -1179,6 +1219,16 @@ pub mod native {
                 );
                 #[cfg(load_probe)]
                 crate::gate(frame, &dest, true);
+                if let CopyRoute::Export(base, seq, paths) = &route {
+                    return Ok(match clipboard::prepare(base, &root, paths, &shared.stop) {
+                        Some(bytes) => CopyOutcome::Export(*seq, bytes),
+                        None => CopyOutcome::Refused(if shared.stop.load(Ordering::Acquire) {
+                            "Export cancelled"
+                        } else {
+                            "Check selected files"
+                        }),
+                    });
+                }
                 let files = if let CopyRoute::Clipboard(base, seq) = &route {
                     match clipboard::read(*seq, base, &root, &shared.stop) {
                         Ok(rows) => {
@@ -1196,6 +1246,7 @@ pub mod native {
                 // Pin both companion chains through prompts and writes.
                 // Undo tracks only the destination, never the source.
                 let _pin = match route {
+                    CopyRoute::Export(..) => unreachable!("export finishes before copy"),
                     CopyRoute::Paste | CopyRoute::Clipboard(..) => None,
                     CopyRoute::Drop(expected) => Some(
                         undo::Receipt::pin_drop(
@@ -1301,7 +1352,7 @@ pub mod native {
             let worker = std::thread::Builder::new().spawn(move || {
                 // Publish before waking. A notification before thread exit can
                 // arrive while JoinHandle::is_finished() is still false.
-                if publish.send(run()).is_ok() && (destination != 0 || importing) {
+                if publish.send(run()).is_ok() && (destination != 0 || exchanging) {
                     wake(frame);
                 }
             });
@@ -1316,7 +1367,7 @@ pub mod native {
                     }
                     self.job = Some(Job {
                         ticket,
-                        count: if importing { 0 } else { self.files.len() },
+                        count: if exchanging { 0 } else { self.files.len() },
                         track: true,
                         progress,
                         worker,
@@ -1365,6 +1416,13 @@ pub mod native {
                 }
                 let job = self.job.take().unwrap();
                 let stage = match result {
+                    Ok(Ok(CopyOutcome::Export(seq, bytes))) => Stage::Clipboard(
+                        if job.progress.stop.load(Ordering::Acquire) || !job.track {
+                            "Export cancelled"
+                        } else {
+                            clipboard::publish(frame, seq, &bytes)
+                        },
+                    ),
                     Ok(Ok(CopyOutcome::Refused(label))) => Stage::Clipboard(label),
                     Ok(Ok(CopyOutcome::Copied(report, receipt))) => {
                         if job.track {

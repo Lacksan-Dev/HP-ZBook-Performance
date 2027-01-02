@@ -37,7 +37,7 @@ mod task_events;
 mod tasks;
 mod topology;
 mod transfer;
-use transfer::native::{Replayed, Shelf};
+use transfer::native::{ClipboardMode, Replayed, Shelf};
 mod virtual_list;
 use std::rc::Rc;
 use tasks::{Task, SLOTS};
@@ -266,8 +266,15 @@ fn main() {
     }
     let path = args.next().map(PathBuf::from);
     let fixture_grid = copying && args.next_if(|s| s == "--fixture-grid").is_some();
-    let clipboard_import =
-        copying && !fixture_grid && args.next_if(|s| s == "--clipboard-import").is_some();
+    let clipboard = if !copying || fixture_grid {
+        ClipboardMode::Off
+    } else if args.next_if(|s| s == "--clipboard-exchange").is_some() {
+        ClipboardMode::Exchange
+    } else if args.next_if(|s| s == "--clipboard-import").is_some() {
+        ClipboardMode::Import
+    } else {
+        ClipboardMode::Off
+    };
     if copying && (path.as_ref().is_none_or(|p| !p.is_absolute()) || args.peek().is_some()) {
         return;
     }
@@ -309,7 +316,7 @@ fn main() {
         }
     }
     let shelf = if copying {
-        let Some(shelf) = Shelf::new(&start, folder_items::shared(&start), clipboard_import) else {
+        let Some(shelf) = Shelf::new(&start, folder_items::shared(&start), clipboard) else {
             return;
         };
         Some(shelf)
@@ -1439,20 +1446,33 @@ fn run_frame(
                         if event == 0x100 && msg[2] == 27 && s.cancel() {
                             continue;
                         }
-                        let import = event == 0x100
-                            && msg[2] == 0x56
+                        let exchange = event == 0x100
+                            && matches!(msg[2], 0x43 | 0x56)
                             && GetKeyState(0x11) < 0
                             && GetKeyState(0x10) < 0
                             && GetKeyState(0x12) >= 0;
                         #[cfg(load_probe)]
-                        let import = import || event == 0x8087;
-                        if import {
+                        let exchange = exchange || matches!(event, 0x8087 | 0x8088);
+                        if exchange {
                             if !destination_failed
                                 && !renaming.active()
                                 && !renaming.busy()
                                 && msg[3] & (1 << 30) == 0
                             {
-                                s.import_files(frame, history.current());
+                                let export = msg[2] == 0x43;
+                                #[cfg(load_probe)]
+                                let export = export || event == 0x8088;
+                                if export {
+                                    s.export_files(
+                                        frame,
+                                        history.current(),
+                                        &paths,
+                                        view.count(list),
+                                        || view.indices(list, paths.len()),
+                                    );
+                                } else {
+                                    s.import_files(frame, history.current());
+                                }
                             }
                             continue;
                         }

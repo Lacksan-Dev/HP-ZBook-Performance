@@ -55,7 +55,10 @@ try{
     [Nav]::SelectFile($lists.Rust,[Nav]::SendMessage($lists.Rust,0x1a2,[intptr](-1),'item1.bin'))
     Send-Transfer 0x301
     Wait-Status '1 ready to paste'
+    # The legacy import-only flag must never acquire write access.
+    Send-Transfer 0x8088
     Visit-Transfer $output 0
+    if([ClipProbe]::CountClipboardFormats() -ne 0){throw 'Import-only mode changed clipboard'}
     Publish-Files @($first,$outside)
     Send-Transfer 0x8087
     Wait-Status 'Check clipboard files'
@@ -101,6 +104,8 @@ try{
     if([Convert]::ToBase64String([IO.File]::ReadAllBytes($dst)) -cne $expected['item1.bin']){throw 'Restored content mismatch'}
     if([ClipProbe]::GetClipboardSequenceNumber() -ne $owned){throw 'Clipboard changed during import'}
     Write-Host 'CLIP PASS private shelf preserved, Unicode import, refusal preserved undo and redo'
+    Close-Host $app
+    . "$PSScriptRoot/clipboard-export-test.ps1"
 }finally{
     if($owned -and [ClipProbe]::GetClipboardSequenceNumber() -eq $owned){[System.Windows.Forms.Clipboard]::Clear()}
     Close-Host $app
