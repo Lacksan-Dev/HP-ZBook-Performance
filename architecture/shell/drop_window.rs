@@ -35,7 +35,8 @@ extern "system" {
 struct Surface {
     frame: H,
     list: H,
-    blank_top: i32,
+    // Owner-data reports publish their visit for keys and feedback only.
+    blank_top: Option<i32>,
     target: Arc<DropTarget>,
 }
 // Both input paths reserve the same destination. Keep the visit check and
@@ -50,6 +51,10 @@ struct State {
 type Link = Arc<Mutex<State>>;
 
 impl State {
+    fn drag_surface(&self) -> Option<&Surface> {
+        self.surface.as_ref().filter(|v| v.blank_top.is_some())
+    }
+
     // Match the complete folder identity at dispatch. Bind the hint to
     // this exact visit so a queued wake cannot cross navigation.
     fn queue_replay(&mut self, dest: &DropTarget, label: &'static str) -> Option<H> {
@@ -101,7 +106,7 @@ fn replay_is_coalesced_scoped_to_a_visit_and_superseded_by_new_copies() {
     state.surface = Some(Surface {
         frame: 7,
         list: 8,
-        blank_top: 0,
+        blank_top: Some(0),
         target: dest.clone(),
     });
     let same_path = DropTarget::test_visit();
@@ -116,6 +121,28 @@ fn replay_is_coalesced_scoped_to_a_visit_and_superseded_by_new_copies() {
     assert!(state.reserve(&dest, &ticket));
     state.release(&ticket);
     assert_eq!(state.take_replay(Some(&dest)), None);
+}
+
+#[test]
+fn switching_to_a_report_keeps_the_visit_but_revokes_pointer_access() {
+    let visit = DropTarget::test_visit();
+    let mut state = State::default();
+    state.surface = Some(Surface {
+        frame: 7,
+        list: 15,
+        blank_top: Some(100),
+        target: visit.clone(),
+    });
+    assert!(state.drag_surface().is_some());
+    state.surface = Some(Surface {
+        frame: 7,
+        list: 13,
+        blank_top: None,
+        target: visit.clone(),
+    });
+    assert!(state.drag_surface().is_none());
+    assert_eq!(state.queue_replay(&visit, "undo"), Some(7));
+    assert_eq!(state.take_replay(Some(&visit)), Some("undo"));
 }
 
 #[test]
@@ -402,24 +429,36 @@ impl Receiver {
 
     // Called on the receiving UI thread only. Refuse rows, scrollbars,
     // transient loads and views outside the original icon's subtree.
-    pub unsafe fn publish(&self, frame: H, list: H, folder: &Path, ready: bool) {
-        let mut surface = None;
-        if let Some(target) = self.current.as_ref().filter(|t| ready && folder == t.path) {
-            let count = SendMessageW(list, 0x18b, 0, 0); // LB_GETCOUNT
-            let mut rect = [0i32; 4];
-            if count == 0
-                || (count > 0
-                    && SendMessageW(list, 0x198, (count - 1) as usize, rect.as_mut_ptr() as H)
-                        != -1)
-            {
-                surface = Some(Surface {
+    pub unsafe fn publish(&self, frame: H, list: H, folder: &Path, ready: bool, report: bool) {
+        let surface = self
+            .current
+            .as_ref()
+            .filter(|t| ready && folder == t.path)
+            .map(|target| {
+                // Never send LB_GETCOUNT or LB_GETITEMRECT to a SysListView32.
+                // Missing geometry disables drops without invalidating a visit.
+                let blank_top = if report {
+                    None
+                } else {
+                    let count = SendMessageW(list, 0x18b, 0, 0);
+                    let mut rect = [0i32; 4];
+                    let valid = count == 0
+                        || (count > 0
+                            && SendMessageW(
+                                list,
+                                0x198,
+                                (count - 1) as usize,
+                                rect.as_mut_ptr() as H,
+                            ) != -1);
+                    valid.then_some(rect[3].max(0))
+                };
+                Surface {
                     frame,
                     list,
-                    blank_top: rect[3].max(0),
+                    blank_top,
                     target: target.clone(),
-                });
-            }
-        }
+                }
+            });
         if let Ok(mut slot) = self.link.lock() {
             slot.surface = surface;
         }
@@ -530,7 +569,8 @@ impl Peer {
     }
 
     unsafe fn hit_screen(&self, mut pt: Point) -> Option<Arc<DropTarget>> {
-        let snapshot = self.link.lock().ok()?.surface.clone()?;
+        let snapshot = self.link.lock().ok()?.drag_surface()?.clone();
+        let blank_top = snapshot.blank_top?;
         let mut rect = [0i32; 4];
         // No locks held across calls into the window manager.
         let mut pid = 0;
@@ -540,7 +580,7 @@ impl Peer {
             || ScreenToClient(snapshot.list, &mut pt) == 0
             || GetClientRect(snapshot.list, rect.as_mut_ptr()) == 0
             || !(0..rect[2]).contains(&pt.x)
-            || !(snapshot.blank_top..rect[3]).contains(&pt.y)
+            || !(blank_top..rect[3]).contains(&pt.y)
             || !self.link.lock().ok()?.surface.as_ref().is_some_and(|now| {
                 now.list == snapshot.list
                     && now.blank_top == snapshot.blank_top
@@ -769,7 +809,7 @@ impl Peer {
             .iter()
             .find_map(|p| {
                 let state = p.link.lock().ok()?;
-                let v = state.surface.as_ref()?;
+                let v = state.drag_surface()?;
                 Arc::ptr_eq(&v.target, &dest).then_some((&p.link, v.frame))
             })
             .ok_or(())?;
@@ -777,8 +817,7 @@ impl Peer {
         {
             let mut state = link.lock().map_err(|_| ())?;
             if !state
-                .surface
-                .as_ref()
+                .drag_surface()
                 .is_some_and(|v| v.frame == frame && Arc::ptr_eq(&v.target, &dest))
                 || !state.reserve(&dest, &ticket)
             {

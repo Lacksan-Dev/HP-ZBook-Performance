@@ -1109,7 +1109,7 @@ fn run_frame(
             region.update(frame, status_label, status);
             let companion_view = receiver.is_some()
                 && mode == 1
-                && (list == files || view.active)
+                && (list == files || (view.active && list == view.handle))
                 && !loading
                 && !awaiting_first
                 && !unavailable
@@ -1117,12 +1117,14 @@ fn run_frame(
                 && pending.is_none()
                 && address_request.is_none()
                 && GetFocus() != address;
-            let companion_ready = companion_view && list == files;
+            // Only the plain list supports pointer hit testing. Both file
+            // controls can stage paths and receive keyboard commands.
+            let companion_drag = companion_view && list == files;
             if let Some(r) = &mut receiver {
                 if companion_view && GetCapture() == 0 {
                     r.reveal_outputs(list, &view, &paths, live, refresh_companion);
                 }
-                r.publish(frame, list, history.current(), companion_ready);
+                r.publish(frame, list, history.current(), companion_view, view.active);
             }
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
                 break;
@@ -1153,7 +1155,7 @@ fn run_frame(
                     r.notice = None;
                 }
                 if r.drag_out(
-                    companion_ready,
+                    companion_drag,
                     list,
                     &view,
                     &paths,
@@ -1180,14 +1182,8 @@ fn run_frame(
                     let ctrl = ctrl || probe_key;
                     if ctrl {
                         if msg[3] & (1 << 30) == 0 {
-                            r.notice = Some(r.command(
-                                frame,
-                                msg[2],
-                                companion_ready,
-                                list,
-                                &view,
-                                &paths,
-                            ));
+                            r.notice =
+                                Some(r.command(frame, msg[2], companion_view, list, &view, &paths));
                         }
                         continue;
                     }

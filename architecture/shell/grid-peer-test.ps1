@@ -120,7 +120,8 @@ function Wait-PeerReveal([string[]]$names){
         [Threading.Thread]::Sleep(1)
     }while($true)
 }
-function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-Peer},$release={Post-Grid 0x202 0 $blank}){
+function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-Peer},$release={Post-Grid 0x202 0 $blank},
+                      [int]$initialCount=1,$verifyReveal={Wait-PeerReveal @('Alpha.bin')}){
     $feedbackName=if($workload -eq 'GridKeys'){'GridKeyFeedback'}else{$workload+'Feedback'}
     $dst=Join-Path $targetDir 'Alpha.bin'
     $shell=New-Object -ComObject Shell.Application
@@ -137,7 +138,7 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
             $status='failed'
             try{
                 if($feedback){
-                    if($workload -ne 'GridKeys'){
+                    if($workload -notin 'GridKeys','GridVirtualKeys'){
                         # Clear the prior label before posting another release.
                         Send-Key $list 36
                         Wait-PeerLabel $peer '1 item'
@@ -157,14 +158,14 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
                 if($feedback){
                     Wait-PeerLabel $peer '1 copied'
                     $observed.Stop()
-                    Wait-PeerReveal @('Alpha.bin')
+                    & $verifyReveal
                     $reveal.Stop()
                 }
                 if($side -eq 'Rust'){Wait-Status '1 copied'}
-                Wait-PeerCount 2
-                if([IO.Directory]::GetFileSystemEntries($targetDir).Length -ne 2){throw 'Unexpected output'}
+                Wait-PeerCount ($initialCount+1)
+                if([IO.Directory]::GetFileSystemEntries($targetDir).Length -ne ($initialCount+1)){throw 'Unexpected output'}
                 [IO.File]::Move($dst,(Join-Path $Base "$workload-$side-$trial.bin"))
-                Wait-PeerCount 1
+                Wait-PeerCount $initialCount
                 $status='ok'
             }finally{
                 $timer.Stop()

@@ -482,6 +482,9 @@ try{
     Wait-PeerCount 0
     Write-Host 'REFRESH PASS pre-copy read rejected, concurrent insertion, selection and undo'
 
+    & "$PSScriptRoot/grid-virtual-keys-test.ps1" -Rows $Rows
+    Wait-PeerCount 0
+
     # Closing the source must invalidate its staged selection.
     if(![Nav]::PostMessage($sourceFrame,0x10,[intptr]::Zero,[intptr]::Zero)){throw 'Close source failed'}
     $limit.Restart()
