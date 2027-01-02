@@ -46,15 +46,12 @@ public static class DropRead {
  }
 }
 '@
-function Read-Export([string[]]$paths,[string]$sentinel){
+function Read-Export([string[]]$paths){
     $limit=[Diagnostics.Stopwatch]::StartNew()
     do{
         [System.Windows.Forms.Application]::DoEvents()
         $list=[DropRead]::TryPaths()
-        if($null -ne $list){
-            # The old list may still be readable while Shell prepares a new one.
-            if(!$sentinel -or $list.Length -ne 1 -or [DropRead]::Expand($list[0]) -ine $sentinel){break}
-        }
+        if($null -ne $list){break}
         if($limit.ElapsedMilliseconds -gt 5000){throw 'Clipboard file list unavailable'}
         [Threading.Thread]::Sleep(1)
     }while($true)
@@ -82,19 +79,21 @@ function Measure-Export($path){
     foreach($trial in 0..10){
         $order=if($trial%2){'Rust','ShellCOM'}else{'ShellCOM','Rust'}
         foreach($side in $order){
-            # Use a different sentinel and require a new sequence every time.
-            Publish-Files @($first)
-            $previous=$script:owned
-            $status='failed'
-            $clock=[Diagnostics.Stopwatch]::StartNew()
+            # Clear only the verified previous list, outside the timer.
+            $status='setup-failed'
+            $clock=[Diagnostics.Stopwatch]::new()
             try{
+                Reset-TestClipboard
+                $previous=$script:owned
+                $status='failed'
+                $clock.Start()
                 if($side -eq 'Rust'){Send-Transfer 0x8088}else{$item.InvokeVerb('copy')}
                 while([ClipProbe]::GetClipboardSequenceNumber() -eq $previous){
                     if($clock.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Clipboard export timeout $side"}
                     [System.Windows.Forms.Application]::DoEvents()
                     [Threading.Thread]::Sleep(1)
                 }
-                Read-Export @($path) $first
+                Read-Export @($path)
                 $clock.Stop()
                 if($side -eq 'Rust'){Wait-Status 'Files on clipboard'}
                 $status='ok'
@@ -187,3 +186,4 @@ $sample=Join-Path $source $unicode
 Visit-Transfer $source 9
 Choose-Export $unicode
 Measure-Export $sample
+Reset-TestClipboard

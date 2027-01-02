@@ -10,6 +10,17 @@ Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
 public static class ClipProbe {
  [DllImport("user32.dll")] public static extern int CountClipboardFormats();
+ [DllImport("user32.dll")] static extern bool OpenClipboard(System.IntPtr hwnd);
+ [DllImport("user32.dll")] static extern bool CloseClipboard();
+ [DllImport("user32.dll")] static extern bool EmptyClipboard();
+ public static bool Reset(uint expected){
+  if(!OpenClipboard(System.IntPtr.Zero)) return false;
+  try {
+   if(expected==0 || GetClipboardSequenceNumber()!=expected)
+    throw new System.InvalidOperationException("Clipboard ownership lost");
+   return EmptyClipboard();
+  } finally {CloseClipboard();}
+ }
  [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
 }
 '@
@@ -18,6 +29,16 @@ if([ClipProbe]::CountClipboardFormats() -ne 0){
     return
 }
 $owned=[uint32]0
+function Reset-TestClipboard {
+    $limit=[Diagnostics.Stopwatch]::StartNew()
+    while(![ClipProbe]::Reset($script:owned)){
+        if($limit.ElapsedMilliseconds -gt 5000){throw 'Clipboard reset timeout'}
+        [System.Windows.Forms.Application]::DoEvents()
+        [Threading.Thread]::Sleep(2)
+    }
+    $script:owned=[ClipProbe]::GetClipboardSequenceNumber()
+    if([ClipProbe]::CountClipboardFormats() -ne 0){throw 'Clipboard reset incomplete'}
+}
 function Publish-Files([string[]]$paths){
     if($script:owned -eq 0){
         if([ClipProbe]::CountClipboardFormats() -ne 0){throw 'Clipboard occupied'}
@@ -107,6 +128,9 @@ try{
     Close-Host $app
     . "$PSScriptRoot/clipboard-export-test.ps1"
 }finally{
-    if($owned -and [ClipProbe]::GetClipboardSequenceNumber() -eq $owned){[System.Windows.Forms.Clipboard]::Clear()}
-    Close-Host $app
+    try{
+        if($owned -and [ClipProbe]::GetClipboardSequenceNumber() -eq $owned -and [ClipProbe]::CountClipboardFormats()){
+            try{Reset-TestClipboard}catch{Write-Warning 'Clipboard cleanup unavailable on disposable host'}
+        }
+    }finally{Close-Host $app}
 }
