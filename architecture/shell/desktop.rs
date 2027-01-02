@@ -266,6 +266,8 @@ fn main() {
     }
     let path = args.next().map(PathBuf::from);
     let fixture_grid = copying && args.next_if(|s| s == "--fixture-grid").is_some();
+    let clipboard_import =
+        copying && !fixture_grid && args.next_if(|s| s == "--clipboard-import").is_some();
     if copying && (path.as_ref().is_none_or(|p| !p.is_absolute()) || args.peek().is_some()) {
         return;
     }
@@ -307,7 +309,7 @@ fn main() {
         }
     }
     let shelf = if copying {
-        let Some(shelf) = Shelf::new(&start, folder_items::shared(&start)) else {
+        let Some(shelf) = Shelf::new(&start, folder_items::shared(&start), clipboard_import) else {
             return;
         };
         Some(shelf)
@@ -1435,6 +1437,23 @@ fn run_frame(
                 if h == list && !loading && !awaiting_first && !unavailable {
                     if let Some(s) = &mut shelf {
                         if event == 0x100 && msg[2] == 27 && s.cancel() {
+                            continue;
+                        }
+                        let import = event == 0x100
+                            && msg[2] == 0x56
+                            && GetKeyState(0x11) < 0
+                            && GetKeyState(0x10) < 0
+                            && GetKeyState(0x12) >= 0;
+                        #[cfg(load_probe)]
+                        let import = import || event == 0x8087;
+                        if import {
+                            if !destination_failed
+                                && !renaming.active()
+                                && !renaming.busy()
+                                && msg[3] & (1 << 30) == 0
+                            {
+                                s.import_files(frame, history.current());
+                            }
                             continue;
                         }
                         let ctrl = event == 0x100

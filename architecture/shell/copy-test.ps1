@@ -174,7 +174,7 @@ function Measure-Copy($kind,$prepared,$count){
             $timer=[Diagnostics.Stopwatch]::StartNew()
             try{
                 if($side -eq 'Rust'){
-                    Send-Transfer 0x302
+                    if($kind -eq 'ClipboardCopy'){Send-Transfer 0x8087}else{Send-Transfer 0x302}
                     if($keepBoth){Answer-Conflict 6}
                 }elseif($keepBoth){
                     $folder.CopyHere($items,0x41c) # FOF_RENAMEONCOLLISION plus existing flags
@@ -314,4 +314,5 @@ try{
     & "$PSScriptRoot/rename-test.ps1" -Fixture $fixture -Rows $Rows
     & "$PSScriptRoot/copy-undo-test.ps1" -Fixture $fixture -Rows $Rows
 }finally{Close-Host $app}
+& "$PSScriptRoot/clipboard-test.ps1" -Base (Join-Path $fixture 'ClipboardLab') -Rows $Rows -Prepared $source
 & "$PSScriptRoot/grid-copy-test.ps1" -Base (Join-Path $fixture 'GridCopy') -Rows $Rows -Prepared $source

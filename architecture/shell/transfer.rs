@@ -7,6 +7,8 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+#[path = "transfer_clipboard.rs"]
+mod clipboard;
 #[path = "transfer_conflict.rs"]
 mod conflict;
 use conflict::{Choice, Conflicts};
@@ -130,6 +132,7 @@ pub struct Report {
 pub enum Stage {
     Ready(usize),
     Drag(&'static str),
+    Clipboard(&'static str),
     SelectFiles,
     TooMany,
     Running(usize, usize),
@@ -143,7 +146,7 @@ pub enum Stage {
 impl Stage {
     pub fn label(self) -> String {
         match self {
-            Self::Drag(message) => message.into(),
+            Self::Drag(message) | Self::Clipboard(message) => message.into(),
             Self::Ready(n) => format!("{n} ready to paste"),
             Self::SelectFiles => "Select items first".into(),
             Self::TooMany => format!("Limit: {LIMIT} items"),
@@ -170,6 +173,8 @@ struct Progress {
     children: AtomicUsize,
     #[cfg(windows)]
     waiting: AtomicBool,
+    #[cfg(windows)]
+    imported: AtomicUsize,
     #[cfg(windows)]
     receipt: std::sync::Mutex<Option<undo::Receipt>>,
 }
@@ -702,7 +707,11 @@ pub mod native {
         assert_eq!(next.poll(0), (Stage::Running(0, 1), false));
     }
 
-    type CopyResult = io::Result<(Report, Option<undo::Receipt>)>;
+    enum CopyOutcome {
+        Copied(Report, Option<undo::Receipt>),
+        Refused(&'static str),
+    }
+    type CopyResult = io::Result<CopyOutcome>;
 
     struct Job {
         ticket: Option<Arc<Ticket>>,
@@ -799,12 +808,14 @@ pub mod native {
     }
 
     enum CopyRoute {
+        Clipboard(PathBuf, u32),
         Paste,
         Drop(Option<Vec<FileId>>),
         FromPeer(Arc<DropTarget>, Option<Arc<DropTarget>>),
     }
 
     pub struct Shelf {
+        clipboard_import: bool,
         public: Option<PublicSource>,
         scope: Scope,
         files: Vec<PathBuf>,
@@ -816,7 +827,7 @@ pub mod native {
     }
 
     impl Shelf {
-        pub fn new(base: &Path, public: Option<&Path>) -> Option<Self> {
+        pub fn new(base: &Path, public: Option<&Path>, clipboard_import: bool) -> Option<Self> {
             let Some(Component::Prefix(p)) = base.components().next() else {
                 return None;
             };
@@ -842,6 +853,7 @@ pub mod native {
                 None => None,
             };
             Some(Self {
+                clipboard_import: clipboard_import && public.is_none(),
                 public,
                 scope: Scope {
                     base: base.to_owned(),
@@ -1109,6 +1121,13 @@ pub mod native {
             self.start_copy(frame, dest, CopyRoute::Paste, None);
         }
 
+        pub fn import_files(&mut self, frame: H, dest: &Path) {
+            if self.clipboard_import && self.scope().is_some() {
+                let route = CopyRoute::Clipboard(self.scope.base.clone(), clipboard::sequence());
+                self.start_copy(frame, dest, route, None);
+            }
+        }
+
         fn start_copy(
             &mut self,
             frame: H,
@@ -1120,7 +1139,8 @@ pub mod native {
                 return;
             }
             self.stage = Some(Stage::Failed);
-            if self.files.is_empty() {
+            let importing = matches!(route, CopyRoute::Clipboard(..));
+            if !importing && self.files.is_empty() {
                 self.stage = Some(Stage::SelectFiles);
                 return;
             }
@@ -1128,7 +1148,11 @@ pub mod native {
                 return;
             };
             let dest = self.scope.root.join(relative);
-            let files = self.files.clone();
+            let files = if importing {
+                Vec::new()
+            } else {
+                self.files.clone()
+            };
             let root = self.scope.root.clone();
             let public = self.public.as_ref().map(|source| source.root.clone());
             let progress = ticket
@@ -1155,13 +1179,24 @@ pub mod native {
                 );
                 #[cfg(load_probe)]
                 crate::gate(frame, &dest, true);
+                let files = if let CopyRoute::Clipboard(base, seq) = &route {
+                    match clipboard::read(*seq, base, &root, &shared.stop) {
+                        Ok(rows) => {
+                            shared.imported.store(rows.len(), Ordering::Release);
+                            rows
+                        }
+                        Err(label) => return Ok(CopyOutcome::Refused(label)),
+                    }
+                } else {
+                    files
+                };
                 // One ordered record for the whole selection. Only this worker
                 // touches it. Leave the lock free during I/O and conflict prompts.
                 let mut receipt = undo::Receipt::new(files.len());
                 // Pin both companion chains through prompts and writes.
                 // Undo tracks only the destination, never the source.
                 let _pin = match route {
-                    CopyRoute::Paste => None,
+                    CopyRoute::Paste | CopyRoute::Clipboard(..) => None,
                     CopyRoute::Drop(expected) => Some(
                         undo::Receipt::pin_drop(
                             &root,
@@ -1258,7 +1293,7 @@ pub mod native {
                         ],
                     );
                 }
-                Ok((
+                Ok(CopyOutcome::Copied(
                     report,
                     receipt.filter(|batch| batch.complete(files.len(), report)),
                 ))
@@ -1266,7 +1301,7 @@ pub mod native {
             let worker = std::thread::Builder::new().spawn(move || {
                 // Publish before waking. A notification before thread exit can
                 // arrive while JoinHandle::is_finished() is still false.
-                if publish.send(run()).is_ok() && destination != 0 {
+                if publish.send(run()).is_ok() && (destination != 0 || importing) {
                     wake(frame);
                 }
             });
@@ -1281,7 +1316,7 @@ pub mod native {
                     }
                     self.job = Some(Job {
                         ticket,
-                        count: self.files.len(),
+                        count: if importing { 0 } else { self.files.len() },
                         track: true,
                         progress,
                         worker,
@@ -1313,7 +1348,15 @@ pub mod native {
                 }
                 let result = match job.done.try_recv() {
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        return Some(job.progress.status(job.count))
+                        let count = if job.count == 0 {
+                            job.progress.imported.load(Ordering::Acquire)
+                        } else {
+                            job.count
+                        };
+                        if count == 0 {
+                            return Some(Stage::Clipboard("Checking clipboard"));
+                        }
+                        return Some(job.progress.status(count));
                     }
                     outcome => outcome,
                 };
@@ -1322,7 +1365,8 @@ pub mod native {
                 }
                 let job = self.job.take().unwrap();
                 let stage = match result {
-                    Ok(Ok((report, receipt))) => {
+                    Ok(Ok(CopyOutcome::Refused(label))) => Stage::Clipboard(label),
+                    Ok(Ok(CopyOutcome::Copied(report, receipt))) => {
                         if job.track {
                             self.history.record_copy(report, receipt);
                         }
