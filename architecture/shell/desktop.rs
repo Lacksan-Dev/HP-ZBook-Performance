@@ -266,7 +266,9 @@ fn main() {
     }
     let path = args.next().map(PathBuf::from);
     let fixture_grid = copying && args.next_if(|s| s == "--fixture-grid").is_some();
-    let clipboard = if !copying || fixture_grid {
+    let private_move =
+        copying && !fixture_grid && args.next_if(|s| s == "--private-move").is_some();
+    let clipboard = if !copying || fixture_grid || private_move {
         ClipboardMode::Off
     } else if args.next_if(|s| s == "--clipboard-folders").is_some() {
         ClipboardMode::Folders
@@ -318,7 +320,12 @@ fn main() {
         }
     }
     let shelf = if copying {
-        let Some(shelf) = Shelf::new(&start, folder_items::shared(&start), clipboard) else {
+        let Some(shelf) = Shelf::new(
+            &start,
+            folder_items::shared(&start),
+            clipboard,
+            private_move,
+        ) else {
             return;
         };
         Some(shelf)
@@ -566,11 +573,19 @@ fn run_frame(
                 if let Some((old, new, visible)) =
                     renaming.poll(frame, s, label, address, history.current())
                 {
-                    if visible {
+                    let moved = old.parent() != new.parent();
+                    let visible = visible
+                        && (!moved
+                            || (GetFocus() != address
+                                && GetCapture() == 0
+                                && address::read(address) == history.current().to_string_lossy()));
+                    if visible && !moved {
                         SetFocus(list);
                     }
                     if old != new {
-                        history.renamed(&old, &new);
+                        if !moved {
+                            history.renamed(&old, &new);
+                        }
                         if visible
                             && mode == 1
                             && !dirty
@@ -578,7 +593,12 @@ fn run_frame(
                             && address_request.is_none()
                             && !loader.as_ref().is_some_and(|w| w.busy())
                         {
-                            renamed_row = Some((old, new));
+                            if moved {
+                                pending = Some(Action::Open(history.current().to_owned()));
+                                restored_selection = Some(vec![new]);
+                            } else {
+                                renamed_row = Some((old, new));
+                            }
                         }
                     }
                 }
@@ -599,6 +619,18 @@ fn run_frame(
                         && GetCapture() == 0
                         && address::read(address) == history.current().to_string_lossy();
                     renaming.notice = Some(match result {
+                        Ok(Replayed::Move { selected, .. }) => {
+                            if refresh {
+                                pending = Some(Action::Open(history.current().to_owned()));
+                                restored_selection =
+                                    Some(if redo { vec![selected] } else { vec![] });
+                            }
+                            if redo {
+                                "Move redone"
+                            } else {
+                                "Move undone"
+                            }
+                        }
                         Ok(Replayed::Paste {
                             restored,
                             destination,
@@ -1180,7 +1212,7 @@ fn run_frame(
                 && h == list
                 && (shelf.is_some()
                     || (receiver.is_some() && matches!(msg[2], 0x41 | 0x43 | 0x56 | 0x5a | 0x59)))
-                && matches!(msg[2], 0x41 | 0x43 | 0x56 | 0x5a | 0x59 | 13);
+                && matches!(msg[2], 0x41 | 0x43 | 0x56 | 0x58 | 0x5a | 0x59 | 13);
             #[cfg(load_probe)]
             let event = if probe_key { 0x100 } else { event };
             if let Some(r) = &mut receiver {
@@ -1317,6 +1349,7 @@ fn run_frame(
                         } else {
                             None
                         };
+                        renaming.clear_cut();
                         renaming.begin(frame, s, path);
                     }
                     continue;
@@ -1445,7 +1478,7 @@ fn run_frame(
             if mode == 1 {
                 if h == list && !loading && !awaiting_first && !unavailable {
                     if let Some(s) = &mut shelf {
-                        if event == 0x100 && msg[2] == 27 && s.cancel() {
+                        if event == 0x100 && msg[2] == 27 && (s.cancel() || renaming.cancel_cut()) {
                             continue;
                         }
                         let exchange = event == 0x100
@@ -1485,12 +1518,26 @@ fn run_frame(
                         // The probe posts a Ctrl chord to this list only.
                         #[cfg(load_probe)]
                         let ctrl = ctrl || event == 0x8085 || probe_key;
+                        if s.private_move && ctrl && msg[2] == 0x58 {
+                            if !destination_failed && msg[3] & (1 << 30) == 0 {
+                                let path = if view.count(list) == 1 {
+                                    paths
+                                        .get(view.selected(list, true))
+                                        .filter(|p| p.parent() == Some(history.current()))
+                                } else {
+                                    None
+                                };
+                                renaming.cut(frame, s, path);
+                            }
+                            continue;
+                        }
                         if let Some(direction) = rename::shortcut(ctrl, msg[2]) {
                             if !destination_failed
                                 && !renaming.active()
                                 && !renaming.busy()
                                 && msg[3] & (1 << 30) == 0
                             {
+                                renaming.clear_cut();
                                 renaming.notice = s
                                     .start_replay(frame, history.current(), direction, None)
                                     .err();
@@ -1510,10 +1557,13 @@ fn run_frame(
                         if let Some(copy) = command {
                             if !renaming.busy() && msg[3] & (1 << 30) == 0 {
                                 if copy {
+                                    renaming.clear_cut();
                                     s.stage(history.current(), &paths, view.count(list), || {
                                         view.indices(list, paths.len())
                                     });
-                                } else if !destination_failed {
+                                } else if !destination_failed
+                                    && !renaming.paste_cut(frame, s, history.current())
+                                {
                                     s.paste(frame, history.current());
                                 }
                             }

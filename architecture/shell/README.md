@@ -144,6 +144,16 @@ The hosted `F2Ready` comparison in `navigation.csv` isolates Enter dispatch on a
 
 Each successful rename trial also produces an independent timing row for the return trip (UndoRename). The test build accepts a posted Ctrl+Z command on its own list. Shell COM assigns the original name to a prepared item. Both timers end after the same disk checks with Alpha and Zulu reversed. This measures the inverse file operation and excludes standalone Explorer undo, physical input and list repaint. The fixture also verifies a populated folder, selection changes, collision retry, same-path replacement, redo branching and folder scope.
 
+## Private single-file moves
+
+Start `desktop.exe --copy-lab "C:\Lab\Disposable" --private-move` with a dedicated disposable local fixture. In the file list select one ordinary file, press Ctrl+X and wait for “1 ready to move”. Navigate to another folder in the fixture and press Ctrl+V. Ctrl+C replaces the cut with a private copy selection. Escape cancels a pending cut before the move commits. The Windows clipboard stays untouched. This option is separate from clipboard, grid and per-monitor modes.
+
+The worker records the file ID, creation time and source directory IDs at cut time. It opens the file again at paste, pins both parent chains through the operation and issues one exclusive same-volume rename by handle. A collision preserves both entries and allows retry. No fallback copy or deletion occurs. The selection follows file identity, so changes to the contents of the same file travel with it. Use stable, trusted directories up to 16 levels below the fixture root.
+
+While in the destination, Ctrl+Z returns the file and Ctrl+Y moves it forward again. Both operations verify the file and directory identities. A failed replay leaves history available for retry. Leaving the folder clears the shared edit history. A committed move survives closing the preview. Use undo before leaving or discard the test fixture after closing.
+
+Hosted Windows `PrivateMove` rows in `navigation.csv` time one 4 KiB Unicode-named file per fresh folder pair. The probe posts the paste shortcut or invokes Shell.Application MoveHere after source setup and destination navigation. Timing ends when the source disappears and the destination bytes match. List refresh and name checks follow separately. One warm-up precedes ten alternating pairs. This measures Shell API relocation, excluding cut preparation, physical keyboard input and standalone Explorer rendering.
+
 ## Experimental file copy
 
 Use `desktop.exe --copy-lab "C:\Lab\Disposable"` only with a dedicated, existing test folder on a fixed local drive. Ordinary launches and per-monitor sessions leave file copying disabled. In the file list select ordinary files or folders, press Ctrl+C, visit a folder inside the same tree, then press Ctrl+V. The private selection holds paths in that frame only and leaves the Windows clipboard alone. Files are read at paste time. Press Escape in the file list to stop the active batch. Completed copies remain. The next key or click dismisses the result. Delete the disposable fixture after closing the preview to discard the experiment.

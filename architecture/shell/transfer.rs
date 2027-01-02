@@ -783,6 +783,12 @@ pub mod native {
                 ids,
             }))
         }
+        pub(crate) fn move_parts<'a>(&self, folder: &'a Path) -> Option<(&Path, &'a Path)> {
+            let rel = folder.strip_prefix(&self.base).ok()?;
+            rel.components()
+                .all(|p| matches!(p, Component::Normal(_)))
+                .then_some((self.root.as_path(), rel))
+        }
         pub fn source(&self, path: &Path) -> Option<(PathBuf, bool)> {
             let relative = path.strip_prefix(&self.base).ok()?;
             if relative.as_os_str().is_empty()
@@ -797,6 +803,11 @@ pub mod native {
     }
 
     pub enum Replayed {
+        Move {
+            old: PathBuf,
+            new: PathBuf,
+            selected: PathBuf,
+        },
         Paste {
             restored: Vec<PathBuf>,
             destination: Option<DropTarget>,
@@ -825,6 +836,7 @@ pub mod native {
     }
 
     pub struct Shelf {
+        pub(crate) private_move: bool,
         clipboard: ClipboardMode,
         public: Option<PublicSource>,
         scope: Scope,
@@ -837,7 +849,12 @@ pub mod native {
     }
 
     impl Shelf {
-        pub fn new(base: &Path, public: Option<&Path>, clipboard: ClipboardMode) -> Option<Self> {
+        pub fn new(
+            base: &Path,
+            public: Option<&Path>,
+            clipboard: ClipboardMode,
+            private_move: bool,
+        ) -> Option<Self> {
             let Some(Component::Prefix(p)) = base.components().next() else {
                 return None;
             };
@@ -863,6 +880,7 @@ pub mod native {
                 None => None,
             };
             Some(Self {
+                private_move: private_move && public.is_none() && clipboard == ClipboardMode::Off,
                 clipboard: if public.is_none() {
                     clipboard
                 } else {
@@ -884,6 +902,10 @@ pub mod native {
 
         pub(crate) fn scope(&self) -> Option<&Scope> {
             (self.job.is_none() && self.recovery.is_none()).then_some(&self.scope)
+        }
+        pub(crate) fn clear_staged(&mut self) {
+            self.files.clear();
+            self.stage = None;
         }
         pub fn renamed(&mut self, old: &Path, new: &Path) {
             for path in &mut self.files {
@@ -975,6 +997,9 @@ pub mod native {
             // Staged sources survive navigation, even when the old view has gone.
             if let Ok(Replayed::Rename { resolved, new, .. }) = &result {
                 self.renamed(resolved, &resolved.with_file_name(new.file_name().unwrap()));
+            }
+            if let Ok(Replayed::Move { old, new, .. }) = &result {
+                self.renamed(old, new);
             }
             finished.track.then_some((finished.direction, result))
         }

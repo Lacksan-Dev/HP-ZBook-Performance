@@ -53,6 +53,9 @@ struct Identity {
     created: u64,
 }
 
+#[path = "private_move.rs"]
+mod moves;
+
 struct Change {
     before: PathBuf,
     after: PathBuf,
@@ -63,6 +66,7 @@ struct Change {
 // rename needs only the two paths and the identity of the renamed item.
 enum Edit<T> {
     Rename(Change),
+    Move(moves::Movement),
     Paste(T),
 }
 
@@ -143,7 +147,7 @@ impl<T> Journal<T> {
         };
         match stack.last()? {
             Edit::Paste(record) => Some(record),
-            Edit::Rename(_) => None,
+            Edit::Rename(_) | Edit::Move(_) => None,
         }
     }
 
@@ -273,7 +277,7 @@ pub mod native {
     pub(crate) fn move_exclusive(handle: H, target: &Path) -> Result<(), &'static str> {
         move_when_ready(handle, target, || Ok(()))
     }
-    fn move_when_ready(
+    pub(super) fn move_when_ready(
         handle: H,
         target: &Path,
         commit: impl FnOnce() -> Result<(), &'static str>,
@@ -383,6 +387,9 @@ pub mod native {
         verified: impl FnOnce(),
         commit: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Replayed, &'static str> {
+        if matches!(history.source(direction).last(), Some(Edit::Move(_))) {
+            return moves::native::replay(history, scope, folder, direction, commit);
+        }
         let mut resolved = None;
         let (old, new) = history.replay(direction, folder, |from, name, expected| {
             let draft = Draft::open(scope, from).ok_or("Rename unavailable")?;
@@ -417,6 +424,8 @@ pub mod native {
     }
 
     enum Update {
+        Cut(moves::Cut),
+        Moved(moves::Movement),
         Opened(Draft),
         Applied(Arc<Draft>, PathBuf, Option<Identity>),
     }
@@ -461,6 +470,7 @@ pub mod native {
         done: Receiver<Completion>,
         worker: Option<JoinHandle<()>>,
         visible: bool,
+        transfer: bool,
         track: bool,
     }
 
@@ -476,6 +486,7 @@ pub mod native {
 
     #[derive(Default)]
     pub struct Editor {
+        cut: Option<moves::Cut>,
         draft: Option<Arc<Draft>>,
         // Field order ensures cancellation precedes joining the resident thread.
         work: Option<Pending>,
@@ -493,7 +504,7 @@ pub mod native {
         }
 
         pub fn opening(&self) -> bool {
-            !self.active() && self.work.as_ref().is_some_and(|w| w.visible)
+            !self.active() && self.work.as_ref().is_some_and(|w| w.visible && !w.transfer)
         }
 
         pub fn forget(&mut self) {
@@ -544,9 +555,85 @@ pub mod native {
                 done,
                 worker,
                 visible: true,
+                transfer: false,
                 track: true,
             });
             self.notice = Some("Checking rename");
+            true
+        }
+
+        pub fn clear_cut(&mut self) {
+            self.cut = None;
+        }
+        pub fn cancel_cut(&mut self) -> bool {
+            if let Some(work) = &self.work {
+                if !work.transfer {
+                    return false;
+                }
+                work.gate.cancel();
+            } else if self.cut.is_none() {
+                return false;
+            }
+            self.clear_cut();
+            self.notice = Some("Cut cancelled");
+            true
+        }
+
+        fn transfer(
+            &mut self,
+            frame: H,
+            label: &'static str,
+            run: impl FnOnce(&Gate) -> Outcome + Send + 'static,
+        ) {
+            if self.start(frame, run) {
+                self.work.as_mut().unwrap().transfer = true;
+                self.notice = Some(label);
+            } else {
+                self.notice = Some("Move unavailable");
+            }
+        }
+
+        pub fn cut(&mut self, frame: H, shelf: &mut Shelf, path: Option<&PathBuf>) {
+            if !shelf.private_move || self.busy() || self.active() {
+                return;
+            }
+            let Some(scope) = shelf.scope().cloned() else {
+                return;
+            };
+            shelf.clear_staged();
+            self.clear_cut();
+            let Some(path) = path.cloned() else {
+                self.notice = Some("Select one file");
+                return;
+            };
+            self.transfer(frame, "Checking file", move |gate| {
+                let cut = moves::native::capture(&scope, path)?;
+                gate.check()?;
+                Ok(Update::Cut(cut))
+            });
+        }
+
+        pub fn paste_cut(&mut self, frame: H, shelf: &Shelf, folder: &Path) -> bool {
+            let Some(cut) = self.cut.clone() else {
+                return false;
+            };
+            if self.busy() || self.active() || !shelf.private_move {
+                return true;
+            }
+            let Some(scope) = shelf.scope().cloned() else {
+                return true;
+            };
+            let folder = folder.to_owned();
+            self.transfer(frame, "Moving file", move |gate| {
+                moves::native::paste(&scope, cut, &folder, || {
+                    #[cfg(load_probe)]
+                    if folder.ends_with("HoldMove") {
+                        crate::hold_probe(frame, 21);
+                    }
+                    gate.commit()
+                })
+                .map(Update::Moved)
+            });
             true
         }
 
@@ -627,6 +714,23 @@ pub mod native {
                 SetPropW(frame, wide("Lacksan.Edit.Complete").as_ptr(), 1);
             }
             match result {
+                Ok(Update::Cut(cut)) if work.visible && work.gate.check().is_ok() => {
+                    self.cut = Some(cut);
+                    self.notice = Some("1 ready to move");
+                }
+                Ok(Update::Moved(movement)) => {
+                    self.clear_cut();
+                    if work.track {
+                        let old = movement.cut.source.clone();
+                        let new = movement.target.clone();
+                        shelf.history.push(Edit::Move(movement));
+                        self.notice = Some("File moved");
+                        return Some((old, new, work.visible));
+                    }
+                }
+                Err(_) if work.transfer && work.visible && work.gate.check().is_err() => {
+                    self.notice = Some("Cut cancelled");
+                }
                 Ok(Update::Opened(draft))
                     if work.visible && draft.original.parent() == Some(folder) =>
                 {
