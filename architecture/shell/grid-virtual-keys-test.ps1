@@ -98,10 +98,13 @@ if([PeerGrid]::Focus($peer) -ne $focus -or
 }
 Write-Host 'VIRTUAL PASS Escape, retry, accessible output, focus, viewport and byte parity'
 
+& "$PSScriptRoot/grid-virtual-drag-test.ps1" -Rows $Rows
+
 # Restore the empty destination for the closed-source test.
 Send-Key $report 0x25 $true
 $targetDir=$inbox
 Wait-PeerCount 3
+if([Nav]::IsWindowVisible([Nav]::GetDlgItem($peer,37))){throw 'Drop target survived plain list transition'}
 Enter-PeerFolder 'RefreshRace'
 $targetDir=$race
 Wait-PeerCount 0

@@ -432,6 +432,23 @@ fn run_frame(
         ime::attach(frame, edit, address);
         // SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX. Optional, never a Tab stop.
         let status_label = create("STATIC", "", 0x50000282, 0, 0, 1, 1, frame, 36);
+        // A report can fill every row. Give the folder its own bordered
+        // SS_NOTIFY target so filenames and scrollbars never accept a drop.
+        let strip = if receiver.is_some() {
+            create(
+                "STATIC",
+                "Drop here to copy into this folder",
+                0x40800301,
+                0,
+                0,
+                1,
+                1,
+                frame,
+                37,
+            )
+        } else {
+            0
+        };
         let mut region = live_status::Region::default();
         let mut results = 0;
         let mut address_request: Option<String> = None;
@@ -999,7 +1016,18 @@ fn run_frame(
                     top,
                     grid.then_some(&directory_hints),
                 );
-                if changed_mode || list != old_list {
+                let show_strip = strip != 0
+                    && mode == 1
+                    && view.active
+                    && list == view.handle
+                    && receiver.as_ref().is_some_and(|r| r.current.is_some())
+                    && !unavailable
+                    && !destination_failed;
+                let strip_changed = strip != 0 && (IsWindowVisible(strip) != 0) != show_strip;
+                if strip_changed {
+                    ShowWindow(strip, if show_strip { 5 } else { 0 });
+                }
+                if changed_mode || list != old_list || strip_changed {
                     display.apply(frame, &mut view, None);
                 }
                 if !view.active && mode == 1 && !paths.is_empty() {
@@ -1117,14 +1145,17 @@ fn run_frame(
                 && pending.is_none()
                 && address_request.is_none()
                 && GetFocus() != address;
-            // Only the plain list supports pointer hit testing. Both file
-            // controls can stage paths and receive keyboard commands.
-            let companion_drag = companion_view && list == files;
             if let Some(r) = &mut receiver {
                 if companion_view && GetCapture() == 0 {
                     r.reveal_outputs(list, &view, &paths, live, refresh_companion);
                 }
-                r.publish(frame, list, history.current(), companion_view, view.active);
+                r.publish(
+                    frame,
+                    list,
+                    history.current(),
+                    companion_view,
+                    view.active.then_some(strip),
+                );
             }
             if GetMessageW(msg.as_mut_ptr(), 0, 0, 0) <= 0 {
                 break;
@@ -1155,7 +1186,8 @@ fn run_frame(
                     r.notice = None;
                 }
                 if r.drag_out(
-                    companion_drag,
+                    frame,
+                    companion_view,
                     list,
                     &view,
                     &paths,

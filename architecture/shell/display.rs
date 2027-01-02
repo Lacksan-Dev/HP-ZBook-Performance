@@ -315,6 +315,10 @@ pub unsafe fn arrange(frame: H, dpi: u32) {
     place(child(11), layout.label);
     place(child(12), layout.address);
     place(child(36), layout.status);
+    let strip = child(37);
+    if strip != 0 && IsWindowVisible(strip) != 0 {
+        place(strip, layout.split_drop_strip(dpi));
+    }
     for id in [9, 13, 14, 15] {
         place(child(id), layout.content);
     }
@@ -517,7 +521,7 @@ impl Display {
         self.dpi = dpi;
         view.scale_icons(px(32, dpi));
         if self.font != 0 {
-            for id in (1..=15).chain(20..=36) {
+            for id in (1..=15).chain(20..=37) {
                 let h = GetDlgItem(frame, id);
                 if h != 0 && SendMessageW(h, 0x31, 0, 0) != self.font {
                     SendMessageW(h, 0x30, self.font as usize, 1);

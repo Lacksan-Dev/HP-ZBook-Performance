@@ -138,7 +138,7 @@ function Measure-Peer($workload,$targetDir,$sourceRoot=$personal,$hover={Hover-P
             $status='failed'
             try{
                 if($feedback){
-                    if($workload -notin 'GridKeys','GridVirtualKeys'){
+                    if($workload -notin 'GridKeys','GridVirtualKeys','GridVirtualDrag'){
                         # Clear the prior label before posting another release.
                         Send-Key $list 36
                         Wait-PeerLabel $peer '1 item'

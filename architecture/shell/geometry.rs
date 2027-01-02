@@ -35,6 +35,16 @@ pub struct Layout {
 }
 
 impl Layout {
+    // Keep the destination separate from file rows, even with the drawer open.
+    pub fn split_drop_strip(&mut self, dpi: u32) -> BoxPx {
+        let full = self.content;
+        let height = px(30, dpi).min((full.h / 2).max(1));
+        let used = (height + px(6, dpi)).min((full.h - 1).max(0));
+        self.content.y += used;
+        self.content.h -= used;
+        BoxPx { h: height, ..full }
+    }
+
     pub fn settings_row(&mut self, dpi: u32) -> [BoxPx; 4] {
         let full = self.content;
         let gap = px(6, dpi);
@@ -221,6 +231,25 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn drop_strip_leaves_room_for_files_at_minimum_size() {
+        for dpi in [96, 120, 144, 192, 288, 384] {
+            for drawer in [false, true] {
+                let mut l = Layout::new(px(592, dpi), px(310, dpi), dpi, true);
+                if drawer {
+                    l.settings_row(dpi);
+                    l.split_notifications(dpi);
+                }
+                let before = l.content;
+                let strip = l.split_drop_strip(dpi);
+                assert!(strip.y > l.address.y + l.address.h);
+                assert!(strip.y + strip.h <= l.content.y);
+                assert_eq!(before.y + before.h, l.content.y + l.content.h);
+                assert!(l.content.h >= px(16, dpi));
+            }
+        }
+    }
+
     #[test]
     fn drawer_avoids_content_and_taskbar_at_each_scale() {
         for dpi in [96, 120, 144, 192, 288, 384] {

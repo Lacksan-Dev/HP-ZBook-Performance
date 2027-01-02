@@ -35,7 +35,7 @@ extern "system" {
 struct Surface {
     frame: H,
     list: H,
-    // Owner-data reports publish their visit for keys and feedback only.
+    // A plain list accepts only blank space. A report exposes a separate strip.
     blank_top: Option<i32>,
     target: Arc<DropTarget>,
 }
@@ -429,7 +429,7 @@ impl Receiver {
 
     // Called on the receiving UI thread only. Refuse rows, scrollbars,
     // transient loads and views outside the original icon's subtree.
-    pub unsafe fn publish(&self, frame: H, list: H, folder: &Path, ready: bool, report: bool) {
+    pub unsafe fn publish(&self, frame: H, list: H, folder: &Path, ready: bool, strip: Option<H>) {
         let surface = self
             .current
             .as_ref()
@@ -437,8 +437,8 @@ impl Receiver {
             .map(|target| {
                 // Never send LB_GETCOUNT or LB_GETITEMRECT to a SysListView32.
                 // Missing geometry disables drops without invalidating a visit.
-                let blank_top = if report {
-                    None
+                let blank_top = if let Some(zone) = strip {
+                    (zone != 0 && crate::IsWindowVisible(zone) != 0).then_some(0)
                 } else {
                     let count = SendMessageW(list, 0x18b, 0, 0);
                     let mut rect = [0i32; 4];
@@ -454,7 +454,7 @@ impl Receiver {
                 };
                 Surface {
                     frame,
-                    list,
+                    list: strip.unwrap_or(list),
                     blank_top,
                     target: target.clone(),
                 }
@@ -614,6 +614,7 @@ struct Hover {
 
 struct Press {
     gesture: Arc<()>,
+    scroll: ReportScroll,
     list: H,
     start: usize,
     row: usize,
@@ -621,6 +622,69 @@ struct Press {
     dragging: bool,
     source: Arc<DropTarget>,
     rows: Vec<PathBuf>,
+}
+
+// Owned by the press. Releasing capture, cancelling or closing the frame
+// retires the timer, even if the source changes controls during a refresh.
+const SCROLL_TIMER: usize = 8;
+struct ReportScroll {
+    frame: H,
+    direction: i32,
+    delay: u8,
+}
+impl ReportScroll {
+    unsafe fn steer(&mut self, list: H, point: usize) {
+        let mut rect = [0; 4];
+        let direction = if GetClientRect(list, rect.as_mut_ptr()) != 0 {
+            crate::grid_drag::edge(point, rect[2], rect[3], 64).unwrap_or(0)
+        } else {
+            0
+        };
+        if direction == self.direction {
+            return;
+        }
+        self.stop();
+        if direction != 0 && crate::SetTimer(self.frame, SCROLL_TIMER, 80, 0) != 0 {
+            self.direction = direction;
+            self.delay = 2;
+        }
+    }
+    fn stop(&mut self) {
+        if self.direction != 0 {
+            unsafe {
+                KillTimer(self.frame, SCROLL_TIMER);
+            }
+            self.direction = 0;
+        }
+    }
+    unsafe fn tick(&mut self, list: H, len: usize) {
+        if self.direction == 0 {
+            return;
+        }
+        if self.delay > 0 {
+            self.delay -= 1;
+            return;
+        }
+        let top = SendMessageW(list, 0x1027, 0, 0);
+        let page = SendMessageW(list, 0x1028, 0, 0);
+        let next = if self.direction < 0 {
+            top - 1
+        } else {
+            top + page
+        };
+        if page <= 0
+            || !(0..len as H).contains(&next)
+            || SendMessageW(list, 0x1013, next as usize, 0) == 0
+            || SendMessageW(list, 0x1027, 0, 0) == top
+        {
+            self.stop();
+        }
+    }
+}
+impl Drop for ReportScroll {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 struct Outbound {
@@ -652,13 +716,28 @@ impl Outbound {
 
 #[link(name = "user32")]
 extern "system" {
+    fn KillTimer(h: H, id: usize) -> i32;
     fn SetCapture(h: H) -> H;
     fn ReleaseCapture() -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
 }
 
 // LB_ITEMFROMPOINT also returns the nearest row for blank space.
-unsafe fn row_at(list: H, packed: usize, count: usize) -> Option<usize> {
+unsafe fn row_at(list: H, packed: usize, count: usize, report: bool) -> Option<usize> {
+    if report {
+        // Only the owning UI thread passes pointers to the list view.
+        // LVM_HITTEST accounts for scroll position and full-width row labels.
+        let mut hit = [
+            packed as i16 as i32,
+            (packed >> 16) as i16 as i32,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let row = SendMessageW(list, 0x1012, 0, hit.as_mut_ptr() as H);
+        return (row >= 0 && (row as usize) < count && hit[2] & 6 != 0).then_some(row as usize);
+    }
     let result = SendMessageW(list, 0x1a9, 0, packed as H);
     let index = result as u16 as usize;
     let mut rect = [0i32; 4];
@@ -675,6 +754,7 @@ unsafe fn row_at(list: H, packed: usize, count: usize) -> Option<usize> {
 impl Receiver {
     pub unsafe fn drag_out(
         &mut self,
+        frame: H,
         ready: bool,
         list: H,
         view: &View,
@@ -713,6 +793,11 @@ impl Receiver {
                 }
                 return event == 0x100 && w == 27;
             }
+            if h == frame && event == 0x113 && w == SCROLL_TIMER {
+                press.scroll.tick(list, paths.len());
+                out.press = Some(press);
+                return true;
+            }
             if h == list && (event == 0x202 || (event == 0x200 && w & 1 != 0)) {
                 let mut pt = Point {
                     x: l as i16 as i32,
@@ -722,8 +807,7 @@ impl Receiver {
                 if event == 0x202 {
                     ReleaseCapture();
                     if !press.dragging {
-                        view.mark_all(list, false);
-                        view.restore(list, &[press.row], paths.len());
+                        view.reveal(list, &[press.row], paths.len());
                     } else if mapped {
                         out.send(Request::Drop(pt, press.gesture, press.source, press.rows));
                     } else {
@@ -732,6 +816,9 @@ impl Receiver {
                     return true;
                 }
                 press.dragging |= crate::grid_drag::moved(press.start, l, press.limits);
+                if press.dragging && view.active {
+                    press.scroll.steer(list, l);
+                }
                 if press.dragging && mapped {
                     out.send(Request::Hover(pt, press.gesture.clone()));
                 }
@@ -747,7 +834,7 @@ impl Receiver {
         let Some(source) = self.current.clone() else {
             return false;
         };
-        let Some(row) = row_at(list, l, paths.len()) else {
+        let Some(row) = row_at(list, l, paths.len(), view.active) else {
             return false;
         };
         crate::SetFocus(list);
@@ -755,19 +842,35 @@ impl Receiver {
         if crate::GetCapture() != list {
             return false;
         }
-        let mut selected = view.indices(list, paths.len());
-        if !selected.contains(&row) {
-            view.mark_all(list, false);
-            view.restore(list, &[row], paths.len());
-            selected = vec![row];
-        }
-        let rows = selected
-            .into_iter()
-            .map(|i| paths.get(i).cloned())
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
+        let selected = if view.active {
+            SendMessageW(list, 0x102c, row, 2) & 2 != 0
+        } else {
+            SendMessageW(list, 0x187, row, 0) > 0
+        };
+        let rows = if selected {
+            // Freeze the selected paths once. Never let scrolling or a
+            // partial selection read silently change the requested batch.
+            match crate::transfer::peer_rows(paths, view.count(list), || {
+                view.indices(list, paths.len())
+            }) {
+                Ok(rows) => rows,
+                Err(reason) => {
+                    ReleaseCapture();
+                    self.notice = Some(reason);
+                    return true;
+                }
+            }
+        } else {
+            view.reveal(list, &[row], paths.len());
+            vec![paths[row].clone()]
+        };
         out.press = Some(Press {
             gesture: Arc::new(()),
+            scroll: ReportScroll {
+                frame,
+                direction: 0,
+                delay: 0,
+            },
             list,
             start: l,
             row,

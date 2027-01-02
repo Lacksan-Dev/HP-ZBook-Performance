@@ -13,7 +13,7 @@ pub(crate) fn moved(origin: usize, point: usize, limits: [i32; 2]) -> bool {
 
 // Signed client coordinates can be outside the control while it owns capture.
 // Keep a neutral middle even in a short window.
-fn edge(point: usize, width: i32, height: i32, spacing: i32) -> Option<i32> {
+pub(crate) fn edge(point: usize, width: i32, height: i32, spacing: i32) -> Option<i32> {
     let x = point as i16 as i32;
     let y = (point >> 16) as i16 as i32;
     if !(0..width).contains(&x) || !(0..height).contains(&y) {
