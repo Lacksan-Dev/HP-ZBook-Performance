@@ -6,10 +6,49 @@ function Choose-Export($name){
     [Nav]::SelectFile($lists.Rust,$row)
     Assert-Selection $name
 }
+# The Shell verb may change the sequence before it releases the lock.
+# Read CF_HDROP directly, without invoking the producer's OLE data object.
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class DropRead {
+ [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr hwnd);
+ [DllImport("user32.dll")] static extern bool CloseClipboard();
+ [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
+ [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+ static extern uint DragQueryFileW(IntPtr drop,uint index,StringBuilder path,uint count);
+ public static string[] TryPaths(){
+  if(!OpenClipboard(IntPtr.Zero)) return null;
+  try {
+   var drop=GetClipboardData(15);
+   if(drop==IntPtr.Zero) return null;
+   uint count=DragQueryFileW(drop,uint.MaxValue,null,0);
+   if(count==0 || count>4096) throw new InvalidOperationException("Invalid drop count");
+   var paths=new string[count];
+   for(uint i=0;i<count;i++){
+    uint length=DragQueryFileW(drop,i,null,0);
+    if(length==0 || length>32767) throw new InvalidOperationException("Invalid drop length");
+    var name=new StringBuilder((int)length+1);
+    if(DragQueryFileW(drop,i,name,length+1)!=length) throw new InvalidOperationException("Partial drop path");
+    paths[i]=name.ToString();
+   }
+   return paths;
+  } finally {CloseClipboard();}
+ }
+}
+'@
 function Read-Export([string[]]$paths){
-    $list=[System.Windows.Forms.Clipboard]::GetFileDropList()
-    if($list.Count -ne $paths.Length){throw 'Export count mismatch'}
-    foreach($path in $paths){if(!$list.Contains($path)){throw 'Export path mismatch'}}
+    $limit=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        [System.Windows.Forms.Application]::DoEvents()
+        $list=[DropRead]::TryPaths()
+        if($null -ne $list){break}
+        if($limit.ElapsedMilliseconds -gt 5000){throw 'Clipboard file list unavailable'}
+        [Threading.Thread]::Sleep(1)
+    }while($true)
+    if($list.Length -ne $paths.Length){throw 'Export count mismatch'}
+    foreach($path in $paths){if($list -cnotcontains $path){throw 'Export path mismatch'}}
     $script:owned=[ClipProbe]::GetClipboardSequenceNumber()
 }
 function Measure-Export($path){
@@ -27,6 +66,7 @@ function Measure-Export($path){
                 if($side -eq 'Rust'){Send-Transfer 0x8088}else{$item.InvokeVerb('copy')}
                 while([ClipProbe]::GetClipboardSequenceNumber() -eq $previous){
                     if($clock.ElapsedMilliseconds -gt 5000){$status='timeout';throw "Clipboard export timeout $side"}
+                    [System.Windows.Forms.Application]::DoEvents()
                     [Threading.Thread]::Sleep(1)
                 }
                 Read-Export @($path)
